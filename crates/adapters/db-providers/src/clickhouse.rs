@@ -556,6 +556,7 @@ fi"#,
             },
             command,
             input_filename: input_filename.to_string(),
+            atomic: false,
         })
     }
 

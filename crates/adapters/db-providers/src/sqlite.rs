@@ -1319,8 +1319,21 @@ impl LocalEngine for SqliteProvider {
         // yet is exactly how a restore starts.
         let path = Self::resolve(params)?.into_path();
         let conn = Self::open(&path)?;
-        conn.execute_batch(&script)
-            .map_err(|e| ProviderError::InvalidParams(format!("import failed: {}", brief(&e))))
+        if let Err(e) = conn.execute_batch(&script) {
+            // A script that opened its own transaction (gfs's own dumps do) is
+            // still inside it, and closing the connection rolls it back.
+            // Without one, each statement before the failure has committed.
+            let applied = if conn.is_autocommit() {
+                "any statements before it were applied and remain"
+            } else {
+                "the script's transaction was rolled back, so none of it was applied"
+            };
+            return Err(ProviderError::InvalidParams(format!(
+                "import failed: {}; {applied}",
+                brief(&e)
+            )));
+        }
+        Ok(())
     }
 }
 
@@ -3097,6 +3110,54 @@ mod tests {
             objects(&b),
             "indexes and views must be recreated"
         );
+    }
+
+    fn failed_import(script: &str) -> (tempfile::TempDir, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("bad.sql");
+        std::fs::write(&file, script).unwrap();
+        let err = SqliteProvider::new()
+            .import(&params_for_dir(dir.path()), "sql", &file)
+            .expect_err("a failing statement must fail the import")
+            .to_string();
+        assert!(err.contains("no such table: no_such_table"), "{err}");
+        (dir, err)
+    }
+
+    /// Without a transaction of its own, a script's statements before the
+    /// failing one have committed, and the error says so.
+    #[test]
+    fn a_failed_import_says_the_statements_before_it_remain() {
+        let (dir, err) = failed_import(
+            "CREATE TABLE t(b TEXT);\nINSERT INTO t VALUES('before');\n\
+             INSERT INTO no_such_table VALUES(1);\nINSERT INTO t VALUES('after');\n",
+        );
+        assert!(err.contains("were applied and remain"), "{err}");
+        let conn = rusqlite::Connection::open(dir.path().join(DB_FILENAME)).unwrap();
+        let rows: String = conn
+            .query_row("SELECT group_concat(b) FROM t", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rows, "before");
+    }
+
+    /// gfs's own dumps run inside one transaction: a failure in one leaves
+    /// nothing behind, and the error says so.
+    #[test]
+    fn a_failed_import_inside_the_scripts_transaction_applies_nothing() {
+        let (dir, err) = failed_import(
+            "BEGIN TRANSACTION;\nCREATE TABLE t(b TEXT);\nINSERT INTO t VALUES('before');\n\
+             INSERT INTO no_such_table VALUES(1);\nCOMMIT;\n",
+        );
+        assert!(err.contains("none of it was applied"), "{err}");
+        let conn = rusqlite::Connection::open(dir.path().join(DB_FILENAME)).unwrap();
+        let tables: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE name = 't'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(tables, 0, "the failed transaction must leave no table");
     }
 
     /// A trigger installed before the rows are replayed fires for every one of

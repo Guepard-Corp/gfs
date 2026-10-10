@@ -414,6 +414,7 @@ impl ContainerProvider for MongodbProvider {
             definition: self.credentialed_sidecar(params)?,
             command,
             input_filename: input_filename.to_string(),
+            atomic: false,
         })
     }
 
