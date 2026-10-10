@@ -6,14 +6,18 @@ use std::sync::Arc;
 use gfs_domain::ports::compute::{ComputeDefinition, EnvVar, PortMapping};
 use gfs_domain::ports::database_provider::{
     ConnectionParams, ContainerProvider, DataFormat, DatabaseProvider, DatabaseProviderArg,
-    DatabaseProviderRegistry, ExportSpec, ImportSpec, ProviderError, Result, SIGTERM,
-    SchemaExtractionSpec, SupportedFeature,
+    DatabaseProviderRegistry, ExportSpec, ImportSpec, InInstanceExport, InInstanceImport,
+    ProviderError, Result, SIGTERM, SchemaExtractionSpec, SupportedFeature,
 };
 
 const NAME: &str = "clickhouse";
 
 /// Default ClickHouse image blessed by DevOps.
 const DEFAULT_IMAGE: &str = "clickhouse:24.8.14.39";
+
+/// A client run inside the database's own container, with that container's
+/// credentials, as `query_in_instance_command` connects.
+const IN_INSTANCE_CLIENT: &str = r#"clickhouse-client --host 127.0.0.1 --user "${CLICKHOUSE_USER:-default}" --password "${CLICKHOUSE_PASSWORD:-clickhouse}" --database "${CLICKHOUSE_DB:-default}""#;
 
 /// Path inside the container where ClickHouse stores data.
 const CONTAINER_DATA_DIR: &str = "/var/lib/clickhouse";
@@ -559,6 +563,75 @@ fi"#,
         })
     }
 
+    fn import_in_instance(
+        &self,
+        format: &str,
+        input_filename: &str,
+    ) -> std::result::Result<Option<InInstanceImport>, ProviderError> {
+        let gz = input_filename.ends_with(".gz");
+        let command = match format {
+            "sql" if gz => format!("gzip -dc | {IN_INSTANCE_CLIENT} --multiquery"),
+            "sql" => format!("{IN_INSTANCE_CLIENT} --multiquery"),
+            // The schema is inferred from the file before the rows are read
+            // from it, so the input is kept under its own name (which
+            // carries the compression) while both run.
+            "csv" => {
+                let table = Self::import_table_name(input_filename);
+                let name = gfs_domain::utils::shell::shell_single_quote(input_filename);
+                let insert = if gz {
+                    format!(
+                        r#"gzip -dc "$file" | {IN_INSTANCE_CLIENT} --query "INSERT INTO \`{table}\` FORMAT CSVWithNames""#
+                    )
+                } else {
+                    format!(
+                        r#"{IN_INSTANCE_CLIENT} --query "INSERT INTO \`{table}\` FORMAT CSVWithNames" < "$file""#
+                    )
+                };
+                format!(
+                    r#"set -eu
+dir="$(mktemp -d)"
+trap 'rm -rf "$dir"' EXIT
+file="$dir"/{name}
+cat > "$file"
+schema="$(clickhouse-local --query "DESCRIBE TABLE file('$file', CSVWithNames)" | awk -F '\t' 'BEGIN {{ sep="" }} {{ printf "%s`%s` %s", sep, $1, $2; sep=", " }} END {{ print "" }}')"
+if [ -z "$schema" ]; then
+    printf '%s\n' "failed to infer ClickHouse schema from {input_filename}" >&2
+    exit 1
+fi
+{IN_INSTANCE_CLIENT} --query "CREATE TABLE IF NOT EXISTS \`{table}\` ($schema) ENGINE = MergeTree ORDER BY tuple()"
+{insert}"#
+                )
+            }
+            other => return Err(ProviderError::UnsupportedFormat(other.to_string())),
+        };
+        Ok(Some(InInstanceImport { command }))
+    }
+
+    fn export_in_instance(
+        &self,
+        format: &str,
+    ) -> std::result::Result<Option<InInstanceExport>, ProviderError> {
+        if format != "schema" {
+            return Err(ProviderError::UnsupportedFormat(format.to_string()));
+        }
+        // The sidecar's schema dump, written to standard output.
+        let command = format!(
+            r#"set -eu
+{IN_INSTANCE_CLIENT} --format TSVRaw --query "SELECT name FROM system.databases WHERE name NOT IN ('system', 'information_schema', 'INFORMATION_SCHEMA') ORDER BY name" |
+while IFS= read -r database_name; do
+    printf 'CREATE DATABASE IF NOT EXISTS `%s`;\n\n' "$database_name"
+done
+{IN_INSTANCE_CLIENT} --format TSVRaw --query "SELECT create_table_query FROM system.tables WHERE database NOT IN ('system', 'information_schema', 'INFORMATION_SCHEMA') AND is_temporary = 0 ORDER BY database, name" |
+while IFS= read -r ddl; do
+    printf '%s;\n\n' "$ddl"
+done"#
+        );
+        Ok(Some(InInstanceExport {
+            command,
+            output_filename: "schema.sql".to_string(),
+        }))
+    }
+
     fn query_in_instance_command(
         &self,
         sql: &str,
@@ -754,6 +827,54 @@ mod tests {
         assert_eq!(formats.len(), 2);
         assert_eq!(formats[0].id, "sql");
         assert_eq!(formats[1].id, "csv");
+    }
+
+    /// Inside the database's container: SQL on stdin (decompressed when the
+    /// file is), CSV kept under its own name for schema inference, and the
+    /// schema dump on stdout.
+    #[test]
+    fn in_instance_commands_use_loopback_and_the_standard_streams() {
+        let p = ClickhouseProvider::new();
+        let plain = p.import_in_instance("sql", "seed.sql").unwrap().unwrap();
+        assert!(
+            plain
+                .command
+                .starts_with("clickhouse-client --host 127.0.0.1"),
+            "{}",
+            plain.command
+        );
+        assert!(plain.command.ends_with("--multiquery"));
+        let gz = p.import_in_instance("sql", "seed.sql.gz").unwrap().unwrap();
+        assert!(
+            gz.command.starts_with("gzip -dc | clickhouse-client"),
+            "{}",
+            gz.command
+        );
+        let csv = p
+            .import_in_instance("csv", "My Data.csv.gz")
+            .unwrap()
+            .unwrap();
+        assert!(
+            csv.command.contains(r#"file="$dir"/'My Data.csv.gz'"#),
+            "{}",
+            csv.command
+        );
+        assert!(csv.command.contains("cat > \"$file\""), "{}", csv.command);
+        assert!(
+            csv.command
+                .contains(r"INSERT INTO \`my_data\` FORMAT CSVWithNames"),
+            "{}",
+            csv.command
+        );
+        assert!(
+            csv.command.contains("gzip -dc \"$file\""),
+            "{}",
+            csv.command
+        );
+        let schema = p.export_in_instance("schema").unwrap().unwrap();
+        assert!(!schema.command.contains("/data/"), "{}", schema.command);
+        assert_eq!(schema.output_filename, "schema.sql");
+        assert!(p.export_in_instance("sql").is_err());
     }
 
     #[test]

@@ -267,11 +267,17 @@ impl<R: DatabaseProviderRegistry> ExportRepoUseCase<R> {
             .run_task(&spec.definition, &spec.command, Some(&instance_id))
             .await?;
 
-        // 7. Check exit code.
+        // 7. Check exit code. A Kubernetes task returns its pod log as stdout,
+        // so stdout stands in when stderr is empty.
         if output.exit_code != 0 {
+            let said = if output.stderr.trim().is_empty() {
+                &output.stdout
+            } else {
+                &output.stderr
+            };
             return Err(ExportRepoError::TaskFailed {
                 exit_code: output.exit_code,
-                stderr: output.stderr,
+                stderr: said.trim_end().to_string(),
             });
         }
 
@@ -470,7 +476,7 @@ mod tests {
                 .store(true, std::sync::atomic::Ordering::SeqCst);
             Ok(crate::ports::compute::ExecOutput {
                 exit_code: self.exit_code,
-                stdout: String::new(),
+                stdout: String::from_utf8_lossy(&self.stream_stdout).into_owned(),
                 stderr: String::new(),
             })
         }
@@ -682,6 +688,25 @@ mod tests {
             !out.join("export.sql").exists(),
             "the partial dump must be removed"
         );
+    }
+
+    /// A Kubernetes task's pod log arrives as stdout: a sidecar failure with
+    /// nothing on stderr still says why.
+    #[tokio::test]
+    async fn a_failed_sidecar_export_shows_the_reason_from_stdout() {
+        let dir = tempfile::tempdir().unwrap();
+        repo_on_kubernetes(dir.path());
+        let compute = Arc::new(MockCompute {
+            exit_code: 1,
+            stream_stdout: b"pg_dump: error: could not open output file".to_vec(),
+            ..Default::default()
+        });
+        let usecase = ExportRepoUseCase::new(compute, Arc::new(MockRegistry));
+        let message = match usecase.run(dir.path(), None, "sql").await {
+            Err(e) => e.to_string(),
+            Ok(_) => panic!("exit 1 must fail the export"),
+        };
+        assert!(message.contains("could not open output file"), "{message}");
     }
 
     #[tokio::test]

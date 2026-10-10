@@ -851,10 +851,12 @@ pub trait ContainerProvider: Send + Sync {
     /// Import run inside the database's own container, for a runtime that
     /// cannot hand a file to a task container. `None` when this provider has
     /// no such path, and the sidecar of [`ContainerProvider::import_spec`] is
-    /// the only one.
+    /// the only one. `input_filename` is the basename of the user's file, for
+    /// providers whose handling depends on it (compression, a table name).
     fn import_in_instance(
         &self,
         _format: &str,
+        _input_filename: &str,
     ) -> std::result::Result<Option<InInstanceImport>, ProviderError> {
         Ok(None)
     }

@@ -1043,6 +1043,7 @@ impl ContainerProvider for PostgresqlProvider {
     fn import_in_instance(
         &self,
         format: &str,
+        _input_filename: &str,
     ) -> std::result::Result<Option<InInstanceImport>, ProviderError> {
         // The sidecar's command, with the file on standard input.
         let command = match format {
@@ -3120,17 +3121,17 @@ mod tests {
     #[test]
     fn in_instance_commands_use_loopback_and_the_standard_streams() {
         let p = PostgresqlProvider::new();
-        let sql = p.import_in_instance("sql").unwrap().unwrap();
+        let sql = p.import_in_instance("sql", "f.sql").unwrap().unwrap();
         assert!(sql.command.contains("-h 127.0.0.1"), "{}", sql.command);
         assert!(sql.command.ends_with(" -f -"), "{}", sql.command);
-        let custom = p.import_in_instance("custom").unwrap().unwrap();
+        let custom = p.import_in_instance("custom", "f.dump").unwrap().unwrap();
         assert!(custom.command.contains("pg_restore"));
         assert!(
             !custom.command.contains("/data/"),
             "reads stdin: {}",
             custom.command
         );
-        let csv = p.import_in_instance("csv").unwrap().unwrap();
+        let csv = p.import_in_instance("csv", "f.csv").unwrap().unwrap();
         assert!(
             csv.command.contains(r"\copy csv_import FROM pstdin"),
             "{}",
@@ -3154,7 +3155,7 @@ mod tests {
                 .contains("--schema-only")
         );
         assert!(matches!(
-            p.import_in_instance("xml"),
+            p.import_in_instance("xml", "f.xml"),
             Err(ProviderError::UnsupportedFormat(_))
         ));
     }

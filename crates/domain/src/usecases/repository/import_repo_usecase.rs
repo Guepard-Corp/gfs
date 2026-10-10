@@ -238,7 +238,7 @@ impl<R: DatabaseProviderRegistry> ImportRepoUseCase<R> {
         // streams it into the database's own container instead.
         if self.compute.supports_exec_streaming()
             && let Some(in_instance) = container
-                .import_in_instance(&resolved_format)
+                .import_in_instance(&resolved_format, input_filename_of(&input_file))
                 .map_err(|e| ImportRepoError::UnsupportedFormat(e.to_string()))?
         {
             let output = self
@@ -272,10 +272,7 @@ impl<R: DatabaseProviderRegistry> ImportRepoUseCase<R> {
             env: conn_info.env,
         };
 
-        let input_filename = input_file
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("import.sql");
+        let input_filename = input_filename_of(&input_file);
 
         // 4. Build the import spec.
         let mut spec = container
@@ -332,6 +329,14 @@ impl<R: DatabaseProviderRegistry> ImportRepoUseCase<R> {
             stderr: output.stderr,
         })
     }
+}
+
+/// The basename a provider sees, as the sidecar path passes it.
+fn input_filename_of(input_file: &Path) -> &str {
+    input_file
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("import.sql")
 }
 
 /// A failed import's error: the tool's own message, and what the failure did
@@ -685,6 +690,7 @@ mod tests {
         }
         fn import_in_instance(
             &self,
+            _: &str,
             _: &str,
         ) -> std::result::Result<Option<InInstanceImport>, ProviderError> {
             Ok(Some(InInstanceImport {
