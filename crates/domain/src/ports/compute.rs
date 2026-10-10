@@ -564,6 +564,31 @@ pub trait Compute: Send + Sync {
         )))
     }
 
+    /// Whether [`Compute::exec_streaming`] is implemented.
+    fn supports_exec_streaming(&self) -> bool {
+        false
+    }
+
+    /// Run `command` inside the instance's database container with the local
+    /// file `stdin_from` as its standard input, and its standard output written
+    /// to the local file `stdout_to` byte for byte, so binary output survives.
+    /// Standard error is captured in [`ExecOutput::stderr`];
+    /// [`ExecOutput::stdout`] holds the output only when `stdout_to` is `None`.
+    ///
+    /// A runtime whose task containers share no filesystem with this host
+    /// (Kubernetes) needs this to move a file into or out of a database.
+    async fn exec_streaming(
+        &self,
+        _id: &InstanceId,
+        _command: &str,
+        _stdin_from: Option<&Path>,
+        _stdout_to: Option<&Path>,
+    ) -> Result<ExecOutput> {
+        Err(ComputeError::Internal(
+            "streaming exec not supported by this compute runtime".into(),
+        ))
+    }
+
     /// Node-local deploy-time credential env vars (`name → value`) for an
     /// instance — e.g. the admin password the database was provisioned with.
     ///

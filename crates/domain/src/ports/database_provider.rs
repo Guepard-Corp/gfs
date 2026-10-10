@@ -132,6 +132,22 @@ pub struct ExportSpec {
     pub output_filename: String,
 }
 
+/// A command that loads data inside the database's own container, reading the
+/// file from standard input.
+#[derive(Debug, Clone)]
+pub struct InInstanceImport {
+    pub command: String,
+}
+
+/// A command that dumps data inside the database's own container, writing the
+/// dump to standard output and nothing else there.
+#[derive(Debug, Clone)]
+pub struct InInstanceExport {
+    pub command: String,
+    /// Name of the file the dump is saved as.
+    pub output_filename: String,
+}
+
 /// Sidecar spec for importing data into a database.
 ///
 /// The provider returns a [`ComputeDefinition`] for an ephemeral tool instance
@@ -830,6 +846,26 @@ pub trait ContainerProvider: Send + Sync {
         _input_filename: &str,
     ) -> std::result::Result<ImportSpec, ProviderError> {
         Err(ProviderError::UnsupportedFormat(format.to_string()))
+    }
+
+    /// Import run inside the database's own container, for a runtime that
+    /// cannot hand a file to a task container. `None` when this provider has
+    /// no such path, and the sidecar of [`ContainerProvider::import_spec`] is
+    /// the only one.
+    fn import_in_instance(
+        &self,
+        _format: &str,
+    ) -> std::result::Result<Option<InInstanceImport>, ProviderError> {
+        Ok(None)
+    }
+
+    /// Export run inside the database's own container; see
+    /// [`ContainerProvider::import_in_instance`].
+    fn export_in_instance(
+        &self,
+        _format: &str,
+    ) -> std::result::Result<Option<InInstanceExport>, ProviderError> {
+        Ok(None)
     }
 
     /// Return a sidecar spec for schema extraction, or `None` if not supported.
