@@ -15,6 +15,13 @@ const NAME: &str = "mysql";
 /// Default MySQL image (official image).
 const DEFAULT_IMAGE: &str = "mysql:latest";
 
+/// mysqldump writes extended INSERTs of up to 1 MB, and the server above runs
+/// with max_allowed_packet=256K, so its own dumps could not be loaded back
+/// (ERROR 1153 on any table of more than about 256 KB). Statements of at most
+/// 64 KB always fit; a single row larger than the limit could not have been
+/// inserted in the first place.
+const DUMP_FITS_SERVER: &str = "--net-buffer-length=64K";
+
 /// Path inside the container where MySQL stores data.
 const CONTAINER_DATA_DIR: &str = "/var/lib/mysql";
 
@@ -437,7 +444,7 @@ impl ContainerProvider for MysqlProvider {
                     args: vec![],
                 },
                 command: format!(
-                    "mysqldump -h {host} -P {port} -u root -p'{password}' {db} > /data/export.sql",
+                    "mysqldump {DUMP_FITS_SERVER} -h {host} -P {port} -u root -p'{password}' {db} > /data/export.sql",
                     host = params.host,
                     port = params.port,
                     password = password,
@@ -767,6 +774,12 @@ mod tests {
             ],
         };
         let spec = provider.export_spec(&params, "sql").unwrap();
+        // Statements small enough for the server's 256K max_allowed_packet.
+        assert!(
+            spec.command.contains("--net-buffer-length=64K"),
+            "{}",
+            spec.command
+        );
         assert!(spec.command.contains("mysqldump"));
         assert!(spec.command.contains("-h 172.17.0.3"));
         assert!(spec.command.contains("-P 3306"));
