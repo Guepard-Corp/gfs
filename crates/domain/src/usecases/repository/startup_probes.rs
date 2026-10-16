@@ -10,7 +10,7 @@ use crate::ports::compute::{Compute, ComputeCapabilities, ComputeError, Instance
 
 /// Run each of the provider's startup probes until it exits 0, failing with
 /// the last output after `probe_attempts` (the provider's budget).
-pub(super) async fn wait_until_healthy(
+pub async fn wait_until_healthy(
     compute: &dyn Compute,
     instance_id: &InstanceId,
     startup_probes: &[&'static str],
@@ -79,4 +79,32 @@ pub(super) async fn wait_until_healthy(
         }
     }
     Ok(())
+}
+
+/// [`wait_until_healthy`] with the startup probes of the repository's own
+/// database provider. A repository with no readable config, an unknown
+/// provider, or one without a container has nothing to probe and returns at once.
+pub async fn wait_until_repo_database_answers(
+    compute: &dyn Compute,
+    instance_id: &InstanceId,
+    repo_path: &std::path::Path,
+    registry: &dyn crate::ports::database_provider::DatabaseProviderRegistry,
+) -> Result<(), ComputeError> {
+    let Some(provider) = crate::model::config::GfsConfig::load(repo_path)
+        .ok()
+        .and_then(|c| c.environment)
+        .and_then(|e| registry.get(&e.database_provider))
+    else {
+        return Ok(());
+    };
+    let Some(container) = provider.container() else {
+        return Ok(());
+    };
+    wait_until_healthy(
+        compute,
+        instance_id,
+        container.container_startup_probes(),
+        container.container_startup_probe_attempts(),
+    )
+    .await
 }
