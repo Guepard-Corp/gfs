@@ -128,13 +128,14 @@ impl<R: DatabaseProviderRegistry> ExtractSchemaUseCase<R> {
         // 3. Produce the delimited extraction output, either in this process or
         //    inside the database container. Both arms yield the same format, so
         //    everything below the branch is shared.
-        let stdout = match provider.local_engine() {
+        let (stdout, stderr) = match provider.local_engine() {
             Some(engine) => {
                 let params = repo_layout::local_connection_params(path)
                     .map_err(|e| ExtractSchemaError::NotConfigured(e.to_string()))?;
-                engine
+                let stdout = engine
                     .extract_schema(&params)
-                    .map_err(|e| ExtractSchemaError::ExtractionFailed(e.to_string()))?
+                    .map_err(|e| ExtractSchemaError::ExtractionFailed(e.to_string()))?;
+                (stdout, String::new())
             }
             None => {
                 self.extract_via_container(&config, &*provider, &provider_name)
@@ -149,7 +150,14 @@ impl<R: DatabaseProviderRegistry> ExtractSchemaUseCase<R> {
             tables,
             columns,
             ddl,
-        } = parse_schema_output(&stdout).map_err(ExtractSchemaError::ExtractionFailed)?;
+        } = parse_schema_output(&stdout).map_err(|e| {
+            // The extraction script exits 0 even when its queries fail, so their
+            // error (e.g. the database not accepting connections) is only on stderr.
+            match stderr.trim() {
+                "" => ExtractSchemaError::ExtractionFailed(e),
+                why => ExtractSchemaError::ExtractionFailed(format!("{e}: {why}")),
+            }
+        })?;
 
         // 5. Build metadata.
         let metadata = DatasourceMetadata {
@@ -194,13 +202,13 @@ impl<R: DatabaseProviderRegistry> ExtractSchemaUseCase<R> {
     }
 
     /// Run the provider's extraction command inside its running database
-    /// container, returning the command's stdout.
+    /// container, returning the command's stdout and stderr.
     async fn extract_via_container(
         &self,
         config: &GfsConfig,
         provider: &dyn DatabaseProvider,
         provider_name: &str,
-    ) -> Result<String, ExtractSchemaError> {
+    ) -> Result<(String, String), ExtractSchemaError> {
         let container = provider
             .require_container()
             .map_err(|e| ExtractSchemaError::NotConfigured(e.to_string()))?;
@@ -253,7 +261,7 @@ impl<R: DatabaseProviderRegistry> ExtractSchemaUseCase<R> {
             )));
         }
 
-        Ok(output.stdout)
+        Ok((output.stdout, output.stderr))
     }
 }
 
