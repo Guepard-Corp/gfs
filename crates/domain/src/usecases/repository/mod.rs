@@ -9,5 +9,6 @@ pub mod init_repo_usecase;
 pub mod instance_definition;
 pub mod log_repo_usecase;
 pub mod manage_users_usecase;
+mod startup_probes;
 pub mod status_repo_usecase;
 mod task_image;
