@@ -474,6 +474,13 @@ impl StoragePort for FileStorage {
 
     // ── quota ────────────────────────────────────────────────────────────────
 
+    async fn set_quota(&self, _id: &VolumeId, _limit_bytes: u64) -> Result<Quota> {
+        Err(StorageError::Unsupported {
+            backend: "file storage".into(),
+            operation: "setting a volume quota (a repository here is a plain directory; a per-volume limit needs a backend that gives each volume its own dataset, such as Kubernetes with OpenEBS ZFS)".into(),
+        })
+    }
+
     /// Return disk-usage quota for `id`.
     ///
     /// * **macOS** – obtained from `df -k`.

@@ -33,6 +33,9 @@ pub enum StorageError {
     #[error("permission denied: {0}")]
     PermissionDenied(String),
 
+    #[error("not supported on {backend}: {operation}")]
+    Unsupported { backend: String, operation: String },
+
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
 
@@ -153,6 +156,18 @@ pub trait StoragePort: Send + Sync {
     /// Return disk-usage quota information for a volume.
     async fn quota(&self, id: &VolumeId) -> Result<Quota>;
 
+    /// Set the disk-usage limit of `id` to `limit_bytes` and return the quota
+    /// as the backend now reports it.
+    ///
+    /// Default: [`StorageError::Unsupported`], so a backend with no real limit
+    /// mechanism fails loudly instead of returning as if a limit were in force.
+    async fn set_quota(&self, _id: &VolumeId, _limit_bytes: u64) -> Result<Quota> {
+        Err(StorageError::Unsupported {
+            backend: std::any::type_name::<Self>().to_string(),
+            operation: "setting a volume quota".into(),
+        })
+    }
+
     /// Make the directory tree at `dest` read-only.
     ///
     /// Called after `Compute::stream_snapshot` to restore the same immutability
@@ -237,6 +252,14 @@ mod tests {
             }
             .to_string(),
             "quota exceeded on 'v': used 100 / 50 bytes"
+        );
+        assert_eq!(
+            StorageError::Unsupported {
+                backend: "APFS".into(),
+                operation: "setting a volume quota".into(),
+            }
+            .to_string(),
+            "not supported on APFS: setting a volume quota"
         );
         assert_eq!(
             StorageError::Internal("err".into()).to_string(),

@@ -1456,6 +1456,16 @@ impl KubernetesCompute {
     async fn ensure_pvc(&self, instance: &str) -> Result<()> {
         let api = self.api_pvcs();
         let name = format!("{instance}-data");
+        // Leave an existing claim as it is: re-applying the configured size to
+        // one whose quota was raised is a shrink, which Kubernetes rejects.
+        if api
+            .get_opt(&name)
+            .await
+            .map_err(|e| ComputeError::Internal(format!("k8s pvc get failed: {e}")))?
+            .is_some()
+        {
+            return Ok(());
+        }
         let pvc = self.pvc_manifest(instance);
         let pp = PatchParams::apply("gfs").force();
         api.patch(&name, &pp, &Patch::Apply(&pvc))

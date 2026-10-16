@@ -748,6 +748,13 @@ impl StoragePort for BtrfsStorage {
         }
     }
 
+    async fn set_quota(&self, _id: &VolumeId, _limit_bytes: u64) -> Result<Quota> {
+        Err(StorageError::Unsupported {
+            backend: "btrfs".into(),
+            operation: "setting a volume quota (a qgroup limit needs quotas enabled on the whole filesystem, which gfs does not do)".into(),
+        })
+    }
+
     #[instrument(skip(self))]
     async fn quota(&self, id: &VolumeId) -> Result<Quota> {
         #[cfg(target_os = "linux")]

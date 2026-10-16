@@ -260,6 +260,13 @@ impl StoragePort for ApfsStorage {
         parse_diskutil_info(id, &output)
     }
 
+    async fn set_quota(&self, _id: &VolumeId, _limit_bytes: u64) -> Result<Quota> {
+        Err(StorageError::Unsupported {
+            backend: "APFS".into(),
+            operation: "setting a volume quota (a repository is a directory inside an APFS volume, which has no per-directory limit)".into(),
+        })
+    }
+
     /// Return disk-usage quota for `id` obtained from `df(1)`.
     ///
     /// APFS containers share free space between volumes; the returned

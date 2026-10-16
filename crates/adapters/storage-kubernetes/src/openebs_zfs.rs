@@ -407,7 +407,9 @@ impl KubernetesStorage {
             out.push(VolumeAssessment {
                 volume: volume.clone(),
                 verdict: verdict(&state),
-                used_bytes: crate::zfs_dataset_usage(volume).await.map(|(_, used)| used),
+                used_bytes: crate::zfs_dataset_usage(volume)
+                    .await
+                    .map(|(_, used, _)| used),
             });
         }
         Ok(out)
