@@ -11,6 +11,7 @@
 
 pub mod clickhouse;
 pub mod elasticsearch;
+mod embedded_file;
 pub mod mongodb;
 pub mod mysql;
 mod pg_page;
