@@ -319,11 +319,195 @@ fn ensure_workspace_subvolume(path: &Path) -> std::io::Result<()> {
     create_btrfs_subvolume(path)
 }
 
+// ---------------------------------------------------------------------------
+// ZFS workspace copy-on-write (parity with the btrfs path above)
+//
+// A ZFS host clones a checkout/branch workspace with `zfs snapshot` + `zfs clone`
+// instead of a full copy, exactly as the storage-zfs commit adapter does — but
+// shelling `zfs` directly here, like the btrfs code above, not through the
+// adapter.
+//
+// DESTROY SAFETY: the only `zfs destroy` here rolls back a snapshot this code
+// just created, and it is always plain — never `-R`/`-r`/`-f`.
+// ---------------------------------------------------------------------------
+
+#[cfg(target_os = "linux")]
+const ZFS_COMPRESSION: &str = "lz4";
+#[cfg(target_os = "linux")]
+const ZFS_RECORDSIZE: &str = "16K";
+
+#[cfg(target_os = "linux")]
+fn is_zfs(path: &Path) -> bool {
+    Command::new("stat")
+        .args(["-f", "-c", "%T"])
+        .arg(path)
+        .output()
+        .ok()
+        .is_some_and(|output| {
+            output.status.success() && String::from_utf8_lossy(&output.stdout).trim() == "zfs"
+        })
+}
+
+#[cfg(target_os = "linux")]
+fn run_zfs(args: &[&str]) -> std::io::Result<std::process::Output> {
+    Command::new("zfs").args(args).env("LANG", "C").output()
+}
+
+#[cfg(target_os = "linux")]
+fn zfs_ok(args: &[&str]) -> std::io::Result<()> {
+    let output = run_zfs(args)?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(command_error("zfs command failed", &output))
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn zfs_unique_token() -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("{}-{}", std::process::id(), nanos)
+}
+
+/// The dataset whose mountpoint IS `path` (so `path` is a dataset root), or
+/// `None` when `path` is merely inside a larger dataset, is not on ZFS, or ZFS
+/// cannot be queried (e.g. no privilege). The distinction matters: snapshotting
+/// the *containing* dataset would clone the whole repository, not this one
+/// workspace/snapshot.
+#[cfg(target_os = "linux")]
+fn zfs_dataset_rooted_at(path: &Path) -> Option<String> {
+    let output = run_zfs(&[
+        "list",
+        "-H",
+        "-o",
+        "name,mountpoint",
+        &path.to_string_lossy(),
+    ])
+    .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let line = String::from_utf8_lossy(&output.stdout);
+    let (name, mountpoint) = line.trim().split_once('\t')?;
+    let same = fs::canonicalize(mountpoint).ok()? == fs::canonicalize(path).ok()?;
+    same.then(|| name.to_string())
+}
+
+/// The dataset that contains `path`'s nearest existing ancestor.
+#[cfg(target_os = "linux")]
+fn zfs_containing_dataset(path: &Path) -> Option<String> {
+    let probe = existing_probe_path(path);
+    let output = run_zfs(&["list", "-H", "-o", "name", &probe.to_string_lossy()]).ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let name = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    (!name.is_empty()).then_some(name)
+}
+
+/// Copy-on-write `source_ds` to a new dataset mounted at `workspace_path`:
+/// `zfs snapshot` + `zfs clone`, with compression and recordsize set EXPLICITLY
+/// (a clone inherits them from its dataset-tree parent, not from the origin
+/// snapshot — the documented trap).
+#[cfg(target_os = "linux")]
+fn zfs_clone_dataset(source_ds: &str, workspace_path: &Path) -> std::io::Result<()> {
+    if let Some(parent) = workspace_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let token = zfs_unique_token();
+    let snap = format!("{source_ds}@gfsco-{token}");
+    let clone_ds = match source_ds.rsplit_once('/') {
+        Some((parent, _)) => format!("{parent}/gfsco-{token}"),
+        None => format!("{source_ds}/gfsco-{token}"),
+    };
+    zfs_ok(&["snapshot", &snap])?;
+
+    let compression = format!("compression={ZFS_COMPRESSION}");
+    let recordsize = format!("recordsize={ZFS_RECORDSIZE}");
+    let mountpoint = format!("mountpoint={}", workspace_path.to_string_lossy());
+    let clone_res = zfs_ok(&[
+        "clone",
+        "-o",
+        &compression,
+        "-o",
+        &recordsize,
+        "-o",
+        &mountpoint,
+        &snap,
+        &clone_ds,
+    ]);
+    if clone_res.is_err() {
+        // Roll back the snapshot we just took — plain destroy, never -R.
+        let _ = zfs_ok(&["destroy", &snap]);
+    }
+    clone_res
+}
+
+/// Make `path` its own ZFS dataset, so the commit adapter later snapshots
+/// exactly this workspace rather than the dataset that contains it. Mirrors
+/// `ensure_workspace_subvolume` for btrfs; no-op when `path` is already a
+/// dataset root.
+#[cfg(target_os = "linux")]
+fn ensure_workspace_dataset(path: &Path) -> std::io::Result<()> {
+    if zfs_dataset_rooted_at(path).is_some() {
+        return Ok(());
+    }
+    if path.exists() && path.read_dir()?.next().is_some() {
+        return Err(std::io::Error::other(format!(
+            "cannot convert non-empty workspace directory '{}' into a zfs dataset",
+            path.display()
+        )));
+    }
+    let parent_ds = zfs_containing_dataset(path).ok_or_else(|| {
+        std::io::Error::other(format!(
+            "cannot resolve the ZFS dataset that would contain '{}'",
+            path.display()
+        ))
+    })?;
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let new_ds = format!("{parent_ds}/gfsws-{}", zfs_unique_token());
+    let compression = format!("compression={ZFS_COMPRESSION}");
+    let recordsize = format!("recordsize={ZFS_RECORDSIZE}");
+    let mountpoint = format!("mountpoint={}", path.to_string_lossy());
+    zfs_ok(&[
+        "create",
+        "-o",
+        &compression,
+        "-o",
+        &recordsize,
+        "-o",
+        &mountpoint,
+        &new_ds,
+    ])
+}
+
 #[cfg(target_os = "linux")]
 fn populate_workspace_from_snapshot(
     snapshot_dir: &Path,
     workspace_path: &Path,
 ) -> std::io::Result<()> {
+    // ZFS: clone the snapshot's dataset to the workspace (copy-on-write, KiB)
+    // instead of a full copy. Only when the snapshot dir is its OWN dataset —
+    // the commit adapter mounts a clone there, so it is. A failure (e.g. missing
+    // privilege) degrades to the copy below rather than breaking the checkout.
+    if is_zfs(existing_probe_path(snapshot_dir))
+        && let Some(ds) = zfs_dataset_rooted_at(snapshot_dir)
+    {
+        match zfs_clone_dataset(&ds, workspace_path) {
+            Ok(()) => return Ok(()),
+            Err(e) => tracing::warn!(
+                error = %e,
+                snapshot_dir = %snapshot_dir.display(),
+                "zfs clone checkout failed; falling back to a full copy"
+            ),
+        }
+    }
+
     if is_btrfs(existing_probe_path(snapshot_dir)) && is_btrfs_subvolume(snapshot_dir) {
         return snapshot_btrfs_subvolume(snapshot_dir, workspace_path, false);
     }
@@ -343,6 +527,18 @@ fn populate_workspace_from_snapshot(
 
 #[cfg(target_os = "linux")]
 fn create_empty_workspace(path: &Path) -> std::io::Result<()> {
+    if is_zfs(existing_probe_path(path)) {
+        match ensure_workspace_dataset(path) {
+            Ok(()) => return Ok(()),
+            Err(e) => tracing::warn!(
+                error = %e,
+                path = %path.display(),
+                "could not create a zfs workspace dataset; using a plain directory \
+                 (commits from here will be full copies)"
+            ),
+        }
+    }
+
     if is_btrfs(existing_probe_path(path)) {
         return ensure_workspace_subvolume(path);
     }
@@ -462,7 +658,19 @@ impl Repository for GfsRepository {
         #[cfg(target_os = "linux")]
         {
             let gfs_dir = path.join(GFS_DIR);
-            if is_btrfs(&gfs_dir) {
+            if is_zfs(&gfs_dir) {
+                let workspace_data_dir =
+                    repo_layout::get_workspace_data_dir_for_head(path).map_err(map_err)?;
+                // Graceful: a non-root host (no ZFS privilege) keeps a plain
+                // directory and full-copy commits rather than failing `init`.
+                if let Err(e) = ensure_workspace_dataset(&workspace_data_dir) {
+                    tracing::warn!(
+                        error = %e,
+                        "init: could not create a zfs workspace dataset; commits will be \
+                         full copies until the workspace is its own dataset"
+                    );
+                }
+            } else if is_btrfs(&gfs_dir) {
                 let workspace_data_dir =
                     repo_layout::get_workspace_data_dir_for_head(path).map_err(map_err)?;
                 ensure_workspace_subvolume(&workspace_data_dir).map_err(RepositoryError::Io)?;
@@ -1695,5 +1903,128 @@ description = "test"
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .collect();
         assert_eq!(names, vec!["feat".to_string()]);
+    }
+
+    /// Live ZFS checkout copy-on-write, against a real pool. Self-skips unless
+    /// `GFS_ZFS_TEST_POOL` names a scratch pool; must run as root. Exercises the
+    /// real `populate_workspace_from_snapshot` (checkout restore) and
+    /// `create_empty_workspace`.
+    ///
+    /// SAFETY: every dataset created or destroyed is under `<pool>/`, and every
+    /// destroy asserts that prefix and never the pool root.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn zfs_checkout_restore_is_copy_on_write() {
+        let Ok(pool) = std::env::var("GFS_ZFS_TEST_POOL") else {
+            eprintln!("skipping: set GFS_ZFS_TEST_POOL=<scratch pool> to run");
+            return;
+        };
+        assert!(!pool.is_empty());
+        let prefix = format!("{pool}/");
+
+        fn used_bytes(ds: &str, prop: &str) -> u64 {
+            run_zfs(&["get", "-Hp", "-o", "value", prop, ds])
+                .ok()
+                .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse().ok())
+                .unwrap_or(0)
+        }
+        let sync = || {
+            let _ = Command::new("zpool").args(["sync", &pool]).output();
+        };
+        let destroy = |name: &str| {
+            assert!(
+                name.starts_with(&prefix) && name.trim_end_matches('/') != pool,
+                "SAFETY: refusing to destroy '{name}'"
+            );
+            let _ = run_zfs(&["destroy", "-r", name]);
+        };
+
+        // A "snapshot dir" = its own dataset, as the commit adapter leaves one.
+        let pid = std::process::id();
+        let snap_ds = format!("{pool}/co{pid}snap");
+        let snap_dir = format!("/{snap_ds}");
+        let _ = run_zfs(&["destroy", "-r", &snap_ds]);
+        let comp = format!("compression={ZFS_COMPRESSION}");
+        let mp = format!("mountpoint={snap_dir}");
+        assert!(
+            run_zfs(&["create", "-o", &comp, "-o", &mp, &snap_ds])
+                .unwrap()
+                .status
+                .success(),
+            "create snapshot dataset"
+        );
+
+        // Deterministic incompressible payload so `referenced` is real.
+        let payload: Vec<u8> = {
+            let mut x: u64 = 0x1234_5678_9abc_def0;
+            (0..16 * 1024 * 1024)
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    (x & 0xff) as u8
+                })
+                .collect()
+        };
+        let snap_db = Path::new(&snap_dir).join("db.data");
+        fs::write(&snap_db, &payload).unwrap();
+        sync();
+
+        // THE function under test: a checkout/branch workspace restore.
+        let ws = Path::new(&snap_dir)
+            .parent()
+            .unwrap()
+            .join(format!("co{pid}ws"));
+        populate_workspace_from_snapshot(Path::new(&snap_dir), &ws).expect("populate");
+        sync();
+
+        // It is now its own dataset, copy-on-write: used ~0, referenced ~16 MiB.
+        let ws_ds = zfs_dataset_rooted_at(&ws)
+            .expect("checkout workspace must be its own zfs dataset (copy-on-write)");
+        let used = used_bytes(&ws_ds, "used");
+        let referenced = used_bytes(&ws_ds, "referenced");
+        eprintln!("checkout workspace {ws_ds}: used={used} referenced={referenced}");
+        assert!(
+            used < 1024 * 1024,
+            "checkout must cost KiB, not the data size (used={used})"
+        );
+        assert!(
+            referenced > 10 * 1024 * 1024,
+            "workspace references the data (referenced={referenced})"
+        );
+        assert_eq!(
+            fs::read(ws.join("db.data")).unwrap(),
+            payload,
+            "DB bytes round-trip intact"
+        );
+
+        // Writing the workspace leaves the snapshot dir untouched.
+        fs::write(ws.join("db.data"), vec![0xABu8; 4096]).unwrap();
+        sync();
+        assert_eq!(
+            fs::read(&snap_db).unwrap(),
+            payload,
+            "snapshot dir unchanged after workspace write"
+        );
+
+        // A fresh empty workspace also becomes its own dataset.
+        let empty = Path::new(&snap_dir)
+            .parent()
+            .unwrap()
+            .join(format!("co{pid}empty"));
+        create_empty_workspace(&empty).expect("create_empty_workspace");
+        assert!(
+            zfs_dataset_rooted_at(&empty).is_some(),
+            "an empty workspace must be its own dataset"
+        );
+
+        // Teardown (prefix-gated to the scratch pool).
+        if let Some(ds) = zfs_dataset_rooted_at(&ws) {
+            destroy(&ds);
+        }
+        if let Some(ds) = zfs_dataset_rooted_at(&empty) {
+            destroy(&ds);
+        }
+        destroy(&snap_ds);
     }
 }
