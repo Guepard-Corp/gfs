@@ -74,7 +74,10 @@ async fn storage_for_repo(repo_path: &std::path::Path) -> Arc<dyn StoragePort> {
             .expect("kubernetes storage init");
         return Arc::new(s);
     }
-    if gfs_storage_btrfs::is_btrfs(&repo_path.join(GFS_DIR)) {
+    let gfs_dir = repo_path.join(GFS_DIR);
+    if gfs_storage_zfs::is_zfs(&gfs_dir) {
+        Arc::new(gfs_storage_zfs::ZfsStorage::from_repo(repo_path))
+    } else if gfs_storage_btrfs::is_btrfs(&gfs_dir) {
         Arc::new(gfs_storage_btrfs::BtrfsStorage::from_repo(repo_path))
     } else {
         Arc::new(gfs_storage_file::FileStorage::new())

@@ -1306,7 +1306,11 @@ async fn run_storage(action: StorageAction, json_output: bool) -> Result<()> {
 
     #[cfg(target_os = "linux")]
     {
-        if gfs_storage_btrfs::is_btrfs(storage_action_path(&action)) {
+        let action_path = storage_action_path(&action);
+        if gfs_storage_zfs::is_zfs(action_path) {
+            let storage = gfs_storage_zfs::ZfsStorage::new();
+            dispatch_storage(&storage, action, json_output).await
+        } else if gfs_storage_btrfs::is_btrfs(action_path) {
             let storage = gfs_storage_btrfs::BtrfsStorage::new();
             dispatch_storage(&storage, action, json_output).await
         } else {

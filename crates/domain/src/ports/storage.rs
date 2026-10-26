@@ -189,7 +189,8 @@ pub trait StoragePort: Send + Sync {
     ///
     /// Default no-op: a snapshot that lives under the repository's own
     /// `.gfs/snapshots` costs nothing outside it. An adapter whose snapshots are
-    /// separate objects (a Kubernetes `VolumeSnapshot`) removes them here.
+    /// separate objects (a Kubernetes `VolumeSnapshot`, or a ZFS snapshot +
+    /// clone) removes them here.
     async fn discard_snapshot(&self, _snapshot_hash: &str) -> Result<()> {
         Ok(())
     }
