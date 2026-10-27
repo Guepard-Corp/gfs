@@ -127,7 +127,9 @@ pub fn zfs_recordsize_for(cfg: &GfsConfig) -> String {
         .map(|e| e.database_provider.trim().to_ascii_lowercase())
         .unwrap_or_default();
     match provider.as_str() {
-        "duckdb" | "duckdb-server" => "128K",
+        // Columnar/analytical engines scan faster at 128K with no space
+        // penalty under lz4 (measured: DuckDB and ClickHouse both).
+        "duckdb" | "duckdb-server" | "clickhouse" => "128K",
         _ => "16K",
     }
     .to_string()
@@ -586,6 +588,10 @@ mod tests {
         );
         assert_eq!(
             zfs_recordsize_for(&config_with(Some("duckdb-server"), None)),
+            "128K"
+        );
+        assert_eq!(
+            zfs_recordsize_for(&config_with(Some("clickhouse"), None)),
             "128K"
         );
         assert_eq!(
