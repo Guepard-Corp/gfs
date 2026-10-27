@@ -129,6 +129,7 @@ fn from_storage_config_reads_compression_override() {
     let cfg = StorageConfig {
         compression: Some("zstd".into()),
         enable_reflink: true,
+        recordsize: None,
     };
     let s = ZfsStorage::from_storage_config(Some(&cfg));
     assert_eq!(s.compression, "zstd");
@@ -136,6 +137,57 @@ fn from_storage_config_reads_compression_override() {
 
     let d = ZfsStorage::from_storage_config(None);
     assert_eq!(d.compression, DEFAULT_COMPRESSION);
+}
+
+/// `from_repo` resolves recordsize from the repo config: the per-provider
+/// default (128K for duckdb) and an explicit `[storage].recordsize` override.
+#[test]
+fn from_repo_resolves_recordsize_per_provider_and_override() {
+    use gfs_domain::model::config::{EnvironmentConfig, GfsConfig, StorageConfig};
+
+    fn write_repo(dir: &std::path::Path, provider: &str, recordsize: Option<&str>) {
+        let cfg = GfsConfig {
+            mount_point: None,
+            version: String::new(),
+            description: String::new(),
+            user: None,
+            environment: Some(EnvironmentConfig {
+                database_provider: provider.to_string(),
+                database_version: "1".into(),
+                database_port: None,
+                display_name: None,
+            }),
+            runtime: None,
+            storage: recordsize.map(|rs| StorageConfig {
+                compression: None,
+                enable_reflink: false,
+                recordsize: Some(rs.to_string()),
+            }),
+            compute: None,
+            deleted_branch_retention_days: None,
+        };
+        std::fs::create_dir_all(dir.join(".gfs")).expect("mk .gfs");
+        cfg.save(dir).expect("save config");
+    }
+
+    let duck = tempfile::tempdir().unwrap();
+    write_repo(duck.path(), "duckdb", None);
+    assert_eq!(ZfsStorage::from_repo(duck.path()).recordsize, "128K");
+
+    let pg = tempfile::tempdir().unwrap();
+    write_repo(pg.path(), "postgres", None);
+    assert_eq!(ZfsStorage::from_repo(pg.path()).recordsize, "16K");
+
+    let over = tempfile::tempdir().unwrap();
+    write_repo(over.path(), "duckdb", Some("16K"));
+    assert_eq!(ZfsStorage::from_repo(over.path()).recordsize, "16K");
+
+    // No repo/config at all -> the hardcoded fallback default.
+    let empty = tempfile::tempdir().unwrap();
+    assert_eq!(
+        ZfsStorage::from_repo(empty.path()).recordsize,
+        DEFAULT_RECORDSIZE
+    );
 }
 
 // ---------------------------------------------------------------------------

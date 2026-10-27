@@ -54,7 +54,7 @@ use std::process::Output;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use gfs_domain::model::config::{GfsConfig, StorageConfig};
+use gfs_domain::model::config::{GfsConfig, StorageConfig, zfs_recordsize_for};
 use gfs_domain::ports::storage::{
     CloneOptions, MountStatus, Quota, Result, Snapshot, SnapshotId, SnapshotOptions, StorageError,
     StoragePort, VolumeId, VolumeStatus,
@@ -302,11 +302,20 @@ impl ZfsStorage {
         Self::default()
     }
 
-    /// Build from a repository's `[storage]` config (compression override only;
-    /// recordsize keeps the measured default — see [`DEFAULT_RECORDSIZE`]).
+    /// Build from a repository's config: compression from `[storage]`, and
+    /// recordsize resolved by [`zfs_recordsize_for`] — an explicit
+    /// `[storage].recordsize` if set, else the per-database-provider default
+    /// (128K for DuckDB, 16K for Postgres and others). Falls back to
+    /// [`DEFAULT_RECORDSIZE`] when the repository has no readable config.
     pub fn from_repo(repo_path: &Path) -> Self {
-        let storage = GfsConfig::load(repo_path).ok().and_then(|c| c.storage);
-        Self::from_storage_config(storage.as_ref())
+        match GfsConfig::load(repo_path) {
+            Ok(cfg) => {
+                let mut storage = Self::from_storage_config(cfg.storage.as_ref());
+                storage.recordsize = zfs_recordsize_for(&cfg);
+                storage
+            }
+            Err(_) => Self::from_storage_config(None),
+        }
     }
 
     pub fn from_storage_config(storage: Option<&StorageConfig>) -> Self {

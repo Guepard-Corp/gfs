@@ -408,10 +408,31 @@ fn zfs_containing_dataset(path: &Path) -> Option<String> {
     (!name.is_empty()).then_some(name)
 }
 
+/// Resolve the ZFS recordsize for datasets created under `path`: find the repo
+/// root (nearest ancestor containing a `.gfs` directory), read its config, and
+/// apply the provider-aware default from `zfs_recordsize_for` (an explicit
+/// `[storage].recordsize`, else 128K for DuckDB / 16K for Postgres and others).
+/// Falls back to [`ZFS_RECORDSIZE`] when no repository or config is found.
+#[cfg(target_os = "linux")]
+fn zfs_recordsize_for_path(path: &Path) -> String {
+    let mut cur = Some(path);
+    while let Some(dir) = cur {
+        if dir.join(GFS_DIR).is_dir() {
+            if let Ok(cfg) = GfsConfig::load(dir) {
+                return crate::model::config::zfs_recordsize_for(&cfg);
+            }
+            break;
+        }
+        cur = dir.parent();
+    }
+    ZFS_RECORDSIZE.to_string()
+}
+
 /// Copy-on-write `source_ds` to a new dataset mounted at `workspace_path`:
 /// `zfs snapshot` + `zfs clone`, with compression and recordsize set EXPLICITLY
 /// (a clone inherits them from its dataset-tree parent, not from the origin
-/// snapshot — the documented trap).
+/// snapshot — the documented trap). recordsize follows the repo's config /
+/// per-provider default via [`zfs_recordsize_for_path`].
 #[cfg(target_os = "linux")]
 fn zfs_clone_dataset(source_ds: &str, workspace_path: &Path) -> std::io::Result<()> {
     if let Some(parent) = workspace_path.parent() {
@@ -426,7 +447,7 @@ fn zfs_clone_dataset(source_ds: &str, workspace_path: &Path) -> std::io::Result<
     zfs_ok(&["snapshot", &snap])?;
 
     let compression = format!("compression={ZFS_COMPRESSION}");
-    let recordsize = format!("recordsize={ZFS_RECORDSIZE}");
+    let recordsize = format!("recordsize={}", zfs_recordsize_for_path(workspace_path));
     let mountpoint = format!("mountpoint={}", workspace_path.to_string_lossy());
     let clone_res = zfs_ok(&[
         "clone",
@@ -472,7 +493,7 @@ fn ensure_workspace_dataset(path: &Path) -> std::io::Result<()> {
     }
     let new_ds = format!("{parent_ds}/gfsws-{}", zfs_unique_token());
     let compression = format!("compression={ZFS_COMPRESSION}");
-    let recordsize = format!("recordsize={ZFS_RECORDSIZE}");
+    let recordsize = format!("recordsize={}", zfs_recordsize_for_path(path));
     let mountpoint = format!("mountpoint={}", path.to_string_lossy());
     zfs_ok(&[
         "create",
