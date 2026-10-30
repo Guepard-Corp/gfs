@@ -478,10 +478,13 @@ impl<R: DatabaseProviderRegistry> CheckoutRepoUseCase<R> {
             .require_container()
             .map_err(|e| CheckoutRepoError::Compute(ComputeError::Internal(e.to_string())))?;
         let mut definition = container.definition_with_overrides(&params);
-        let recorded_image = crate::model::config::GfsConfig::load(path)
-            .ok()
-            .and_then(|config| config.compute_image());
-        if let Some(image) = recorded_image {
+        let recorded = crate::model::config::GfsConfig::load(path).ok();
+        // Re-apply the recorded resource profile on checkout re-provision, mirroring
+        // the k8s adapter (compute-kubernetes/checkout.rs): the repository is the
+        // authoritative copy, so a Docker rebuild from the provider default does not
+        // silently drop the limits. compute-docker turns this into HostConfig.memory.
+        definition.resources = recorded.as_ref().and_then(|c| c.compute_resources());
+        if let Some(image) = recorded.and_then(|config| config.compute_image()) {
             definition.image = image;
         } else if !environment.database_version.is_empty() {
             let base = definition
