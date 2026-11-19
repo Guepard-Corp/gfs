@@ -1235,10 +1235,6 @@ impl LocalEngine for SqliteProvider {
             if cols.is_empty() {
                 continue;
             }
-            let quoted: Vec<String> = cols.iter().map(|c| value_literal(&ident(c))).collect();
-            // The whole `INSERT INTO "t" VALUES(` prefix is one SQL string
-            // literal; embedding the quoted identifier on its own would end the
-            // literal early and produce a syntax error.
             // Columns are named rather than positional: a table with generated
             // columns has fewer insertable columns than declared ones, and a
             // virtual table has hidden ones, so positional values would
@@ -1249,23 +1245,38 @@ impl LocalEngine for SqliteProvider {
                 ident(&table),
                 column_list
             ));
-            let sql = format!(
-                "SELECT {} || {} || ');' FROM {}",
-                prefix,
-                quoted.join(" || ',' || "),
-                ident(&table)
-            );
+            // Bound expression depth even at SQLite's maximum table width,
+            // while keeping narrow rows in a single result column.
+            const COLUMNS_PER_CHUNK: usize = 100;
+            let mut sql = format!("SELECT {prefix} || ");
+            for (i, col) in cols.iter().enumerate() {
+                if i > 0 {
+                    sql.push_str(if i % COLUMNS_PER_CHUNK == 0 {
+                        ","
+                    } else {
+                        " || ',' || "
+                    });
+                }
+                sql.push_str(&value_literal(&ident(col)));
+            }
+            sql.push_str(&format!(" || ');' FROM {}", ident(&table)));
             let mut stmt = conn
                 .prepare(&sql)
                 .map_err(|e| ProviderError::InvalidParams(format!("dump of '{table}': {e}")))?;
             let rows = stmt
-                .query_map([], |r| r.get::<_, String>(0))
+                .query_map([], |r| {
+                    for i in 0..cols.len().div_ceil(COLUMNS_PER_CHUNK) {
+                        if i > 0 {
+                            out.push(',');
+                        }
+                        out.push_str(r.get_ref(i)?.as_str()?);
+                    }
+                    out.push('\n');
+                    Ok(())
+                })
                 .map_err(|e| ProviderError::InvalidParams(format!("dump of '{table}': {e}")))?;
             for row in rows {
-                out.push_str(&row.map_err(|e| {
-                    ProviderError::InvalidParams(format!("dump of '{table}': {e}"))
-                })?);
-                out.push('\n');
+                row.map_err(|e| ProviderError::InvalidParams(format!("dump of '{table}': {e}")))?;
             }
         }
         // AUTOINCREMENT counters, before the trailing DDL and after the rows
