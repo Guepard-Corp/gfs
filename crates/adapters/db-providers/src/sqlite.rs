@@ -3000,6 +3000,73 @@ mod tests {
         assert!(!out.contains("ignored"), "{out}");
     }
 
+    #[test]
+    fn wide_tables_survive_a_dump() {
+        let src = tempfile::tempdir().unwrap();
+        let conn = rusqlite::Connection::open(src.path().join(DB_FILENAME)).unwrap();
+        let max_columns: usize = conn
+            .query_row(
+                "SELECT substr(compile_options, 12) FROM pragma_compile_options \
+                 WHERE compile_options LIKE 'MAX_COLUMN=%'",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .unwrap()
+            .parse()
+            .unwrap();
+        for width in [101, max_columns] {
+            let columns = (0..width)
+                .map(|i| {
+                    let value = match i % 6 {
+                        0 => format!("'value {i}''quoted'"),
+                        1 => "NULL".to_string(),
+                        2 => format!("-{i}"),
+                        3 => format!("{i}.25"),
+                        4 => format!("X'{i:08x}'"),
+                        _ => "CAST(X'610062' AS TEXT)".to_string(),
+                    };
+                    format!("{value} AS {}", ident(&format!("c{i}'\"")))
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            conn.execute_batch(&format!(
+                "CREATE TABLE wide{width} AS SELECT {columns};
+                 CREATE TABLE empty{width} AS SELECT * FROM wide{width} WHERE 0;"
+            ))
+            .unwrap();
+        }
+
+        let dump = src.path().join("d.sql");
+        let p = SqliteProvider::new();
+        p.export(&params_for_dir(src.path()), "sql", &dump)
+            .expect("a valid wide table must export");
+        let dst = tempfile::tempdir().unwrap();
+        p.import(&params_for_dir(dst.path()), "sql", &dump)
+            .expect("a wide dump must replay");
+
+        let back = rusqlite::Connection::open(dst.path().join(DB_FILENAME)).unwrap();
+        for width in [101, max_columns] {
+            for table in [format!("wide{width}"), format!("empty{width}")] {
+                let sql = format!("SELECT * FROM {table}");
+                let mut before = conn.prepare(&sql).unwrap();
+                let mut after = back.prepare(&sql).unwrap();
+                let mut before = before.query([]).unwrap();
+                let mut after = after.query([]).unwrap();
+                while let Some(row) = before.next().unwrap() {
+                    let restored = after.next().unwrap().expect("the stored row must survive");
+                    for i in 0..width {
+                        assert_eq!(
+                            row.get::<_, rusqlite::types::Value>(i).unwrap(),
+                            restored.get::<_, rusqlite::types::Value>(i).unwrap(),
+                            "{table} column {i}"
+                        );
+                    }
+                }
+                assert!(after.next().unwrap().is_none());
+            }
+        }
+    }
+
     /// The only assertion that means anything for export: replay the dump into
     /// an empty database and compare what comes back. Asserting on the dump
     /// text — or on a command string, as the previous container-shaped specs
