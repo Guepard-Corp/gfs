@@ -155,10 +155,10 @@ pub struct ExecOutput {
 pub struct ComputeCapabilities {
     pub supports_stream_snapshot: bool,
     pub supports_exec_as_root: bool,
-    /// `true` when `pause()` does not freeze the database, so a read-only exec
-    /// (e.g. schema extraction) may run concurrently with the snapshot without
-    /// observing or perturbing an in-flight freeze. Defaults to `false`, which
-    /// forces the safe, strictly-sequential commit path.
+    /// `true` when `pause()` does not freeze the database. The database keeps
+    /// taking writes during a commit, so the commit captures the volume first
+    /// and reads the schema after. Defaults to `false`: the schema is read, then
+    /// the database is frozen and captured.
     pub db_live_during_snapshot: bool,
 }
 
@@ -177,6 +177,14 @@ pub struct StartOptions {
 
     /// Whether to wait until the instance reaches `Running` before returning.
     pub wait: bool,
+
+    /// CPU and memory to enforce on the instance from this start on. `None`
+    /// leaves whatever it already has.
+    ///
+    /// An instance built before its database declared any keeps running
+    /// unconstrained until something rebuilds it; this lets the next start apply
+    /// the declaration instead of waiting for a rebuild that may never come.
+    pub resources: Option<ComputeResources>,
 }
 
 /// Options controlling how logs are streamed or fetched.

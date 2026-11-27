@@ -5,13 +5,14 @@
 //! - `gfs branch <name> <start>` — create a new branch at a specific commit/branch
 //! - `gfs branch -d <name>` — delete a branch
 
+use crate::println_safe;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use gfs_domain::adapters::gfs_repository::GfsRepository;
 use gfs_domain::model::config::{DEFAULT_DELETED_RETENTION_DAYS, GfsConfig};
-use gfs_domain::model::layout::{DETACHED_WORKSPACE_SEGMENT, GFS_DIR, HEADS_DIR, REFS_DIR};
+use gfs_domain::model::layout::{GFS_DIR, HEADS_DIR, REFS_DIR};
 use gfs_domain::ports::repository::Repository;
 use gfs_domain::repo_utils::repo_layout;
 use serde_json::json;
@@ -72,13 +73,13 @@ fn list_branches(repo_path: &std::path::Path, json_output: bool) -> Result<()> {
     let branches = list_branch_tips(repo_path, false)?;
     if branches.is_empty() {
         if json_output {
-            println!(
+            println_safe!(
                 "{}",
                 serde_json::to_string_pretty(&json!({ "branches": [] }))?
-            );
+            )?;
             return Ok(());
         }
-        println!("  (no branches)");
+        println_safe!("  (no branches)")?;
         return Ok(());
     }
 
@@ -115,10 +116,10 @@ fn list_branches(repo_path: &std::path::Path, json_output: bool) -> Result<()> {
                 })
             })
             .collect();
-        println!(
+        println_safe!(
             "{}",
             serde_json::to_string_pretty(&json!({ "branches": out }))?
-        );
+        )?;
         return Ok(());
     }
 
@@ -135,15 +136,15 @@ fn list_branches(repo_path: &std::path::Path, json_output: bool) -> Result<()> {
         };
 
         if *name == current {
-            println!(
+            println_safe!(
                 "  {} {} {} {}",
                 gold("*"),
                 green(name),
                 dimmed(short_hash),
                 subject
-            );
+            )?;
         } else {
-            println!("    {} {} {}", cyan(name), dimmed(short_hash), subject);
+            println_safe!("    {} {} {}", cyan(name), dimmed(short_hash), subject)?;
         }
     }
 
@@ -201,7 +202,7 @@ async fn create_branch(
         let start_label = start_point.unwrap_or("HEAD");
 
         if json_output {
-            println!(
+            println_safe!(
                 "{}",
                 serde_json::to_string_pretty(&json!({
                     "action": "create",
@@ -209,18 +210,18 @@ async fn create_branch(
                     "hash": commit_hash,
                     "start_point": start_label,
                 }))?
-            );
+            )?;
             return Ok(());
         }
 
         let short_hash = &commit_hash[..7.min(commit_hash.len())];
-        println!(
+        println_safe!(
             "{} Created branch '{}' at {} ({})",
             green("✓"),
             cyan(name),
             start_label,
             dimmed(short_hash)
-        );
+        )?;
     }
 
     Ok(())
@@ -269,21 +270,11 @@ fn delete_branch(repo_path: &std::path::Path, name: &str, json_output: bool) -> 
     // workspace. Reported rather than ignored: a workspace that silently failed
     // to go is exactly the state this is meant to prevent.
     let workspace = repo_layout::branch_workspace_dir(repo_path, name);
-    // For one name this path is not a branch's workspace but a namespace root. A
-    // branch's workspace is `workspaces/<branch>`, and `detached` is also the
-    // segment holding every detached working copy, so deleting a branch of that
-    // name removed all of them -- silently, at exit 0, including uncommitted work.
-    // `validate_branch_name` refuses the name now, so no new branch reaches here;
-    // a repository that already carries one still can, which is why this guard
-    // exists as well as the refusal.
-    if workspace.exists() && name == DETACHED_WORKSPACE_SEGMENT {
-        println!(
-            "  its workspace path is {}, which is the directory holding every detached \
-             working copy — left in place rather than removed.\n  Move anything you need \
-             out of it; `gfs destroy` reclaims it with the repository",
-            workspace.display()
-        );
-    } else if workspace.exists() {
+    // For `detached` this path would be the directory holding every detached
+    // working copy, not one branch's workspace. `validate_branch_name` at the top
+    // refuses that name -- also for a `detached` branch an older gfs created -- so
+    // it never reaches here.
+    if workspace.exists() {
         #[cfg(unix)]
         let _ = std::process::Command::new("chmod")
             .args(["-R", "u+w"])
@@ -312,7 +303,7 @@ fn delete_branch(repo_path: &std::path::Path, name: &str, json_output: bool) -> 
     }
 
     if json_output {
-        println!(
+        println_safe!(
             "{}",
             serde_json::to_string_pretty(&json!({
                 "action": "delete",
@@ -320,17 +311,17 @@ fn delete_branch(repo_path: &std::path::Path, name: &str, json_output: bool) -> 
                 "commit": deleted.commit_hash,
                 "recoverable": true,
             }))?
-        );
+        )?;
         return Ok(());
     }
 
-    println!("{} Deleted branch '{}'", green("✓"), name);
-    println!(
+    println_safe!("{} Deleted branch '{}'", green("✓"), name)?;
+    println_safe!(
         "  {}",
         dimmed(format!(
             "restore with: gfs branch --restore {name}  (restores committed work)"
         ))
-    );
+    )?;
     Ok(())
 }
 
@@ -403,25 +394,25 @@ fn list_deleted(repo_path: &std::path::Path, json_output: bool) -> Result<()> {
                 })
             })
             .collect();
-        println!(
+        println_safe!(
             "{}",
             serde_json::to_string_pretty(&json!({ "deleted": rows }))?
-        );
+        )?;
         return Ok(());
     }
 
     if entries.is_empty() {
-        println!("{}", dimmed("No deleted branches are recoverable."));
+        println_safe!("{}", dimmed("No deleted branches are recoverable."))?;
         return Ok(());
     }
 
-    println!(
+    println_safe!(
         "{}",
         dimmed(format!(
             "Recoverable for {} days after deletion:",
             deleted_retention_days(repo_path)
         ))
-    );
+    )?;
     // Entries are newest-first, so the first occurrence of a name is the one
     // `--restore` would pick. Repeated deletions of the same name are shown
     // rather than collapsed, but only one of them is actionable.
@@ -430,16 +421,16 @@ fn list_deleted(repo_path: &std::path::Path, json_output: bool) -> Result<()> {
         let short: String = d.commit_hash.chars().take(7).collect();
         let newest = !seen.contains(&d.name.as_str());
         seen.push(d.name.as_str());
-        println!(
+        println_safe!(
             "  {}  {}  {}{}",
             cyan(&d.name),
             gold(&short),
             dimmed(format_age(d.deleted_at_ms)),
             if newest { "" } else { " (older deletion)" }
-        );
+        )?;
     }
-    println!();
-    println!("{}", dimmed("restore with: gfs branch --restore <name>"));
+    println_safe!()?;
+    println_safe!("{}", dimmed("restore with: gfs branch --restore <name>"))?;
     Ok(())
 }
 
@@ -541,27 +532,27 @@ fn restore_branch(repo_path: &std::path::Path, name: &str, json_output: bool) ->
             .with_context(|| format!("failed to restore branch '{}'", name))?;
 
     if json_output {
-        println!(
+        println_safe!(
             "{}",
             serde_json::to_string_pretty(&json!({
                 "action": "restore",
                 "branch": restored.name,
                 "commit": restored.commit_hash,
             }))?
-        );
+        )?;
         return Ok(());
     }
 
     let short: String = restored.commit_hash.chars().take(7).collect();
-    println!(
+    println_safe!(
         "{} Restored branch '{}' at {}",
         green("\u{2713}"),
         restored.name,
         gold(&short)
-    );
-    println!(
+    )?;
+    println_safe!(
         "  {}",
         dimmed(format!("check it out with: gfs checkout {}", restored.name))
-    );
+    )?;
     Ok(())
 }

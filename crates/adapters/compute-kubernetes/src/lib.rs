@@ -15,16 +15,17 @@ use std::path::{Path, PathBuf};
 use async_trait::async_trait;
 use chrono::Utc;
 use gfs_domain::ports::compute::{
-    Compute, ComputeCapabilities, ComputeDefinition, ComputeError, ExecOutput,
+    Compute, ComputeCapabilities, ComputeDefinition, ComputeError, ComputeResources, ExecOutput,
     InstanceConnectionInfo, InstanceId, InstanceState, InstanceStatus, LogEntry, LogStream,
     LogsOptions, NodeAllocation, PortMapping, Result, RuntimeDescriptor, StartOptions, VolumeSeed,
 };
 use gfs_domain::ports::storage::{CloneOptions, SnapshotId, StoragePort, VolumeId};
 use k8s_openapi::api::apps::v1::StatefulSet;
 use k8s_openapi::api::core::v1::{
-    Container, EnvVarSource, PersistentVolumeClaim, PersistentVolumeClaimSpec, Pod,
-    PodSecurityContext, PodSpec, PodTemplateSpec, Probe, ResourceRequirements, Secret,
-    SecretKeySelector, Service, ServicePort, ServiceSpec, TCPSocketAction, Volume, VolumeMount,
+    Container, EnvVarSource, Event, KeyToPath, PersistentVolumeClaim, PersistentVolumeClaimSpec,
+    Pod, PodSecurityContext, PodSpec, PodTemplateSpec, Probe, ResourceRequirements, Secret,
+    SecretKeySelector, SecretVolumeSource, Service, ServicePort, ServiceSpec, TCPSocketAction,
+    Volume, VolumeMount,
 };
 use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{LabelSelector, ObjectMeta};
@@ -34,7 +35,17 @@ use kube::{Api, Client};
 use serde_json::json;
 
 const DEFAULT_NAMESPACE: &str = "gfs";
+
+// CSI NodePublishVolume answers NotFound when the volume no longer exists on the
+// driver; any other mount failure may still clear on its own.
+fn names_a_missing_volume(message: &str) -> bool {
+    message.contains("code = NotFound")
+}
 const DEFAULT_PVC_SIZE_GI: &str = "1";
+/// How long a destroy waits for the OpenEBS ZFS driver to let go of a
+/// database's volumes. Normally a few seconds: its snapshots drain, then the
+/// volumes go. A volume still held at the deadline is logged and left.
+const ZFS_RECLAIM_DEADLINE: std::time::Duration = std::time::Duration::from_secs(120);
 
 fn k8s_storage_class() -> Option<String> {
     std::env::var("GFS_K8S_STORAGE_CLASS")
@@ -59,6 +70,72 @@ fn k8s_schedule_node_name() -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+fn k8s_schedule_node_labels() -> Option<BTreeMap<String, String>> {
+    std::env::var("GFS_K8S_NODE_SELECTOR")
+        .ok()
+        .and_then(|raw| parse_node_selector(&raw))
+}
+
+fn parse_node_selector(raw: &str) -> Option<BTreeMap<String, String>> {
+    let labels: BTreeMap<String, String> = raw
+        .split(',')
+        .filter_map(|pair| {
+            let (key, value) = pair.split_once('=')?;
+            let key = key.trim();
+            (!key.is_empty()).then(|| (key.to_string(), value.trim().to_string()))
+        })
+        .collect();
+    (!labels.is_empty()).then_some(labels)
+}
+
+fn k8s_schedule_node_selector() -> Option<BTreeMap<String, String>> {
+    schedule_node_selector(k8s_schedule_node_name(), k8s_schedule_node_labels())
+}
+
+fn schedule_node_selector(
+    node_name: Option<String>,
+    node_labels: Option<BTreeMap<String, String>>,
+) -> Option<BTreeMap<String, String>> {
+    node_name
+        .map(|name| BTreeMap::from([("kubernetes.io/hostname".to_string(), name)]))
+        .or(node_labels)
+}
+
+fn k8s_tls_secret() -> Option<String> {
+    std::env::var("GFS_K8S_TLS_SECRET")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+const TLS_VOLUME: &str = "gfs-tls";
+const TLS_MOUNT_PATH: &str = "/etc/gfs-tls";
+
+fn tls_secret_volume(secret_name: &str) -> (Volume, VolumeMount) {
+    let item = |key: &str, mode: i32| KeyToPath {
+        key: key.to_string(),
+        path: key.to_string(),
+        mode: Some(mode),
+    };
+    let volume = Volume {
+        name: TLS_VOLUME.to_string(),
+        secret: Some(SecretVolumeSource {
+            secret_name: Some(secret_name.to_string()),
+            items: Some(vec![item("tls.crt", 0o444), item("tls.key", 0o400)]),
+            default_mode: Some(0o400),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let mount = VolumeMount {
+        name: TLS_VOLUME.to_string(),
+        mount_path: TLS_MOUNT_PATH.to_string(),
+        read_only: Some(true),
+        ..Default::default()
+    };
+    (volume, mount)
+}
+
 /// When true (default), Postgres Services are NodePort so `get_connection_info`
 /// can return a host:port reachable from outside the VPC (worker public IP/EIP).
 fn k8s_expose_nodeport() -> bool {
@@ -70,14 +147,6 @@ fn k8s_expose_nodeport() -> bool {
         Some("0" | "false" | "no") => false,
         Some(_) => true,
         None => true,
-    }
-}
-
-fn k8s_service_type() -> &'static str {
-    if k8s_expose_nodeport() {
-        "NodePort"
-    } else {
-        "ClusterIP"
     }
 }
 
@@ -129,7 +198,23 @@ fn pin_published_node_port(ports: &mut [PortMapping], node_port: Option<u16>) {
 /// path already did.
 ///
 /// A free function so it is testable without a live `Client`.
-fn service_ports_for(ports: &[PortMapping]) -> Vec<ServicePort> {
+pub const EXPOSURE_LABEL: &str = "gfs.guepard.run/exposure";
+pub const INTERNAL_EXPOSURE: &str = "internal";
+
+fn is_published(def: &ComputeDefinition) -> bool {
+    k8s_expose_nodeport()
+        && def.labels.get(EXPOSURE_LABEL).map(String::as_str) != Some(INTERNAL_EXPOSURE)
+}
+
+fn service_type_for(is_published: bool) -> &'static str {
+    if is_published {
+        "NodePort"
+    } else {
+        "ClusterIP"
+    }
+}
+
+fn service_ports_for(ports: &[PortMapping], is_published: bool) -> Vec<ServicePort> {
     ports
         .iter()
         .enumerate()
@@ -144,7 +229,7 @@ fn service_ports_for(ports: &[PortMapping]) -> Vec<ServicePort> {
                 name: Some(format!("p{}", p.compute_port)),
                 ..Default::default()
             };
-            if k8s_expose_nodeport() {
+            if is_published {
                 sp.node_port = if idx == 0 {
                     service_node_port_from_mapping(p)
                 } else {
@@ -407,8 +492,8 @@ fn labels_for(instance: &str) -> BTreeMap<String, String> {
 /// `ComputeResources::try_new` refuses a zero but is explicitly not a boundary —
 /// `Deserialize` builds the struct field by field and never calls it — so the
 /// decision about what a zero means belongs here, where the pod spec is built.
-fn resource_requirements_for(def: &ComputeDefinition) -> Option<ResourceRequirements> {
-    let declared = def.resources?;
+fn resource_requirements_for(resources: Option<ComputeResources>) -> Option<ResourceRequirements> {
+    let declared = resources?;
     if declared.cpu_millicores == 0 || declared.memory_mb == 0 {
         return None;
     }
@@ -428,6 +513,25 @@ fn resource_requirements_for(def: &ComputeDefinition) -> Option<ResourceRequirem
         limits: Some(BTreeMap::from([("memory".to_string(), memory)])),
         ..Default::default()
     })
+}
+
+/// The StatefulSet patch [`Compute::start`] sends: one replica, plus the `db`
+/// container's resources when the start declares them.
+///
+/// Sent as a strategic merge, which matches containers by name. A JSON merge
+/// patch would replace the whole container list with this one partial entry.
+/// Patching the template of a StatefulSet at zero replicas restarts nothing:
+/// the pod it scales up to is the first to carry the change.
+fn start_patch(resources: Option<ComputeResources>) -> serde_json::Value {
+    let mut patch = json!({ "spec": { "replicas": 1 } });
+    if let Some(requirements) = resource_requirements_for(resources) {
+        patch["spec"]["template"] = json!({
+            "spec": { "containers": [
+                { "name": DB_CONTAINER_NAME, "resources": requirements }
+            ] }
+        });
+    }
+    patch
 }
 
 /// Whether Kubernetes will accept `value` as a label value.
@@ -827,7 +931,7 @@ impl KubernetesCompute {
     }
 
     fn statefulset_manifest(&self, instance: &str, def: &ComputeDefinition) -> StatefulSet {
-        Self::statefulset_manifest_in(&self.namespace, instance, def)
+        Self::statefulset_manifest_in(&self.namespace, instance, def, k8s_tls_secret().as_deref())
     }
 
     /// The manifest builder, free of the client.
@@ -841,6 +945,7 @@ impl KubernetesCompute {
         namespace: &str,
         instance: &str,
         def: &ComputeDefinition,
+        tls_secret: Option<&str>,
     ) -> StatefulSet {
         let labels = labels_for(instance);
         let svc_name = Self::svc_name(instance);
@@ -857,7 +962,7 @@ impl KubernetesCompute {
                     name: Some(format!("p{}", p.compute_port)),
                     ..Default::default()
                 };
-                if k8s_expose_nodeport() {
+                if is_published(def) {
                     cp.host_port = host_port_from_mapping(p);
                 }
                 cp
@@ -921,6 +1026,11 @@ impl KubernetesCompute {
             });
             args.push("-c".to_string());
             args.push("hba_file=/gfs-hba/pg_hba.conf".to_string());
+            if let Some(secret_name) = tls_secret {
+                let (volume, mount) = tls_secret_volume(secret_name);
+                volumes.push(volume);
+                mounts.push(mount);
+            }
         }
 
         // Readiness probe: prove the engine is actually query-serving, so the
@@ -1013,7 +1123,7 @@ impl KubernetesCompute {
             volume_mounts: Some(mounts),
             args: if args.is_empty() { None } else { Some(args) },
             readiness_probe,
-            resources: resource_requirements_for(def),
+            resources: resource_requirements_for(def.resources),
             ..Default::default()
         };
 
@@ -1072,19 +1182,15 @@ impl KubernetesCompute {
                         },
                         containers: vec![container],
                         volumes: Some(volumes),
-                        node_selector: k8s_schedule_node_name()
-                            .map(|name| {
-                                BTreeMap::from([("kubernetes.io/hostname".to_string(), name)])
+                        node_selector: k8s_schedule_node_selector().or_else(|| {
+                            // Legacy local-path: pin to control-plane when no ZFS SC.
+                            k8s_storage_class().is_none().then(|| {
+                                BTreeMap::from([(
+                                    "node-role.kubernetes.io/control-plane".to_string(),
+                                    "true".to_string(),
+                                )])
                             })
-                            .or_else(|| {
-                                // Legacy local-path: pin to control-plane when no ZFS SC.
-                                k8s_storage_class().is_none().then(|| {
-                                    BTreeMap::from([(
-                                        "node-role.kubernetes.io/control-plane".to_string(),
-                                        "true".to_string(),
-                                    )])
-                                })
-                            }),
+                        }),
                         ..Default::default()
                     }),
                 },
@@ -1094,10 +1200,10 @@ impl KubernetesCompute {
         }
     }
 
-    fn service_manifest(&self, instance: &str, ports: &[PortMapping]) -> Service {
+    fn service_manifest(&self, instance: &str, def: &ComputeDefinition) -> Service {
         let labels = labels_for(instance);
         let svc_name = Self::svc_name(instance);
-        let service_ports = service_ports_for(ports);
+        let service_ports = service_ports_for(&def.ports, is_published(def));
 
         Service {
             metadata: ObjectMeta {
@@ -1107,7 +1213,7 @@ impl KubernetesCompute {
                 ..Default::default()
             },
             spec: Some(ServiceSpec {
-                type_: Some(k8s_service_type().to_string()),
+                type_: Some(service_type_for(is_published(def)).to_string()),
                 selector: Some(labels),
                 ports: Some(service_ports),
                 ..Default::default()
@@ -1166,10 +1272,10 @@ impl KubernetesCompute {
         }
     }
 
-    async fn ensure_service(&self, instance: &str, ports: &[PortMapping]) -> Result<()> {
+    async fn ensure_service(&self, instance: &str, def: &ComputeDefinition) -> Result<()> {
         let api = self.api_services();
         let name = Self::svc_name(instance);
-        let svc = self.service_manifest(instance, ports);
+        let svc = self.service_manifest(instance, def);
         let pp = PatchParams::apply("gfs").force();
         api.patch(&name, &pp, &Patch::Apply(&svc))
             .await
@@ -1557,7 +1663,7 @@ impl KubernetesCompute {
         if !wants_override {
             self.ensure_pvc(&instance).await?;
         }
-        self.ensure_service(&instance, &definition.ports).await?;
+        self.ensure_service(&instance, definition).await?;
         self.ensure_statefulset(&instance, definition).await?;
         Ok(InstanceId(instance))
     }
@@ -1591,6 +1697,34 @@ impl KubernetesCompute {
             .await
             .map(|statefulset| statefulset.is_some())
             .map_err(|e| ComputeError::Internal(format!("k8s statefulset get failed: {e}")))
+    }
+
+    pub async fn data_volume_lost(&self, id: &InstanceId) -> Result<bool> {
+        let pod_name = format!("{}-0", id.0);
+        let Some(pod) = self
+            .api_pods()
+            .get_opt(&pod_name)
+            .await
+            .map_err(|e| ComputeError::Internal(format!("k8s pod get failed: {e}")))?
+        else {
+            return Ok(false);
+        };
+        let Some(pod_created) = pod.metadata.creation_timestamp else {
+            return Ok(false);
+        };
+        let failed_mounts = Api::<Event>::namespaced(self.client.clone(), &self.namespace)
+            .list(&ListParams::default().fields(&format!(
+                "involvedObject.kind=Pod,involvedObject.name={pod_name},reason=FailedMount"
+            )))
+            .await
+            .map_err(|e| ComputeError::Internal(format!("k8s event list failed: {e}")))?;
+        Ok(failed_mounts.items.iter().any(|event| {
+            event
+                .last_timestamp
+                .as_ref()
+                .is_some_and(|seen| *seen >= pod_created)
+                && event.message.as_deref().is_some_and(names_a_missing_volume)
+        }))
     }
 
     /// PVC names for an instance: the stable `{id}-data` plus any de-duplicated
@@ -1645,6 +1779,24 @@ impl KubernetesCompute {
         id: &InstanceId,
         extra_pvcs: &[String],
     ) -> Result<()> {
+        let storage = gfs_storage_kubernetes::KubernetesStorage::new(Some(self.namespace.clone()))
+            .await
+            .ok();
+
+        // Which OpenEBS ZFS volumes hold this database's data has to be read
+        // now: once the PVCs and snapshots are deleted nothing links them.
+        let mut zfs_volumes = std::collections::BTreeSet::new();
+        if let Some(ref storage) = storage {
+            for name in Self::pvc_names(id, extra_pvcs) {
+                match storage.openebs_volumes_for_pvc(name.as_str()).await {
+                    Ok(v) => zfs_volumes.extend(v),
+                    Err(e) => tracing::warn!(
+                        "remove_instance_with_pvcs: could not list the ZFS volumes behind '{name}': {e}"
+                    ),
+                }
+            }
+        }
+
         self.teardown_instance_keep_snapshots(id, extra_pvcs)
             .await?;
 
@@ -1655,9 +1807,6 @@ impl KubernetesCompute {
             .delete(&credentials_secret_name(&id.0), &DeleteParams::default())
             .await;
 
-        let storage = gfs_storage_kubernetes::KubernetesStorage::new(Some(self.namespace.clone()))
-            .await
-            .ok();
         for name in Self::pvc_names(id, extra_pvcs) {
             if let Some(ref storage) = storage
                 && let Err(e) = storage.delete_snapshots_for_pvc(name.as_str()).await
@@ -1665,6 +1814,35 @@ impl KubernetesCompute {
                 tracing::warn!(
                     "remove_instance_with_pvcs: snapshot cleanup for '{name}' failed: {e}"
                 );
+            }
+        }
+
+        // Deleting a PV whose dataset still has snapshots only marks the
+        // OpenEBS ZFS volume; the driver is meant to delete it with the last
+        // snapshot but misses when several go at once, which is what the loop
+        // above does. Without this the dataset, and the data, outlive the
+        // destroy on the node.
+        if let Some(ref storage) = storage {
+            match storage
+                .finish_deferred_openebs_deletes(&zfs_volumes, ZFS_RECLAIM_DEADLINE)
+                .await
+            {
+                Ok(report) => {
+                    if !report.reclaimed.is_empty() {
+                        tracing::info!(
+                            "remove_instance_with_pvcs: deleted ZFS volumes the driver left behind: {:?}",
+                            report.reclaimed
+                        );
+                    }
+                    for (volume, why) in report.pending.iter().chain(report.left.iter()) {
+                        tracing::warn!(
+                            "remove_instance_with_pvcs: ZFS volume '{volume}' is still on the node: {why}"
+                        );
+                    }
+                }
+                Err(e) => tracing::warn!(
+                    "remove_instance_with_pvcs: could not finish deleting the ZFS volumes {zfs_volumes:?}: {e}"
+                ),
             }
         }
         Ok(())
@@ -1821,12 +1999,12 @@ impl Compute for KubernetesCompute {
         provisioned
     }
 
-    async fn start(&self, id: &InstanceId, _options: StartOptions) -> Result<InstanceStatus> {
+    async fn start(&self, id: &InstanceId, options: StartOptions) -> Result<InstanceStatus> {
         // StatefulSet is always desired replicas=1; ensure it exists.
         // If it was scaled to 0 by stop(), scale back to 1.
         let api = self.api_statefulsets();
-        let patch = json!({ "spec": { "replicas": 1 } });
-        api.patch(&id.0, &PatchParams::default(), &Patch::Merge(&patch))
+        let patch = start_patch(options.resources);
+        api.patch(&id.0, &PatchParams::default(), &Patch::Strategic(&patch))
             .await
             .map_err(|e| ComputeError::Internal(format!("k8s scale up failed: {e}")))?;
         // Wait (best-effort, bounded) for the pod to become Ready so we report the
@@ -2261,8 +2439,7 @@ impl KubernetesCompute {
                     ]),
                     ..Default::default()
                 }],
-                node_selector: k8s_schedule_node_name()
-                    .map(|name| BTreeMap::from([("kubernetes.io/hostname".to_string(), name)])),
+                node_selector: k8s_schedule_node_selector(),
                 ..Default::default()
             }),
             ..Default::default()
@@ -2359,6 +2536,52 @@ mod tests {
     use gfs_domain::ports::compute::ComputeResources;
 
     use super::*;
+
+    #[test]
+    fn a_node_selector_reads_comma_separated_key_value_pairs() {
+        assert_eq!(
+            parse_node_selector(" guepard.io/database-host=true , zone=a "),
+            Some(BTreeMap::from([
+                ("guepard.io/database-host".to_string(), "true".to_string()),
+                ("zone".to_string(), "a".to_string()),
+            ]))
+        );
+    }
+
+    #[test]
+    fn a_node_selector_without_any_key_selects_no_node_label() {
+        assert_eq!(parse_node_selector(""), None);
+        assert_eq!(parse_node_selector(" , =x, novalue"), None);
+    }
+
+    #[test]
+    fn a_pinned_node_wins_over_the_node_selector_which_wins_over_any_node() {
+        let labels = BTreeMap::from([("guepard.io/database-host".to_string(), "true".to_string())]);
+        assert_eq!(
+            schedule_node_selector(Some("dp-2".to_string()), Some(labels.clone())),
+            Some(BTreeMap::from([(
+                "kubernetes.io/hostname".to_string(),
+                "dp-2".to_string()
+            )]))
+        );
+        assert_eq!(
+            schedule_node_selector(None, Some(labels.clone())),
+            Some(labels)
+        );
+        assert_eq!(schedule_node_selector(None, None), None);
+    }
+
+    #[test]
+    fn only_a_mount_the_csi_driver_answers_not_found_names_a_missing_volume() {
+        assert!(names_a_missing_volume(
+            "MountVolume.SetUp failed for volume \"pvc-1\" : rpc error: code = NotFound \
+             desc = volume id 3957f385 does not exist in the volumes list"
+        ));
+        assert!(!names_a_missing_volume(
+            "MountVolume.SetUp failed for volume \"pvc-1\" : rpc error: code = DeadlineExceeded \
+             desc = context deadline exceeded"
+        ));
+    }
     use gfs_domain::ports::compute::EnvVar;
 
     use k8s_openapi::ByteString;
@@ -2720,16 +2943,19 @@ mod tests {
             std::env::set_var("GFS_INSTANCE_NODE_PORT", "31151");
             std::env::set_var("GFS_K8S_EXPOSE_NODEPORT", "1");
         }
-        let ports = service_ports_for(&[
-            PortMapping {
-                compute_port: 9000,
-                host_port: None,
-            },
-            PortMapping {
-                compute_port: 8123,
-                host_port: None,
-            },
-        ]);
+        let ports = service_ports_for(
+            &[
+                PortMapping {
+                    compute_port: 9000,
+                    host_port: None,
+                },
+                PortMapping {
+                    compute_port: 8123,
+                    host_port: None,
+                },
+            ],
+            true,
+        );
         unsafe {
             std::env::remove_var("GFS_INSTANCE_NODE_PORT");
             std::env::remove_var("GFS_K8S_EXPOSE_NODEPORT");
@@ -2934,8 +3160,103 @@ mod tests {
         }
     }
 
+    fn pod_spec_with_tls(image: &str, tls_secret: Option<&str>) -> PodSpec {
+        KubernetesCompute::statefulset_manifest_in(
+            "gfs",
+            "gfs-pg-1",
+            &definition_with_image(image),
+            tls_secret,
+        )
+        .spec
+        .unwrap()
+        .template
+        .spec
+        .unwrap()
+    }
+
+    fn tls_mount_of(container: &Container) -> Option<&VolumeMount> {
+        container
+            .volume_mounts
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .find(|m| m.name == TLS_VOLUME)
+    }
+
+    #[test]
+    fn a_tls_secret_is_mounted_read_only_at_the_path_the_gfs_entrypoint_reads() {
+        let pod = pod_spec_with_tls("guepard/gfs-postgres:17", Some("db-tls"));
+
+        let mount = tls_mount_of(&pod.containers[0]).expect("tls mount");
+        assert_eq!(mount.mount_path, "/etc/gfs-tls");
+        assert_eq!(mount.read_only, Some(true));
+
+        let volume = pod
+            .volumes
+            .unwrap()
+            .into_iter()
+            .find(|v| v.name == TLS_VOLUME)
+            .expect("tls volume");
+        let secret = volume.secret.expect("secret volume");
+        assert_eq!(secret.secret_name.as_deref(), Some("db-tls"));
+        assert_eq!(
+            secret.optional, None,
+            "a missing secret must not start the server"
+        );
+        let items: Vec<(String, String, Option<i32>)> = secret
+            .items
+            .unwrap()
+            .into_iter()
+            .map(|i| (i.key, i.path, i.mode))
+            .collect();
+        assert_eq!(
+            items,
+            vec![
+                ("tls.crt".into(), "tls.crt".into(), Some(0o444)),
+                ("tls.key".into(), "tls.key".into(), Some(0o400)),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_tls_secret_reaches_only_the_server_not_the_hba_seal_init_container() {
+        let pod = pod_spec_with_tls("guepard/gfs-postgres:17", Some("db-tls"));
+        for init in pod.init_containers.unwrap_or_default() {
+            assert!(
+                tls_mount_of(&init).is_none(),
+                "{} mounts the key",
+                init.name
+            );
+        }
+    }
+
+    #[test]
+    fn the_key_is_readable_by_the_root_entrypoint_that_copies_it_for_postgres() {
+        let pod = pod_spec_with_tls("guepard/gfs-postgres:17", Some("db-tls"));
+        let run_as = pod.security_context.and_then(|c| c.run_as_user);
+        assert_eq!(run_as, Some(0));
+    }
+
+    #[test]
+    fn without_a_tls_secret_the_pod_mounts_no_certificate() {
+        let pod = pod_spec_with_tls("guepard/gfs-postgres:17", None);
+        assert!(tls_mount_of(&pod.containers[0]).is_none());
+        assert!(
+            pod.volumes
+                .unwrap_or_default()
+                .iter()
+                .all(|v| v.name != TLS_VOLUME)
+        );
+    }
+
+    #[test]
+    fn a_non_postgres_image_ignores_the_tls_secret() {
+        let pod = pod_spec_with_tls("mysql:8", Some("db-tls"));
+        assert!(tls_mount_of(&pod.containers[0]).is_none());
+    }
+
     fn container_of(def: &ComputeDefinition) -> Container {
-        KubernetesCompute::statefulset_manifest_in("gfs", "gfs-pg-1", def)
+        KubernetesCompute::statefulset_manifest_in("gfs", "gfs-pg-1", def, None)
             .spec
             .unwrap()
             .template
@@ -2992,6 +3313,40 @@ mod tests {
     }
 
     #[test]
+    fn a_start_that_declares_resources_puts_them_on_the_db_container() {
+        let patch = start_patch(Some(ComputeResources {
+            cpu_millicores: 285,
+            memory_mb: 1024,
+        }));
+
+        assert_eq!(patch["spec"]["replicas"], 1);
+        let containers = patch["spec"]["template"]["spec"]["containers"]
+            .as_array()
+            .expect("no container entry");
+        assert_eq!(containers.len(), 1);
+        // The name is the strategic-merge key: any other name adds a container.
+        assert_eq!(containers[0]["name"], DB_CONTAINER_NAME);
+        let resources = &containers[0]["resources"];
+        assert_eq!(resources["requests"]["cpu"], "285m");
+        assert_eq!(resources["requests"]["memory"], "1024Mi");
+        assert_eq!(resources["limits"]["memory"], "1024Mi");
+        assert!(resources["limits"].get("cpu").is_none());
+    }
+
+    #[test]
+    fn a_start_without_resources_only_scales_up() {
+        // Every start before this change sent exactly this, and must still.
+        assert_eq!(start_patch(None), json!({ "spec": { "replicas": 1 } }));
+        assert_eq!(
+            start_patch(Some(ComputeResources {
+                cpu_millicores: 0,
+                memory_mb: 1024,
+            })),
+            json!({ "spec": { "replicas": 1 } })
+        );
+    }
+
+    #[test]
     fn a_zero_is_treated_as_no_declaration_rather_than_a_zero_request() {
         // `ComputeResources::try_new` refuses a zero but serde bypasses it, so a
         // zero can reach here off the wire. Emitting `0m` would be worse than
@@ -3040,7 +3395,40 @@ mod tests {
                 .collect(),
             ..definition_with_image("postgres:17")
         };
-        KubernetesCompute::statefulset_manifest_in("gfs", "gfs-pg-1", &def)
+        KubernetesCompute::statefulset_manifest_in("gfs", "gfs-pg-1", &def, None)
+    }
+
+    #[test]
+    fn an_internal_instance_publishes_no_node_port_and_no_host_port() {
+        // SAFETY: read synchronously below, in a single-threaded test.
+        unsafe { std::env::set_var("GFS_K8S_EXPOSE_NODEPORT", "1") };
+        let ports = vec![PortMapping {
+            compute_port: 5432,
+            host_port: Some(31234),
+        }];
+        let published = ComputeDefinition {
+            ports: ports.clone(),
+            ..definition_with_image("postgres:17")
+        };
+        let internal = ComputeDefinition {
+            labels: [(EXPOSURE_LABEL.to_string(), INTERNAL_EXPOSURE.to_string())].into(),
+            ..published.clone()
+        };
+        let published_port = container_of(&published).ports.unwrap()[0].host_port;
+        let internal_port = container_of(&internal).ports.unwrap()[0].host_port;
+        let (published_is, internal_is) = (is_published(&published), is_published(&internal));
+        unsafe { std::env::remove_var("GFS_K8S_EXPOSE_NODEPORT") };
+
+        assert_eq!(published_port, Some(31234));
+        assert_eq!(internal_port, None, "an internal pod binds no host port");
+        assert!(published_is && !internal_is);
+        assert_eq!(service_type_for(internal_is), "ClusterIP");
+        assert!(
+            service_ports_for(&ports, internal_is)
+                .iter()
+                .all(|port| port.node_port.is_none()),
+            "an internal service pins no NodePort"
+        );
     }
 
     #[test]

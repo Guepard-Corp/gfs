@@ -1,3 +1,4 @@
+use crate::println_safe;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -31,23 +32,23 @@ pub async fn commit(
     let repo_path = path.unwrap_or_else(get_repo_dir);
     let (commit_hash, branch) = record(repo_path, message.clone(), author, author_email).await?;
     if json_output {
-        println!(
+        println_safe!(
             "{}",
             json!({
                 "hash": commit_hash,
                 "branch": branch,
                 "message": message,
             })
-        );
+        )?;
     } else {
         let short = &commit_hash[..7.min(commit_hash.len())];
-        println!(
+        println_safe!(
             "{} [{}] {}  {}",
             green("✓"),
             cyan(&branch),
             dimmed(short),
             message
-        );
+        )?;
     }
     Ok(())
 }
