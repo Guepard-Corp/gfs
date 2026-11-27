@@ -14,7 +14,7 @@
 //! macOS-only (consistent with the other e2e suites); Docker/Podman required;
 //! relies on Docker Desktop's `host.docker.internal`. Tests SKIP (no failure) when
 //! the `gfs-postgres:16` image is absent — build it with
-//! `docker build -t gfs-postgres:16 crates/extensions/gfs`.
+//! `docker build --build-arg PG_MAJOR=16 -t gfs-postgres:16 crates/extensions/gfs`.
 
 #![cfg(target_os = "macos")]
 
@@ -176,15 +176,79 @@ const SCHEMA: &str = "\
     GRANT SELECT ON ALL TABLES IN SCHEMA public TO gfs_reader;";
 
 /// True if the gfs extension image is present; otherwise print a SKIP note.
+/// The PostgreSQL major `GFS_IMAGE` is tagged for.
+fn expected_pg_major() -> &'static str {
+    GFS_IMAGE.rsplit(':').next().unwrap_or("17")
+}
+
 fn gfs_image_present() -> bool {
+    let build_hint = format!(
+        "docker build --build-arg PG_MAJOR={} -t {GFS_IMAGE} crates/extensions/gfs",
+        expected_pg_major()
+    );
     let ok = runtime_command()
         .args(["image", "inspect", GFS_IMAGE])
         .output()
         .map(|o| o.status.success())
         .unwrap_or(false);
     if !ok {
+        eprintln!("SKIP: image {GFS_IMAGE} absent — build: {build_hint}");
+        return false;
+    }
+
+    // The tag is a string and PG_MAJOR defaults to 17, so an image built without
+    // the build argument holds a 17 extension whatever it is called. That image
+    // starts, serves, and fails later somewhere unrelated, so check it here
+    // where the cause is still visible. Images built before the label existed
+    // report nothing and are let through rather than failing the suite.
+    let label = runtime_command()
+        .args([
+            "image",
+            "inspect",
+            GFS_IMAGE,
+            "--format",
+            "{{index .Config.Labels \"run.guepard.gfs.pg_major\"}}",
+        ])
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default();
+    let want = expected_pg_major();
+    if !label.is_empty() && label != "<no value>" && label != want {
         eprintln!(
-            "SKIP: image {GFS_IMAGE} absent — build: docker build -t {GFS_IMAGE} crates/extensions/gfs"
+            "SKIP: image {GFS_IMAGE} holds PostgreSQL {label}, not {want} — it was built \
+             without --build-arg PG_MAJOR={want}. Rebuild: {build_hint}"
+        );
+        return false;
+    }
+    ok
+}
+
+/// True if a container can resolve `host.docker.internal`, which these suites
+/// need so the gfs container reaches a source database on the host.
+///
+/// The adapter requests the alias explicitly, so this normally holds on any
+/// engine. It is probed rather than assumed because the failure mode without
+/// it is a `pg_dump: could not translate host name` deep inside a clone, which
+/// reads as a product defect rather than a missing capability.
+fn host_alias_resolves() -> bool {
+    let ok = runtime_command()
+        .args([
+            "run",
+            "--rm",
+            "--add-host=host.docker.internal:host-gateway",
+            "alpine",
+            "getent",
+            "hosts",
+            "host.docker.internal",
+        ])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    if !ok {
+        eprintln!(
+            "SKIP: containers cannot resolve host.docker.internal on this engine; \
+             these suites need the gfs container to reach a source DB on the host"
         );
     }
     ok
@@ -253,10 +317,10 @@ fn setup(cl: &mut Cleanup, remote: &str, repo: &Path) -> String {
 #[test]
 #[serial]
 fn clone_registers_real_tables_and_reads_match_source() {
-    if !gfs_image_present() {
+    if !gfs_image_present() || !host_alias_resolves() {
         return;
     }
-    let repo = TempDir::new().unwrap();
+    let repo = common::shared_tempdir::shared_tempdir().unwrap();
     let repo_path = repo.path().to_path_buf();
     let mut cl = Cleanup::new(repo);
     let remote = "gfs-e2e-rob-reg";
@@ -321,10 +385,10 @@ fn clone_registers_real_tables_and_reads_match_source() {
 #[test]
 #[serial]
 fn clone_range_and_temporal_hydration_elide() {
-    if !gfs_image_present() {
+    if !gfs_image_present() || !host_alias_resolves() {
         return;
     }
-    let repo = TempDir::new().unwrap();
+    let repo = common::shared_tempdir::shared_tempdir().unwrap();
     let repo_path = repo.path().to_path_buf();
     let mut cl = Cleanup::new(repo);
     let remote = "gfs-e2e-rob-range";
@@ -375,25 +439,61 @@ fn clone_range_and_temporal_hydration_elide() {
     );
     psql(&clone, "postgres", "TRUNCATE orders"); // fresh local state for the window
 
+    // A temporal window is answered by federating to the source, while the
+    // background worker copies it; the worker's copy skips clone_stats, so
+    // rows_fetched does not move here and federate_calls is what to watch.
     let tq = "SELECT id FROM orders WHERE placed_at BETWEEN date '2024-02-01' AND date '2024-02-15' ORDER BY id";
-    let t0 = sum_fetched(&clone);
-    psql(&clone, "postgres", tq);
-    let t1 = sum_fetched(&clone);
-    assert!(t1 > t0, "temporal window hydrated (t0={t0} t1={t1})");
-    psql(&clone, "postgres", tq);
-    assert_eq!(
-        sum_fetched(&clone),
-        t1,
-        "temporal window elided — no new source fetch"
-    );
-    assert_eq!(
+    let expected = psql(remote, "shop", tq);
+    assert!(!expected.is_empty(), "the fixture has rows in the window");
+    let federated = || -> i64 {
         psql(
             &clone,
             "postgres",
-            &format!("SELECT count(*) FROM ({tq}) t")
-        ),
-        psql(remote, "shop", &format!("SELECT count(*) FROM ({tq}) t")),
+            "SELECT federate_calls FROM gfs.clones WHERE clone = 'orders'",
+        )
+        .parse()
+        .unwrap_or(-1)
+    };
+    let t0 = federated();
+    assert_eq!(
+        psql(&clone, "postgres", tq),
+        expected,
         "temporal result matches source"
+    );
+    let t1 = federated();
+    assert_eq!(
+        t1,
+        t0 + 1,
+        "an uncovered temporal window is federated (t0={t0} t1={t1})"
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let copied = || {
+        psql(
+            &clone,
+            "postgres",
+            "SELECT NOT EXISTS (SELECT 1 FROM gfs.copy_queue WHERE relid = 'orders'::regclass) \
+             AND EXISTS (SELECT 1 FROM gfs.clones WHERE clone = 'orders' \
+                         AND (whole_cached OR cached_ranges > 0))",
+        ) == "t"
+    };
+    while !copied() {
+        assert!(
+            Instant::now() < deadline,
+            "the background copy of the window never landed"
+        );
+        thread::sleep(Duration::from_millis(500));
+    }
+
+    assert_eq!(
+        psql(&clone, "postgres", tq),
+        expected,
+        "copied window matches source"
+    );
+    assert_eq!(
+        federated(),
+        t1,
+        "temporal window served locally once copied"
     );
     drop(cl);
 }
@@ -402,10 +502,10 @@ fn clone_range_and_temporal_hydration_elide() {
 #[test]
 #[serial]
 fn clone_federates_join_matching_source() {
-    if !gfs_image_present() {
+    if !gfs_image_present() || !host_alias_resolves() {
         return;
     }
-    let repo = TempDir::new().unwrap();
+    let repo = common::shared_tempdir::shared_tempdir().unwrap();
     let repo_path = repo.path().to_path_buf();
     let mut cl = Cleanup::new(repo);
     let remote = "gfs-e2e-rob-join";
@@ -428,10 +528,10 @@ fn clone_federates_join_matching_source() {
 #[test]
 #[serial]
 fn clone_local_writes_leave_source_untouched() {
-    if !gfs_image_present() {
+    if !gfs_image_present() || !host_alias_resolves() {
         return;
     }
-    let repo = TempDir::new().unwrap();
+    let repo = common::shared_tempdir::shared_tempdir().unwrap();
     let repo_path = repo.path().to_path_buf();
     let mut cl = Cleanup::new(repo);
     let remote = "gfs-e2e-rob-write";
@@ -512,10 +612,10 @@ fn clone_local_writes_leave_source_untouched() {
 #[test]
 #[serial]
 fn clone_local_delete_not_resurrected_by_warm() {
-    if !gfs_image_present() {
+    if !gfs_image_present() || !host_alias_resolves() {
         return;
     }
-    let repo = TempDir::new().unwrap();
+    let repo = common::shared_tempdir::shared_tempdir().unwrap();
     let repo_path = repo.path().to_path_buf();
     let mut cl = Cleanup::new(repo);
     let remote = "gfs-e2e-rob-tomb";

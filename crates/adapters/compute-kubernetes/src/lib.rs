@@ -15,15 +15,16 @@ use std::path::{Path, PathBuf};
 use async_trait::async_trait;
 use chrono::Utc;
 use gfs_domain::ports::compute::{
-    Compute, ComputeCapabilities, ComputeDefinition, ComputeError, ExecOutput,
+    Compute, ComputeCapabilities, ComputeDefinition, ComputeError, ComputeResources, ExecOutput,
     InstanceConnectionInfo, InstanceId, InstanceState, InstanceStatus, LogEntry, LogStream,
     LogsOptions, NodeAllocation, PortMapping, Result, RuntimeDescriptor, StartOptions,
 };
 use k8s_openapi::api::apps::v1::StatefulSet;
 use k8s_openapi::api::core::v1::{
-    Container, EnvVarSource, PersistentVolumeClaim, PersistentVolumeClaimSpec, Pod,
-    PodSecurityContext, PodSpec, PodTemplateSpec, Probe, ResourceRequirements, Secret,
-    SecretKeySelector, Service, ServicePort, ServiceSpec, TCPSocketAction, Volume, VolumeMount,
+    Container, EnvVarSource, Event, KeyToPath, PersistentVolumeClaim, PersistentVolumeClaimSpec,
+    Pod, PodSecurityContext, PodSpec, PodTemplateSpec, Probe, ResourceRequirements, Secret,
+    SecretKeySelector, SecretVolumeSource, Service, ServicePort, ServiceSpec, TCPSocketAction,
+    Volume, VolumeMount,
 };
 use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{LabelSelector, ObjectMeta};
@@ -33,7 +34,17 @@ use kube::{Api, Client};
 use serde_json::json;
 
 const DEFAULT_NAMESPACE: &str = "gfs";
+
+// CSI NodePublishVolume answers NotFound when the volume no longer exists on the
+// driver; any other mount failure may still clear on its own.
+fn names_a_missing_volume(message: &str) -> bool {
+    message.contains("code = NotFound")
+}
 const DEFAULT_PVC_SIZE_GI: &str = "1";
+/// How long a destroy waits for the OpenEBS ZFS driver to let go of a
+/// database's volumes. Normally a few seconds: its snapshots drain, then the
+/// volumes go. A volume still held at the deadline is logged and left.
+const ZFS_RECLAIM_DEADLINE: std::time::Duration = std::time::Duration::from_secs(120);
 
 fn k8s_storage_class() -> Option<String> {
     std::env::var("GFS_K8S_STORAGE_CLASS")
@@ -58,6 +69,72 @@ fn k8s_schedule_node_name() -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+fn k8s_schedule_node_labels() -> Option<BTreeMap<String, String>> {
+    std::env::var("GFS_K8S_NODE_SELECTOR")
+        .ok()
+        .and_then(|raw| parse_node_selector(&raw))
+}
+
+fn parse_node_selector(raw: &str) -> Option<BTreeMap<String, String>> {
+    let labels: BTreeMap<String, String> = raw
+        .split(',')
+        .filter_map(|pair| {
+            let (key, value) = pair.split_once('=')?;
+            let key = key.trim();
+            (!key.is_empty()).then(|| (key.to_string(), value.trim().to_string()))
+        })
+        .collect();
+    (!labels.is_empty()).then_some(labels)
+}
+
+fn k8s_schedule_node_selector() -> Option<BTreeMap<String, String>> {
+    schedule_node_selector(k8s_schedule_node_name(), k8s_schedule_node_labels())
+}
+
+fn schedule_node_selector(
+    node_name: Option<String>,
+    node_labels: Option<BTreeMap<String, String>>,
+) -> Option<BTreeMap<String, String>> {
+    node_name
+        .map(|name| BTreeMap::from([("kubernetes.io/hostname".to_string(), name)]))
+        .or(node_labels)
+}
+
+fn k8s_tls_secret() -> Option<String> {
+    std::env::var("GFS_K8S_TLS_SECRET")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+const TLS_VOLUME: &str = "gfs-tls";
+const TLS_MOUNT_PATH: &str = "/etc/gfs-tls";
+
+fn tls_secret_volume(secret_name: &str) -> (Volume, VolumeMount) {
+    let item = |key: &str, mode: i32| KeyToPath {
+        key: key.to_string(),
+        path: key.to_string(),
+        mode: Some(mode),
+    };
+    let volume = Volume {
+        name: TLS_VOLUME.to_string(),
+        secret: Some(SecretVolumeSource {
+            secret_name: Some(secret_name.to_string()),
+            items: Some(vec![item("tls.crt", 0o444), item("tls.key", 0o400)]),
+            default_mode: Some(0o400),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let mount = VolumeMount {
+        name: TLS_VOLUME.to_string(),
+        mount_path: TLS_MOUNT_PATH.to_string(),
+        read_only: Some(true),
+        ..Default::default()
+    };
+    (volume, mount)
+}
+
 /// When true (default), Postgres Services are NodePort so `get_connection_info`
 /// can return a host:port reachable from outside the VPC (worker public IP/EIP).
 fn k8s_expose_nodeport() -> bool {
@@ -69,14 +146,6 @@ fn k8s_expose_nodeport() -> bool {
         Some("0" | "false" | "no") => false,
         Some(_) => true,
         None => true,
-    }
-}
-
-fn k8s_service_type() -> &'static str {
-    if k8s_expose_nodeport() {
-        "NodePort"
-    } else {
-        "ClusterIP"
     }
 }
 
@@ -128,7 +197,23 @@ fn pin_published_node_port(ports: &mut [PortMapping], node_port: Option<u16>) {
 /// path already did.
 ///
 /// A free function so it is testable without a live `Client`.
-fn service_ports_for(ports: &[PortMapping]) -> Vec<ServicePort> {
+pub const EXPOSURE_LABEL: &str = "gfs.guepard.run/exposure";
+pub const INTERNAL_EXPOSURE: &str = "internal";
+
+fn is_published(def: &ComputeDefinition) -> bool {
+    k8s_expose_nodeport()
+        && def.labels.get(EXPOSURE_LABEL).map(String::as_str) != Some(INTERNAL_EXPOSURE)
+}
+
+fn service_type_for(is_published: bool) -> &'static str {
+    if is_published {
+        "NodePort"
+    } else {
+        "ClusterIP"
+    }
+}
+
+fn service_ports_for(ports: &[PortMapping], is_published: bool) -> Vec<ServicePort> {
     ports
         .iter()
         .enumerate()
@@ -143,7 +228,7 @@ fn service_ports_for(ports: &[PortMapping]) -> Vec<ServicePort> {
                 name: Some(format!("p{}", p.compute_port)),
                 ..Default::default()
             };
-            if k8s_expose_nodeport() {
+            if is_published {
                 sp.node_port = if idx == 0 {
                     service_node_port_from_mapping(p)
                 } else {
@@ -406,8 +491,8 @@ fn labels_for(instance: &str) -> BTreeMap<String, String> {
 /// `ComputeResources::try_new` refuses a zero but is explicitly not a boundary —
 /// `Deserialize` builds the struct field by field and never calls it — so the
 /// decision about what a zero means belongs here, where the pod spec is built.
-fn resource_requirements_for(def: &ComputeDefinition) -> Option<ResourceRequirements> {
-    let declared = def.resources?;
+fn resource_requirements_for(resources: Option<ComputeResources>) -> Option<ResourceRequirements> {
+    let declared = resources?;
     if declared.cpu_millicores == 0 || declared.memory_mb == 0 {
         return None;
     }
@@ -427,6 +512,25 @@ fn resource_requirements_for(def: &ComputeDefinition) -> Option<ResourceRequirem
         limits: Some(BTreeMap::from([("memory".to_string(), memory)])),
         ..Default::default()
     })
+}
+
+/// The StatefulSet patch [`Compute::start`] sends: one replica, plus the `db`
+/// container's resources when the start declares them.
+///
+/// Sent as a strategic merge, which matches containers by name. A JSON merge
+/// patch would replace the whole container list with this one partial entry.
+/// Patching the template of a StatefulSet at zero replicas restarts nothing:
+/// the pod it scales up to is the first to carry the change.
+fn start_patch(resources: Option<ComputeResources>) -> serde_json::Value {
+    let mut patch = json!({ "spec": { "replicas": 1 } });
+    if let Some(requirements) = resource_requirements_for(resources) {
+        patch["spec"]["template"] = json!({
+            "spec": { "containers": [
+                { "name": DB_CONTAINER_NAME, "resources": requirements }
+            ] }
+        });
+    }
+    patch
 }
 
 /// Whether Kubernetes will accept `value` as a label value.
@@ -483,6 +587,23 @@ fn is_valid_metadata_key(key: &str) -> bool {
 /// naive merge would take down every provision on this adapter. An entry whose
 /// *key* is invalid is dropped: annotation keys obey the same syntax, so there
 /// is nowhere valid to put it.
+/// The StatefulSets among `sets` that were provisioned for the repository at
+/// `repo`: a path is not a valid label value, so it travels as the `gfs.repo`
+/// annotation (see [`split_labels_and_annotations`]).
+fn instances_provisioned_for(sets: Vec<StatefulSet>, repo: &str) -> Vec<InstanceId> {
+    sets.into_iter()
+        .filter(|set| {
+            set.metadata
+                .annotations
+                .as_ref()
+                .and_then(|annotations| annotations.get("gfs.repo"))
+                .is_some_and(|annotated| annotated == repo)
+        })
+        .filter_map(|set| set.metadata.name)
+        .map(InstanceId)
+        .collect()
+}
+
 fn split_labels_and_annotations(
     definition_labels: &BTreeMap<String, String>,
 ) -> (BTreeMap<String, String>, BTreeMap<String, String>) {
@@ -809,7 +930,7 @@ impl KubernetesCompute {
     }
 
     fn statefulset_manifest(&self, instance: &str, def: &ComputeDefinition) -> StatefulSet {
-        Self::statefulset_manifest_in(&self.namespace, instance, def)
+        Self::statefulset_manifest_in(&self.namespace, instance, def, k8s_tls_secret().as_deref())
     }
 
     /// The manifest builder, free of the client.
@@ -823,6 +944,7 @@ impl KubernetesCompute {
         namespace: &str,
         instance: &str,
         def: &ComputeDefinition,
+        tls_secret: Option<&str>,
     ) -> StatefulSet {
         let labels = labels_for(instance);
         let svc_name = Self::svc_name(instance);
@@ -839,7 +961,7 @@ impl KubernetesCompute {
                     name: Some(format!("p{}", p.compute_port)),
                     ..Default::default()
                 };
-                if k8s_expose_nodeport() {
+                if is_published(def) {
                     cp.host_port = host_port_from_mapping(p);
                 }
                 cp
@@ -903,6 +1025,11 @@ impl KubernetesCompute {
             });
             args.push("-c".to_string());
             args.push("hba_file=/gfs-hba/pg_hba.conf".to_string());
+            if let Some(secret_name) = tls_secret {
+                let (volume, mount) = tls_secret_volume(secret_name);
+                volumes.push(volume);
+                mounts.push(mount);
+            }
         }
 
         // Readiness probe: prove the engine is actually query-serving, so the
@@ -995,7 +1122,7 @@ impl KubernetesCompute {
             volume_mounts: Some(mounts),
             args: if args.is_empty() { None } else { Some(args) },
             readiness_probe,
-            resources: resource_requirements_for(def),
+            resources: resource_requirements_for(def.resources),
             ..Default::default()
         };
 
@@ -1054,19 +1181,15 @@ impl KubernetesCompute {
                         },
                         containers: vec![container],
                         volumes: Some(volumes),
-                        node_selector: k8s_schedule_node_name()
-                            .map(|name| {
-                                BTreeMap::from([("kubernetes.io/hostname".to_string(), name)])
+                        node_selector: k8s_schedule_node_selector().or_else(|| {
+                            // Legacy local-path: pin to control-plane when no ZFS SC.
+                            k8s_storage_class().is_none().then(|| {
+                                BTreeMap::from([(
+                                    "node-role.kubernetes.io/control-plane".to_string(),
+                                    "true".to_string(),
+                                )])
                             })
-                            .or_else(|| {
-                                // Legacy local-path: pin to control-plane when no ZFS SC.
-                                k8s_storage_class().is_none().then(|| {
-                                    BTreeMap::from([(
-                                        "node-role.kubernetes.io/control-plane".to_string(),
-                                        "true".to_string(),
-                                    )])
-                                })
-                            }),
+                        }),
                         ..Default::default()
                     }),
                 },
@@ -1076,10 +1199,10 @@ impl KubernetesCompute {
         }
     }
 
-    fn service_manifest(&self, instance: &str, ports: &[PortMapping]) -> Service {
+    fn service_manifest(&self, instance: &str, def: &ComputeDefinition) -> Service {
         let labels = labels_for(instance);
         let svc_name = Self::svc_name(instance);
-        let service_ports = service_ports_for(ports);
+        let service_ports = service_ports_for(&def.ports, is_published(def));
 
         Service {
             metadata: ObjectMeta {
@@ -1089,7 +1212,7 @@ impl KubernetesCompute {
                 ..Default::default()
             },
             spec: Some(ServiceSpec {
-                type_: Some(k8s_service_type().to_string()),
+                type_: Some(service_type_for(is_published(def)).to_string()),
                 selector: Some(labels),
                 ports: Some(service_ports),
                 ..Default::default()
@@ -1148,10 +1271,10 @@ impl KubernetesCompute {
         }
     }
 
-    async fn ensure_service(&self, instance: &str, ports: &[PortMapping]) -> Result<()> {
+    async fn ensure_service(&self, instance: &str, def: &ComputeDefinition) -> Result<()> {
         let api = self.api_services();
         let name = Self::svc_name(instance);
-        let svc = self.service_manifest(instance, ports);
+        let svc = self.service_manifest(instance, def);
         let pp = PatchParams::apply("gfs").force();
         api.patch(&name, &pp, &Patch::Apply(&svc))
             .await
@@ -1209,19 +1332,28 @@ impl KubernetesCompute {
     /// not-ready pod fails the WebSocket upgrade with `400 Bad Request`.
     async fn wait_ready_pod_name(&self, instance: &str) -> Result<String> {
         use std::time::Duration;
-        // Fast-fail if the instance is stopped (StatefulSet scaled to zero): no pod
-        // exists and none is coming, so don't burn the full deadline hanging and
-        // then return a misleading "not Ready" error. Tell the caller to resume it.
-        if let Ok(ss) = self.api_statefulsets().get(instance).await
-            && ss.spec.as_ref().and_then(|s| s.replicas) == Some(0)
-        {
-            // NotAvailable has a bare `{0}` Display: this is an expected state, not an
-            // internal fault, so avoid the misleading "internal error:" prefix while
-            // keeping the actionable "resume it" guidance intact.
-            return Err(ComputeError::NotAvailable(format!(
-                "instance '{instance}' is stopped (scaled to zero); resume it \
-                 (e.g. `gfs compute start`) before running this operation"
-            )));
+        // Fast-fail when no pod is coming, so the caller does not burn the full
+        // deadline hanging and then get a misleading "not Ready" error: the
+        // instance is stopped (StatefulSet scaled to zero), or its StatefulSet is
+        // gone (removed, and never rebuilt). Only a StatefulSet that exists with
+        // replicas, or one that cannot be read, is waited for. NotAvailable has a
+        // bare `{0}` Display: these are expected states, not internal faults.
+        match self.api_statefulsets().get_opt(instance).await {
+            Ok(Some(statefulset))
+                if statefulset.spec.as_ref().and_then(|spec| spec.replicas) == Some(0) =>
+            {
+                return Err(ComputeError::NotAvailable(format!(
+                    "instance '{instance}' is stopped (scaled to zero); resume it \
+                     (e.g. `gfs compute start`) before running this operation"
+                )));
+            }
+            Ok(None) => {
+                return Err(ComputeError::NotAvailable(format!(
+                    "instance '{instance}' has no StatefulSet: it was removed and must be \
+                     deployed again before running this operation"
+                )));
+            }
+            Ok(Some(_)) | Err(_) => {}
         }
         use kube::runtime::watcher;
         use tokio_stream::StreamExt;
@@ -1530,9 +1662,68 @@ impl KubernetesCompute {
         if !wants_override {
             self.ensure_pvc(&instance).await?;
         }
-        self.ensure_service(&instance, &definition.ports).await?;
+        self.ensure_service(&instance, definition).await?;
         self.ensure_statefulset(&instance, definition).await?;
         Ok(InstanceId(instance))
+    }
+
+    /// Whether the instance's StatefulSet exists and is scaled to zero: a pause.
+    /// A read failure answers "not known to be", so callers keep treating the
+    /// instance as unknown rather than stopped.
+    async fn is_scaled_to_zero(&self, id: &InstanceId) -> bool {
+        matches!(
+            self.api_statefulsets().get_opt(&id.0).await,
+            Ok(Some(statefulset))
+                if statefulset.spec.as_ref().and_then(|spec| spec.replicas) == Some(0)
+        )
+    }
+
+    /// Whether the instance's StatefulSet exists, whatever its replica count.
+    ///
+    /// [`Compute::status`] reads the instance's pod, so a database scaled to zero
+    /// (StatefulSet kept, no pod: what a pause leaves) and one whose StatefulSet is
+    /// gone (a checkout that tore it down and never rebuilt it) both read
+    /// [`InstanceState::Unknown`]. Only the first can be started again with
+    /// [`Compute::start`], which patches the StatefulSet's replicas; the second
+    /// answers `statefulsets.apps ... not found`. This tells them apart.
+    ///
+    /// # Errors
+    /// [`ComputeError::Internal`] when the StatefulSet cannot be read. That is not
+    /// an answer either way, and callers must not read it as "absent".
+    pub async fn runtime_exists(&self, id: &InstanceId) -> Result<bool> {
+        self.api_statefulsets()
+            .get_opt(&id.0)
+            .await
+            .map(|statefulset| statefulset.is_some())
+            .map_err(|e| ComputeError::Internal(format!("k8s statefulset get failed: {e}")))
+    }
+
+    pub async fn data_volume_lost(&self, id: &InstanceId) -> Result<bool> {
+        let pod_name = format!("{}-0", id.0);
+        let Some(pod) = self
+            .api_pods()
+            .get_opt(&pod_name)
+            .await
+            .map_err(|e| ComputeError::Internal(format!("k8s pod get failed: {e}")))?
+        else {
+            return Ok(false);
+        };
+        let Some(pod_created) = pod.metadata.creation_timestamp else {
+            return Ok(false);
+        };
+        let failed_mounts = Api::<Event>::namespaced(self.client.clone(), &self.namespace)
+            .list(&ListParams::default().fields(&format!(
+                "involvedObject.kind=Pod,involvedObject.name={pod_name},reason=FailedMount"
+            )))
+            .await
+            .map_err(|e| ComputeError::Internal(format!("k8s event list failed: {e}")))?;
+        Ok(failed_mounts.items.iter().any(|event| {
+            event
+                .last_timestamp
+                .as_ref()
+                .is_some_and(|seen| *seen >= pod_created)
+                && event.message.as_deref().is_some_and(names_a_missing_volume)
+        }))
     }
 
     /// PVC names for an instance: the stable `{id}-data` plus any de-duplicated
@@ -1587,6 +1778,24 @@ impl KubernetesCompute {
         id: &InstanceId,
         extra_pvcs: &[String],
     ) -> Result<()> {
+        let storage = gfs_storage_kubernetes::KubernetesStorage::new(Some(self.namespace.clone()))
+            .await
+            .ok();
+
+        // Which OpenEBS ZFS volumes hold this database's data has to be read
+        // now: once the PVCs and snapshots are deleted nothing links them.
+        let mut zfs_volumes = std::collections::BTreeSet::new();
+        if let Some(ref storage) = storage {
+            for name in Self::pvc_names(id, extra_pvcs) {
+                match storage.openebs_volumes_for_pvc(name.as_str()).await {
+                    Ok(v) => zfs_volumes.extend(v),
+                    Err(e) => tracing::warn!(
+                        "remove_instance_with_pvcs: could not list the ZFS volumes behind '{name}': {e}"
+                    ),
+                }
+            }
+        }
+
         self.teardown_instance_keep_snapshots(id, extra_pvcs)
             .await?;
 
@@ -1597,9 +1806,6 @@ impl KubernetesCompute {
             .delete(&credentials_secret_name(&id.0), &DeleteParams::default())
             .await;
 
-        let storage = gfs_storage_kubernetes::KubernetesStorage::new(Some(self.namespace.clone()))
-            .await
-            .ok();
         for name in Self::pvc_names(id, extra_pvcs) {
             if let Some(ref storage) = storage
                 && let Err(e) = storage.delete_snapshots_for_pvc(name.as_str()).await
@@ -1609,12 +1815,57 @@ impl KubernetesCompute {
                 );
             }
         }
+
+        // Deleting a PV whose dataset still has snapshots only marks the
+        // OpenEBS ZFS volume; the driver is meant to delete it with the last
+        // snapshot but misses when several go at once, which is what the loop
+        // above does. Without this the dataset, and the data, outlive the
+        // destroy on the node.
+        if let Some(ref storage) = storage {
+            match storage
+                .finish_deferred_openebs_deletes(&zfs_volumes, ZFS_RECLAIM_DEADLINE)
+                .await
+            {
+                Ok(report) => {
+                    if !report.reclaimed.is_empty() {
+                        tracing::info!(
+                            "remove_instance_with_pvcs: deleted ZFS volumes the driver left behind: {:?}",
+                            report.reclaimed
+                        );
+                    }
+                    for (volume, why) in report.pending.iter().chain(report.left.iter()) {
+                        tracing::warn!(
+                            "remove_instance_with_pvcs: ZFS volume '{volume}' is still on the node: {why}"
+                        );
+                    }
+                }
+                Err(e) => tracing::warn!(
+                    "remove_instance_with_pvcs: could not finish deleting the ZFS volumes {zfs_volumes:?}: {e}"
+                ),
+            }
+        }
         Ok(())
     }
 }
 
 #[async_trait]
 impl Compute for KubernetesCompute {
+    async fn instances_for_repo(&self, repo: &Path) -> Result<Vec<InstanceId>> {
+        // The same form provision recorded: canonical when the path exists.
+        let repo = repo
+            .canonicalize()
+            .unwrap_or_else(|_| repo.to_path_buf())
+            .display()
+            .to_string();
+        let managed = ListParams::default().labels("gfs.managed=true");
+        let sets = self
+            .api_statefulsets()
+            .list(&managed)
+            .await
+            .map_err(|e| ComputeError::Internal(format!("list statefulsets: {e}")))?;
+        Ok(instances_provisioned_for(sets.items, &repo))
+    }
+
     async fn node_allocation(&self) -> Result<Option<NodeAllocation>> {
         // Only meaningful for the node this adapter actually schedules onto.
         // Without a pinned node there is no single answer, and guessing one
@@ -1689,12 +1940,12 @@ impl Compute for KubernetesCompute {
         self.provision_with_instance(definition, &instance).await
     }
 
-    async fn start(&self, id: &InstanceId, _options: StartOptions) -> Result<InstanceStatus> {
+    async fn start(&self, id: &InstanceId, options: StartOptions) -> Result<InstanceStatus> {
         // StatefulSet is always desired replicas=1; ensure it exists.
         // If it was scaled to 0 by stop(), scale back to 1.
         let api = self.api_statefulsets();
-        let patch = json!({ "spec": { "replicas": 1 } });
-        api.patch(&id.0, &PatchParams::default(), &Patch::Merge(&patch))
+        let patch = start_patch(options.resources);
+        api.patch(&id.0, &PatchParams::default(), &Patch::Strategic(&patch))
             .await
             .map_err(|e| ComputeError::Internal(format!("k8s scale up failed: {e}")))?;
         // Wait (best-effort, bounded) for the pod to become Ready so we report the
@@ -1723,8 +1974,36 @@ impl Compute for KubernetesCompute {
         self.start(id, StartOptions::default()).await
     }
 
+    /// The StatefulSet's uid and generation. Starting and stopping patch its
+    /// replicas, a spec change that bumps the generation; a rebuilt StatefulSet
+    /// gets a new uid, so a generation that restarted at 1 never reads as equal.
+    async fn instance_epoch(&self, id: &InstanceId) -> Result<Option<String>> {
+        let statefulset = self
+            .api_statefulsets()
+            .get_opt(&id.0)
+            .await
+            .map_err(|e| ComputeError::Internal(format!("k8s statefulset get failed: {e}")))?;
+        Ok(statefulset.and_then(|statefulset| {
+            let uid = statefulset.metadata.uid?;
+            let generation = statefulset.metadata.generation?;
+            Some(format!("{uid}:{generation}"))
+        }))
+    }
+
     async fn status(&self, id: &InstanceId) -> Result<InstanceStatus> {
-        Ok(Self::instance_status_from_pod(id, self.get_pod(id).await?))
+        let pod = self.get_pod(id).await?;
+        // No pod is what a pause leaves, and what a StatefulSet that is gone or
+        // still scaling up looks like; only the first is a stopped database.
+        if pod.is_none() && self.is_scaled_to_zero(id).await {
+            return Ok(InstanceStatus {
+                id: id.clone(),
+                state: InstanceState::Stopped,
+                pid: None,
+                started_at: None,
+                exit_code: None,
+            });
+        }
+        Ok(Self::instance_status_from_pod(id, pod))
     }
 
     async fn watch_status(
@@ -2101,8 +2380,7 @@ impl KubernetesCompute {
                     ]),
                     ..Default::default()
                 }],
-                node_selector: k8s_schedule_node_name()
-                    .map(|name| BTreeMap::from([("kubernetes.io/hostname".to_string(), name)])),
+                node_selector: k8s_schedule_node_selector(),
                 ..Default::default()
             }),
             ..Default::default()
@@ -2199,6 +2477,52 @@ mod tests {
     use gfs_domain::ports::compute::ComputeResources;
 
     use super::*;
+
+    #[test]
+    fn a_node_selector_reads_comma_separated_key_value_pairs() {
+        assert_eq!(
+            parse_node_selector(" guepard.io/database-host=true , zone=a "),
+            Some(BTreeMap::from([
+                ("guepard.io/database-host".to_string(), "true".to_string()),
+                ("zone".to_string(), "a".to_string()),
+            ]))
+        );
+    }
+
+    #[test]
+    fn a_node_selector_without_any_key_selects_no_node_label() {
+        assert_eq!(parse_node_selector(""), None);
+        assert_eq!(parse_node_selector(" , =x, novalue"), None);
+    }
+
+    #[test]
+    fn a_pinned_node_wins_over_the_node_selector_which_wins_over_any_node() {
+        let labels = BTreeMap::from([("guepard.io/database-host".to_string(), "true".to_string())]);
+        assert_eq!(
+            schedule_node_selector(Some("dp-2".to_string()), Some(labels.clone())),
+            Some(BTreeMap::from([(
+                "kubernetes.io/hostname".to_string(),
+                "dp-2".to_string()
+            )]))
+        );
+        assert_eq!(
+            schedule_node_selector(None, Some(labels.clone())),
+            Some(labels)
+        );
+        assert_eq!(schedule_node_selector(None, None), None);
+    }
+
+    #[test]
+    fn only_a_mount_the_csi_driver_answers_not_found_names_a_missing_volume() {
+        assert!(names_a_missing_volume(
+            "MountVolume.SetUp failed for volume \"pvc-1\" : rpc error: code = NotFound \
+             desc = volume id 3957f385 does not exist in the volumes list"
+        ));
+        assert!(!names_a_missing_volume(
+            "MountVolume.SetUp failed for volume \"pvc-1\" : rpc error: code = DeadlineExceeded \
+             desc = context deadline exceeded"
+        ));
+    }
     use gfs_domain::ports::compute::EnvVar;
 
     use k8s_openapi::ByteString;
@@ -2560,16 +2884,19 @@ mod tests {
             std::env::set_var("GFS_INSTANCE_NODE_PORT", "31151");
             std::env::set_var("GFS_K8S_EXPOSE_NODEPORT", "1");
         }
-        let ports = service_ports_for(&[
-            PortMapping {
-                compute_port: 9000,
-                host_port: None,
-            },
-            PortMapping {
-                compute_port: 8123,
-                host_port: None,
-            },
-        ]);
+        let ports = service_ports_for(
+            &[
+                PortMapping {
+                    compute_port: 9000,
+                    host_port: None,
+                },
+                PortMapping {
+                    compute_port: 8123,
+                    host_port: None,
+                },
+            ],
+            true,
+        );
         unsafe {
             std::env::remove_var("GFS_INSTANCE_NODE_PORT");
             std::env::remove_var("GFS_K8S_EXPOSE_NODEPORT");
@@ -2774,8 +3101,103 @@ mod tests {
         }
     }
 
+    fn pod_spec_with_tls(image: &str, tls_secret: Option<&str>) -> PodSpec {
+        KubernetesCompute::statefulset_manifest_in(
+            "gfs",
+            "gfs-pg-1",
+            &definition_with_image(image),
+            tls_secret,
+        )
+        .spec
+        .unwrap()
+        .template
+        .spec
+        .unwrap()
+    }
+
+    fn tls_mount_of(container: &Container) -> Option<&VolumeMount> {
+        container
+            .volume_mounts
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .find(|m| m.name == TLS_VOLUME)
+    }
+
+    #[test]
+    fn a_tls_secret_is_mounted_read_only_at_the_path_the_gfs_entrypoint_reads() {
+        let pod = pod_spec_with_tls("guepard/gfs-postgres:17", Some("db-tls"));
+
+        let mount = tls_mount_of(&pod.containers[0]).expect("tls mount");
+        assert_eq!(mount.mount_path, "/etc/gfs-tls");
+        assert_eq!(mount.read_only, Some(true));
+
+        let volume = pod
+            .volumes
+            .unwrap()
+            .into_iter()
+            .find(|v| v.name == TLS_VOLUME)
+            .expect("tls volume");
+        let secret = volume.secret.expect("secret volume");
+        assert_eq!(secret.secret_name.as_deref(), Some("db-tls"));
+        assert_eq!(
+            secret.optional, None,
+            "a missing secret must not start the server"
+        );
+        let items: Vec<(String, String, Option<i32>)> = secret
+            .items
+            .unwrap()
+            .into_iter()
+            .map(|i| (i.key, i.path, i.mode))
+            .collect();
+        assert_eq!(
+            items,
+            vec![
+                ("tls.crt".into(), "tls.crt".into(), Some(0o444)),
+                ("tls.key".into(), "tls.key".into(), Some(0o400)),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_tls_secret_reaches_only_the_server_not_the_hba_seal_init_container() {
+        let pod = pod_spec_with_tls("guepard/gfs-postgres:17", Some("db-tls"));
+        for init in pod.init_containers.unwrap_or_default() {
+            assert!(
+                tls_mount_of(&init).is_none(),
+                "{} mounts the key",
+                init.name
+            );
+        }
+    }
+
+    #[test]
+    fn the_key_is_readable_by_the_root_entrypoint_that_copies_it_for_postgres() {
+        let pod = pod_spec_with_tls("guepard/gfs-postgres:17", Some("db-tls"));
+        let run_as = pod.security_context.and_then(|c| c.run_as_user);
+        assert_eq!(run_as, Some(0));
+    }
+
+    #[test]
+    fn without_a_tls_secret_the_pod_mounts_no_certificate() {
+        let pod = pod_spec_with_tls("guepard/gfs-postgres:17", None);
+        assert!(tls_mount_of(&pod.containers[0]).is_none());
+        assert!(
+            pod.volumes
+                .unwrap_or_default()
+                .iter()
+                .all(|v| v.name != TLS_VOLUME)
+        );
+    }
+
+    #[test]
+    fn a_non_postgres_image_ignores_the_tls_secret() {
+        let pod = pod_spec_with_tls("mysql:8", Some("db-tls"));
+        assert!(tls_mount_of(&pod.containers[0]).is_none());
+    }
+
     fn container_of(def: &ComputeDefinition) -> Container {
-        KubernetesCompute::statefulset_manifest_in("gfs", "gfs-pg-1", def)
+        KubernetesCompute::statefulset_manifest_in("gfs", "gfs-pg-1", def, None)
             .spec
             .unwrap()
             .template
@@ -2832,6 +3254,40 @@ mod tests {
     }
 
     #[test]
+    fn a_start_that_declares_resources_puts_them_on_the_db_container() {
+        let patch = start_patch(Some(ComputeResources {
+            cpu_millicores: 285,
+            memory_mb: 1024,
+        }));
+
+        assert_eq!(patch["spec"]["replicas"], 1);
+        let containers = patch["spec"]["template"]["spec"]["containers"]
+            .as_array()
+            .expect("no container entry");
+        assert_eq!(containers.len(), 1);
+        // The name is the strategic-merge key: any other name adds a container.
+        assert_eq!(containers[0]["name"], DB_CONTAINER_NAME);
+        let resources = &containers[0]["resources"];
+        assert_eq!(resources["requests"]["cpu"], "285m");
+        assert_eq!(resources["requests"]["memory"], "1024Mi");
+        assert_eq!(resources["limits"]["memory"], "1024Mi");
+        assert!(resources["limits"].get("cpu").is_none());
+    }
+
+    #[test]
+    fn a_start_without_resources_only_scales_up() {
+        // Every start before this change sent exactly this, and must still.
+        assert_eq!(start_patch(None), json!({ "spec": { "replicas": 1 } }));
+        assert_eq!(
+            start_patch(Some(ComputeResources {
+                cpu_millicores: 0,
+                memory_mb: 1024,
+            })),
+            json!({ "spec": { "replicas": 1 } })
+        );
+    }
+
+    #[test]
     fn a_zero_is_treated_as_no_declaration_rather_than_a_zero_request() {
         // `ComputeResources::try_new` refuses a zero but serde bypasses it, so a
         // zero can reach here off the wire. Emitting `0m` would be worse than
@@ -2880,7 +3336,40 @@ mod tests {
                 .collect(),
             ..definition_with_image("postgres:17")
         };
-        KubernetesCompute::statefulset_manifest_in("gfs", "gfs-pg-1", &def)
+        KubernetesCompute::statefulset_manifest_in("gfs", "gfs-pg-1", &def, None)
+    }
+
+    #[test]
+    fn an_internal_instance_publishes_no_node_port_and_no_host_port() {
+        // SAFETY: read synchronously below, in a single-threaded test.
+        unsafe { std::env::set_var("GFS_K8S_EXPOSE_NODEPORT", "1") };
+        let ports = vec![PortMapping {
+            compute_port: 5432,
+            host_port: Some(31234),
+        }];
+        let published = ComputeDefinition {
+            ports: ports.clone(),
+            ..definition_with_image("postgres:17")
+        };
+        let internal = ComputeDefinition {
+            labels: [(EXPOSURE_LABEL.to_string(), INTERNAL_EXPOSURE.to_string())].into(),
+            ..published.clone()
+        };
+        let published_port = container_of(&published).ports.unwrap()[0].host_port;
+        let internal_port = container_of(&internal).ports.unwrap()[0].host_port;
+        let (published_is, internal_is) = (is_published(&published), is_published(&internal));
+        unsafe { std::env::remove_var("GFS_K8S_EXPOSE_NODEPORT") };
+
+        assert_eq!(published_port, Some(31234));
+        assert_eq!(internal_port, None, "an internal pod binds no host port");
+        assert!(published_is && !internal_is);
+        assert_eq!(service_type_for(internal_is), "ClusterIP");
+        assert!(
+            service_ports_for(&ports, internal_is)
+                .iter()
+                .all(|port| port.node_port.is_none()),
+            "an internal service pins no NodePort"
+        );
     }
 
     #[test]
@@ -2923,6 +3412,31 @@ mod tests {
 
         assert_eq!(selector, labels_for("gfs-pg-1"));
         assert!(!selector.contains_key("gfs.role"));
+    }
+
+    #[test]
+    fn an_instance_is_found_by_the_repository_it_was_provisioned_for() {
+        let named = |name: &str, repo: Option<&str>| {
+            let mut set = match repo {
+                Some(repo) => manifest_with_labels(&[("gfs.repo", repo), ("gfs.role", "source")]),
+                None => manifest_with_labels(&[("gfs.role", "source")]),
+            };
+            set.metadata.name = Some(name.to_string());
+            set
+        };
+        let sets = vec![
+            named("gfs-pg-1", Some("/var/lib/guepard/repositories/o/p/db-a")),
+            named("gfs-pg-2", Some("/var/lib/guepard/repositories/o/p/db-b")),
+            named("gfs-pg-3", None),
+            named("gfs-pg-4", Some("/var/lib/guepard/repositories/o/p/db-a")),
+        ];
+
+        let found = instances_provisioned_for(sets, "/var/lib/guepard/repositories/o/p/db-a");
+
+        assert_eq!(
+            found,
+            vec![InstanceId("gfs-pg-1".into()), InstanceId("gfs-pg-4".into())]
+        );
     }
 
     #[test]
@@ -3237,5 +3751,213 @@ mod tests {
             KubernetesCompute::instance_status_from_pod(&id, Some(pod)).state,
             InstanceState::Stopping
         ));
+    }
+}
+
+/// `runtime_exists` against a stand-in API server: a plain-HTTP listener that
+/// answers the one StatefulSet read, so the real `kube` client, its request path
+/// and its 404 handling are exercised without a cluster.
+#[cfg(test)]
+mod runtime_exists_tests {
+    use std::sync::{Arc, Mutex};
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    use super::*;
+
+    const STATEFULSET_PATH: &str = "/apis/apps/v1/namespaces/gfs/statefulsets/db-1";
+
+    /// A StatefulSet as a pause leaves it: kept, scaled to zero.
+    const SCALED_TO_ZERO: &str = r#"{"apiVersion":"apps/v1","kind":"StatefulSet",
+        "metadata":{"name":"db-1","namespace":"gfs","uid":"u-1","generation":4},
+        "spec":{"replicas":0,"serviceName":"db-1-svc","selector":{},"template":{}}}"#;
+
+    fn status(code: u16, reason: &str) -> String {
+        format!(
+            r#"{{"kind":"Status","apiVersion":"v1","status":"Failure","message":"{reason}","reason":"{reason}","code":{code}}}"#
+        )
+    }
+
+    /// Serves `(code, body)` to every request and records each request line.
+    async fn compute_answering(
+        code: u16,
+        body: String,
+    ) -> (KubernetesCompute, Arc<Mutex<Vec<String>>>) {
+        compute_routing(vec![("/", code, body)]).await
+    }
+
+    /// Serves the first route whose path prefix the request path starts with.
+    async fn compute_routing(
+        routes: Vec<(&'static str, u16, String)>,
+    ) -> (KubernetesCompute, Arc<Mutex<Vec<String>>>) {
+        // A workspace build enables both rustls backends, and rustls then refuses
+        // to pick one; the CLI's main installs aws-lc-rs for the same reason.
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let seen = requests.clone();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut head = Vec::new();
+                let mut byte = [0u8; 1];
+                while !head.ends_with(b"\r\n\r\n") && socket.read(&mut byte).await.unwrap_or(0) == 1
+                {
+                    head.push(byte[0]);
+                }
+                let request_line = String::from_utf8_lossy(&head)
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .to_string();
+                let path = request_line.split(' ').nth(1).unwrap_or("").to_string();
+                seen.lock().unwrap().push(request_line);
+                let (code, body) = routes
+                    .iter()
+                    .find(|(prefix, _, _)| path.starts_with(prefix))
+                    .map(|(_, code, body)| (*code, body.clone()))
+                    .unwrap_or((404, String::new()));
+                let response = format!(
+                    "HTTP/1.1 {code} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+            }
+        });
+        let config = kube::Config::new(format!("http://{address}").parse().unwrap());
+        let compute = KubernetesCompute {
+            client: Client::try_from(config).unwrap(),
+            namespace: DEFAULT_NAMESPACE.to_string(),
+        };
+        (compute, requests)
+    }
+
+    fn instance() -> InstanceId {
+        InstanceId("db-1".to_string())
+    }
+
+    #[tokio::test]
+    async fn a_statefulset_scaled_to_zero_still_exists() {
+        let (compute, requests) = compute_answering(200, SCALED_TO_ZERO.to_string()).await;
+
+        assert!(compute.runtime_exists(&instance()).await.unwrap());
+        let requests = requests.lock().unwrap();
+        assert!(
+            requests[0].starts_with(&format!("GET {STATEFULSET_PATH}")),
+            "read the wrong object: {requests:?}"
+        );
+    }
+
+    const PODS_PATH: &str = "/api/v1/namespaces/gfs/pods";
+
+    /// An exec into an instance whose StatefulSet is gone fails at once: no pod
+    /// is coming, so it must not wait out the readiness deadline (120 s) for one.
+    #[tokio::test]
+    async fn an_exec_into_an_instance_whose_statefulset_is_gone_fails_at_once() {
+        let (compute, requests) = compute_routing(vec![
+            (STATEFULSET_PATH, 404, status(404, "NotFound")),
+            (PODS_PATH, 200, NO_PODS.to_string()),
+        ])
+        .await;
+
+        let began = std::time::Instant::now();
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            compute.exec(&instance(), "true", None),
+        )
+        .await
+        .expect("the exec returns instead of waiting for a pod");
+        assert!(began.elapsed() < std::time::Duration::from_secs(5));
+        assert!(
+            matches!(&result, Err(ComputeError::NotAvailable(m)) if m.contains("no StatefulSet")),
+            "{result:?}"
+        );
+        let requests = requests.lock().unwrap();
+        assert!(
+            !requests.iter().any(|r| r.contains("/pods")),
+            "watched for pods: {requests:?}"
+        );
+    }
+
+    /// The same for a stopped instance (StatefulSet kept, scaled to zero).
+    #[tokio::test]
+    async fn an_exec_into_a_stopped_instance_fails_at_once() {
+        let (compute, requests) = compute_routing(vec![
+            (STATEFULSET_PATH, 200, SCALED_TO_ZERO.to_string()),
+            (PODS_PATH, 200, NO_PODS.to_string()),
+        ])
+        .await;
+
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            compute.exec(&instance(), "true", None),
+        )
+        .await
+        .expect("the exec returns instead of waiting for a pod");
+        assert!(
+            matches!(&result, Err(ComputeError::NotAvailable(m)) if m.contains("scaled to zero")),
+            "{result:?}"
+        );
+        assert!(!requests.lock().unwrap().iter().any(|r| r.contains("/pods")));
+    }
+    const NO_PODS: &str = r#"{"apiVersion":"v1","kind":"PodList","metadata":{},"items":[]}"#;
+
+    /// A paused database (StatefulSet kept, scaled to zero, no pod) reads Stopped.
+    #[tokio::test]
+    async fn a_database_scaled_to_zero_reads_stopped() {
+        let (compute, _) = compute_routing(vec![
+            (PODS_PATH, 200, NO_PODS.to_string()),
+            (STATEFULSET_PATH, 200, SCALED_TO_ZERO.to_string()),
+        ])
+        .await;
+
+        let state = compute.status(&instance()).await.unwrap().state;
+        assert_eq!(state, InstanceState::Stopped);
+    }
+
+    /// No pod and no StatefulSet is not a pause: it stays Unknown.
+    #[tokio::test]
+    async fn no_pod_and_no_statefulset_reads_unknown() {
+        let (compute, _) = compute_routing(vec![
+            (PODS_PATH, 200, NO_PODS.to_string()),
+            (STATEFULSET_PATH, 404, status(404, "NotFound")),
+        ])
+        .await;
+
+        let state = compute.status(&instance()).await.unwrap().state;
+        assert_eq!(state, InstanceState::Unknown);
+    }
+
+    #[tokio::test]
+    async fn the_epoch_is_the_statefulsets_uid_and_generation() {
+        let (compute, _) = compute_answering(200, SCALED_TO_ZERO.to_string()).await;
+        let epoch = compute.instance_epoch(&instance()).await.unwrap();
+        assert_eq!(epoch.as_deref(), Some("u-1:4"));
+    }
+
+    #[tokio::test]
+    async fn a_missing_statefulset_has_no_epoch() {
+        let (compute, _) = compute_answering(404, status(404, "NotFound")).await;
+        assert_eq!(compute.instance_epoch(&instance()).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn a_missing_statefulset_does_not_exist() {
+        let (compute, _) = compute_answering(404, status(404, "NotFound")).await;
+
+        assert!(!compute.runtime_exists(&instance()).await.unwrap());
+    }
+
+    /// A refused read answers neither way: it must not be taken for "absent".
+    #[tokio::test]
+    async fn a_failed_read_is_an_error_not_an_absence() {
+        let (compute, _) = compute_answering(403, status(403, "Forbidden")).await;
+
+        let error = compute.runtime_exists(&instance()).await.unwrap_err();
+        assert!(
+            matches!(error, ComputeError::Internal(ref message) if message.contains("statefulset get failed")),
+            "unexpected error: {error:?}"
+        );
     }
 }

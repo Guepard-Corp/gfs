@@ -7,6 +7,36 @@ use crate::model::errors::RepoError;
 use crate::model::layout::{CONFIG_FILE, GFS_DIR};
 use crate::ports::compute::ComputeResources;
 
+/// Whether a runtime provider string names a Kubernetes-family backend.
+///
+/// One place, because the spelling set had drifted: `cmd_init`, `cmd_clone`,
+/// `compute_support`, the MCP tool surface and `restore_is_not_filesystem_based`
+/// all accepted `kubernetes | k8s | k3s`, while both fsck sites accepted only
+/// the first two. A repository configured as `k3s` therefore had its snapshots
+/// looked for on the local filesystem, where a cluster-backed repository has
+/// none, and every commit read as dangling -- corruption invented out of a
+/// spelling.
+///
+/// It is also what `commit`, `checkout`, `query` and `destroy` ask, and those
+/// four asked it as `eq_ignore_ascii_case("kubernetes")` -- accepting ONE
+/// spelling where every other site accepted three. A `k8s`-configured repository
+/// was therefore not Kubernetes to `checkout`, which would reach for filesystem
+/// operations on a cluster-backed repository, nor to `destroy`, which would leave
+/// its cluster objects behind. They call this now.
+///
+/// Every caller that asks this as a predicate now calls this. Three still
+/// dispatch on the same set as `match` arms -- `cmd_init`'s compute selection,
+/// `compute_support`, and `restore_is_not_filesystem_based` -- because a match
+/// arm selects a value rather than answering yes or no. They accept all three
+/// spellings already, so a fourth backend means editing those three by hand and
+/// nothing else.
+pub fn is_kubernetes_provider(provider: &str) -> bool {
+    matches!(
+        provider.trim().to_ascii_lowercase().as_str(),
+        "kubernetes" | "k8s" | "k3s"
+    )
+}
+
 /// Returns the user's home directory ($HOME on Unix, %USERPROFILE% on Windows).
 fn home_dir() -> Option<PathBuf> {
     std::env::var_os("HOME")
@@ -93,6 +123,17 @@ pub struct ComputeConfig {
     /// inherits the clone semantics the repository already defines.
     #[serde(default)]
     pub resources: Option<ComputeResources>,
+
+    /// The discovery labels this database was stamped with at init.
+    ///
+    /// Recorded for the same reason as `resources`: a checkout rebuilds the
+    /// container from the provider's bare definition, so anything applied only
+    /// at first provision is lost on the first branch switch. Most of these
+    /// could be recomputed, but two cannot — `gfs.role` distinguishes a clone
+    /// from a source, and `gfs.remote` names where a clone came from. Both are
+    /// known only to the caller that created the repository.
+    #[serde(default)]
+    pub labels: std::collections::BTreeMap<String, String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -148,7 +189,7 @@ impl GfsConfig {
         let config_path = repo_path.join(GFS_DIR).join(CONFIG_FILE);
         let content =
             toml::to_string_pretty(self).map_err(|e| RepoError::InvalidConfig(e.to_string()))?;
-        std::fs::write(config_path, content)?;
+        crate::repo_utils::atomic_write::write_atomic(&config_path, &content, None)?;
         Ok(())
     }
 
@@ -180,6 +221,14 @@ impl GfsConfig {
         self.compute.as_ref().and_then(|c| c.resources)
     }
 
+    /// The discovery labels recorded for this repository, empty when none were.
+    pub fn compute_labels(&self) -> std::collections::BTreeMap<String, String> {
+        self.compute
+            .as_ref()
+            .map(|c| c.labels.clone())
+            .unwrap_or_default()
+    }
+
     /// Record the resource spec for this repository so every later rebuild can
     /// re-apply it.
     ///
@@ -198,6 +247,21 @@ impl GfsConfig {
             .compute
             .get_or_insert_with(ComputeConfig::default)
             .resources = resources;
+        config.save(repo_path)
+    }
+
+    /// Record the discovery labels this repository was stamped with, so a
+    /// rebuild can re-apply them. Without this the checkout re-application has
+    /// nothing to read and the labels are still lost on the first branch switch.
+    pub fn record_compute_labels(
+        repo_path: &Path,
+        labels: std::collections::BTreeMap<String, String>,
+    ) -> Result<(), RepoError> {
+        let mut config = Self::load(repo_path)?;
+        config
+            .compute
+            .get_or_insert_with(ComputeConfig::default)
+            .labels = labels;
         config.save(repo_path)
     }
 }
@@ -257,11 +321,10 @@ impl RepoCredentials {
         let content =
             toml::to_string_pretty(self).map_err(|e| RepoError::InvalidConfig(e.to_string()))?;
         let path = Self::path(repo_path);
-        std::fs::write(&path, content)?;
-        // Re-pin on every write: a fresh write lands at the default umask
-        // (0644) and an overwrite does not reset an existing file's mode.
-        #[cfg(unix)]
-        Self::restrict_to_owner(&path)?;
+        // Owner-only on the TEMP file, not after the rename: a rename carries
+        // the temp file's mode, so fixing it afterwards leaves a window in which
+        // the credentials are world-readable.
+        crate::repo_utils::atomic_write::write_atomic(&path, &content, Some(0o600))?;
         Ok(())
     }
 
@@ -318,7 +381,7 @@ impl GlobalSettings {
         }
         let content =
             toml::to_string_pretty(self).map_err(|e| RepoError::InvalidConfig(e.to_string()))?;
-        std::fs::write(path, content)?;
+        crate::repo_utils::atomic_write::write_atomic(&path, &content, None)?;
         Ok(())
     }
 }
@@ -432,6 +495,7 @@ mod tests {
             compute: Some(ComputeConfig {
                 params,
                 resources: None,
+                labels: Default::default(),
             }),
             deleted_branch_retention_days: None,
         };
@@ -608,6 +672,78 @@ mod tests {
         );
     }
     #[test]
+    fn recorded_discovery_labels_survive_a_reload() {
+        // The checkout re-application reads this back. If the write side is
+        // missing the read side is inert, so the round trip is the test.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(GFS_DIR)).unwrap();
+        GfsConfig {
+            mount_point: None,
+            version: String::new(),
+            description: String::new(),
+            user: None,
+            environment: None,
+            runtime: None,
+            storage: None,
+            compute: None,
+            deleted_branch_retention_days: None,
+        }
+        .save(dir.path())
+        .unwrap();
+
+        let labels = std::collections::BTreeMap::from([
+            ("gfs.managed".to_string(), "true".to_string()),
+            ("gfs.role".to_string(), "clone".to_string()),
+            ("gfs.remote".to_string(), "src.example:5432".to_string()),
+        ]);
+        GfsConfig::record_compute_labels(dir.path(), labels.clone()).unwrap();
+
+        let reloaded = GfsConfig::load(dir.path()).unwrap();
+        assert_eq!(reloaded.compute_labels(), labels);
+    }
+
+    #[test]
+    fn recording_labels_leaves_the_resource_spec_alone() {
+        // The two live in the same table; writing one must not drop the other.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(GFS_DIR)).unwrap();
+        GfsConfig {
+            mount_point: None,
+            version: String::new(),
+            description: String::new(),
+            user: None,
+            environment: None,
+            runtime: None,
+            storage: None,
+            compute: None,
+            deleted_branch_retention_days: None,
+        }
+        .save(dir.path())
+        .unwrap();
+
+        let spec = ComputeResources {
+            cpu_millicores: 625,
+            memory_mb: 2048,
+        };
+        GfsConfig::record_compute_resources(dir.path(), Some(spec)).unwrap();
+        GfsConfig::record_compute_labels(
+            dir.path(),
+            std::collections::BTreeMap::from([("gfs.role".to_string(), "source".to_string())]),
+        )
+        .unwrap();
+
+        let reloaded = GfsConfig::load(dir.path()).unwrap();
+        assert_eq!(reloaded.compute_resources(), Some(spec));
+        assert_eq!(
+            reloaded
+                .compute_labels()
+                .get("gfs.role")
+                .map(String::as_str),
+            Some("source")
+        );
+    }
+
+    #[test]
     fn a_recorded_resource_spec_survives_a_reload() {
         // The repository holds the authoritative copy, so a rebuild
         // re-reads rather than re-derives.
@@ -661,6 +797,7 @@ mod tests {
             compute: Some(ComputeConfig {
                 params,
                 resources: None,
+                labels: Default::default(),
             }),
             deleted_branch_retention_days: None,
         }
@@ -701,5 +838,35 @@ mod tests {
 
         assert!(config.compute_resources().is_none());
         assert_eq!(config.compute_params().len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod provider_tests {
+    use super::is_kubernetes_provider;
+
+    /// The set that had drifted. `k3s` is the one both fsck sites were missing,
+    /// and its absence made a cluster-backed repository look corrupt.
+    #[test]
+    fn every_spelling_the_rest_of_the_cli_accepts_is_accepted_here() {
+        for p in ["kubernetes", "k8s", "k3s", "KUBERNETES", " k3s ", "K8s"] {
+            assert!(is_kubernetes_provider(p), "{p:?} should be Kubernetes");
+        }
+    }
+
+    #[test]
+    fn a_filesystem_runtime_is_not_mistaken_for_a_cluster() {
+        for p in [
+            "",
+            "docker",
+            "apfs",
+            "zfs",
+            "btrfs",
+            "kube",
+            "k3",
+            "kubernetes2",
+        ] {
+            assert!(!is_kubernetes_provider(p), "{p:?} should not be Kubernetes");
+        }
     }
 }

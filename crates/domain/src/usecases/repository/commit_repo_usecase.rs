@@ -15,7 +15,9 @@ use crate::ports::repository::{Repository, RepositoryError};
 use crate::ports::storage::{SnapshotOptions, StorageError, StoragePort, VolumeId};
 use crate::repo_utils::repo_layout;
 use crate::repo_utils::repo_lock::{LockError, RepoLock};
-use crate::usecases::repository::extract_schema_usecase::ExtractSchemaUseCase;
+use crate::usecases::repository::extract_schema_usecase::{
+    ExtractSchemaError, ExtractSchemaUseCase,
+};
 use crate::utils::hash::hash_snapshot;
 
 // ---------------------------------------------------------------------------
@@ -38,6 +40,19 @@ pub enum CommitRepoError {
 
     #[error("commit message must not be empty")]
     EmptyMessage,
+
+    /// The database is stopped, so its schema cannot be read now, and the caller
+    /// supplied none (see [`CommitRepoUseCase::with_schema_when_stopped`]).
+    #[error(
+        "the database is stopped and no schema was captured for it, so the commit would \
+         record no schema; start the database and commit again"
+    )]
+    StoppedWithoutSchema,
+
+    /// Reading the running database's schema failed. A commit without its schema
+    /// would break `gfs schema show` / `schema diff` for it, so none is recorded.
+    #[error("refusing to commit: capturing the database's schema failed: {0}")]
+    SchemaCapture(String),
 }
 
 /// True when host-side snapshot copy failed because the host could not read a file
@@ -49,6 +64,15 @@ fn storage_error_looks_like_permission_denied(err: &StorageError) -> bool {
         StorageError::Io(io) => io.kind() == ErrorKind::PermissionDenied,
         _ => false,
     }
+}
+
+/// Whether `schema_hash` names a schema object stored in the repo.
+fn schema_object_exists(repo_path: &Path, schema_hash: &str) -> bool {
+    // `get_schema_by_hash` splits the hash at byte 2; anything shorter or not
+    // plain hex is not a hash a commit can record.
+    schema_hash.len() > 2
+        && schema_hash.bytes().all(|b| b.is_ascii_hexdigit())
+        && repo_layout::get_schema_by_hash(repo_path, schema_hash).is_ok()
 }
 
 // ---------------------------------------------------------------------------
@@ -203,6 +227,7 @@ pub struct CommitRepoUseCase<R: DatabaseProviderRegistry> {
     compute: Arc<dyn Compute>,
     storage: Arc<dyn StoragePort>,
     registry: Arc<R>,
+    schema_when_stopped: Option<String>,
 }
 
 impl<R: DatabaseProviderRegistry> CommitRepoUseCase<R> {
@@ -217,7 +242,18 @@ impl<R: DatabaseProviderRegistry> CommitRepoUseCase<R> {
             compute,
             storage,
             registry,
+            schema_when_stopped: None,
         }
+    }
+
+    /// The schema object (its hash, as [`ExtractSchemaUseCase::run_and_store`]
+    /// returns it) to record if the database turns out to be stopped. A stopped
+    /// database cannot change, so a schema captured when it stopped is exactly
+    /// its schema now. Ignored when the database is running: its live schema is
+    /// read instead.
+    pub fn with_schema_when_stopped(mut self, schema_hash: String) -> Self {
+        self.schema_when_stopped = Some(schema_hash);
+        self
     }
 
     /// Commit the current state of the repository at `path` with the given `message`.
@@ -314,15 +350,11 @@ impl<R: DatabaseProviderRegistry> CommitRepoUseCase<R> {
             })
             .or_else(|| git_config.email.clone());
 
-        // 2. Decide whether schema extraction may overlap the snapshot.
-        //    On runtimes where `pause()` does not freeze the database
-        //    (`db_live_during_snapshot`, e.g. Kubernetes), the read-only schema
-        //    extraction can run concurrently with the snapshot, so commit
-        //    latency is max(schema, snapshot) instead of their sum. On runtimes
-        //    that freeze the database (Docker), the two phases MUST stay
-        //    sequential: schema extraction needs a live connection, so it has to
-        //    finish before the pause. A probe failure falls back to the safe
-        //    sequential path rather than aborting the commit.
+        let is_stopped = self
+            .instance_is_stopped(&runtime_config, &environment)
+            .await?;
+
+        // A live database keeps taking writes, so its volume is captured before its schema is read.
         let db_live_during_snapshot = self
             .compute
             .capabilities()
@@ -330,12 +362,6 @@ impl<R: DatabaseProviderRegistry> CommitRepoUseCase<R> {
             .map(|caps| caps.db_live_during_snapshot)
             .unwrap_or(false);
 
-        // The schema arm and the snapshot arm are independent: schema extraction
-        // is a pure reader writing only `.gfs/objects/...`, while the snapshot
-        // captures the data volume. The snapshot consumes nothing the schema arm
-        // produces (`schema_hash` is attached at commit-build, after the
-        // snapshot). The CHECKPOINT -> snapshot ordering stays inside the
-        // snapshot arm regardless of which path runs.
         // Hold an embedded database still for BOTH phases. Acquiring inside the
         // snapshot alone left schema extraction outside the lock, so anything a
         // writer did between the two ended up in the snapshot but not in the
@@ -357,29 +383,6 @@ impl<R: DatabaseProviderRegistry> CommitRepoUseCase<R> {
         };
 
         let (schema_hash, snapshot_hash) = if db_live_during_snapshot {
-            // Overlap: run both arms to completion, then apply the asymmetry.
-            // `join!` (not `try_join!`) is required because schema extraction is
-            // best-effort while the snapshot is fatal: a failed schema arm must
-            // NOT cancel the in-flight snapshot. A `.gfs/objects` orphan left by
-            // a schema arm that finished while the snapshot failed is harmless —
-            // no ref points to it.
-            let (schema_res, snapshot_res) = tokio::join!(
-                self.maybe_extract_schema(&path, &runtime_config, &environment),
-                self.take_snapshot(
-                    &path,
-                    &runtime_config,
-                    &environment,
-                    mount_point,
-                    db_live_during_snapshot,
-                ),
-            );
-            (schema_res, snapshot_res?)
-        } else {
-            // Sequential: schema extraction must complete before the snapshot
-            // pauses (and thus freezes) the database.
-            let schema_res = self
-                .maybe_extract_schema(&path, &runtime_config, &environment)
-                .await;
             let snapshot_hash = self
                 .take_snapshot(
                     &path,
@@ -387,9 +390,43 @@ impl<R: DatabaseProviderRegistry> CommitRepoUseCase<R> {
                     &environment,
                     mount_point,
                     db_live_during_snapshot,
+                    !is_stopped,
                 )
                 .await?;
-            (schema_res, snapshot_hash)
+            let schema_hash = match self
+                .commit_schema(&path, &runtime_config, &environment, is_stopped)
+                .await
+            {
+                Ok(schema_hash) => schema_hash,
+                Err(e) => {
+                    if let Err(discard) = self.storage.discard_snapshot(&snapshot_hash).await {
+                        tracing::warn!(
+                            snapshot = %snapshot_hash,
+                            error = %discard,
+                            "could not discard the snapshot of a failed commit; it stays unreferenced"
+                        );
+                    }
+                    return Err(e);
+                }
+            };
+            (schema_hash, snapshot_hash)
+        } else {
+            // Sequential: schema extraction must complete before the snapshot
+            // pauses (and thus freezes) the database.
+            let schema_hash = self
+                .commit_schema(&path, &runtime_config, &environment, is_stopped)
+                .await?;
+            let snapshot_hash = self
+                .take_snapshot(
+                    &path,
+                    &runtime_config,
+                    &environment,
+                    mount_point,
+                    db_live_during_snapshot,
+                    !is_stopped,
+                )
+                .await?;
+            (schema_hash, snapshot_hash)
         };
 
         // 5. Build the new commit.
@@ -418,20 +455,93 @@ impl<R: DatabaseProviderRegistry> CommitRepoUseCase<R> {
         Ok(commit_hash)
     }
 
-    /// Best-effort schema extraction: extract and store the schema while the
-    /// database is still serving reads, returning the schema hash on success.
+    /// Whether the database is known to be stopped. Only a positive "stopped"
+    /// counts: a status that reads as anything else (Unknown, Paused,
+    /// Starting...) may hide a running writer and goes through the quiesce,
+    /// which refuses the commit if the instance cannot be prepared.
     ///
-    /// Returns `None` when no database is configured or when extraction fails —
-    /// schema capture is never allowed to abort a commit. This is the `A` arm of
-    /// the overlap path; on the sequential path it is awaited before the
-    /// snapshot.
-    async fn maybe_extract_schema(
+    /// # Errors
+    /// Refuses the commit when the status cannot be read: it cannot then be told
+    /// whether the database must be quiesced, and a running database snapshotted
+    /// without that can be silently lossy.
+    async fn instance_is_stopped(
+        &self,
+        runtime_config: &Option<RuntimeConfig>,
+        environment: &Option<EnvironmentConfig>,
+    ) -> Result<bool, CommitRepoError> {
+        let (Some(runtime), Some(_)) = (runtime_config, environment) else {
+            return Ok(false);
+        };
+        match self
+            .compute
+            .status(&InstanceId(runtime.container_name.clone()))
+            .await
+        {
+            Ok(status) => Ok(status.state == InstanceState::Stopped),
+            Err(e) => Err(CommitRepoError::Repository(RepositoryError::Internal(
+                format!(
+                    "{e}. Refusing to commit: the database's state could not be read, so \
+                     it cannot be told whether it must be quiesced before the snapshot, \
+                     and a running database snapshotted without that can be silently lossy"
+                ),
+            ))),
+        }
+    }
+
+    /// Whether the provider can read a database's schema at all. Its commits
+    /// carry no schema otherwise, whatever the database's state. A spec that
+    /// fails to build counts as supported, so extraction reports the real error.
+    fn provider_extracts_schema(&self, environment: &EnvironmentConfig) -> bool {
+        let Some(provider) = self.registry.get(&environment.database_provider) else {
+            return false;
+        };
+        if provider.local_engine().is_some() {
+            return true;
+        }
+        let Ok(container) = provider.require_container() else {
+            return false;
+        };
+        let params = ConnectionParams {
+            host: "127.0.0.1".into(),
+            port: container.default_port(),
+            env: Vec::new(),
+        };
+        !matches!(container.schema_extraction_spec(&params), Ok(None))
+    }
+
+    /// The schema the commit records, returning its hash.
+    ///
+    /// A running database (or an embedded one) is read now. A stopped one cannot
+    /// be read; it gets the schema supplied with
+    /// [`Self::with_schema_when_stopped`], which is exact because a stopped
+    /// database cannot change. A provider without schema extraction records
+    /// none. This is the `A` arm of the overlap path; on the sequential path it is
+    /// awaited before the snapshot.
+    ///
+    /// # Errors
+    /// [`CommitRepoError::StoppedWithoutSchema`] for a stopped database with no
+    /// supplied schema, or one whose supplied schema object is not in the repo;
+    /// [`CommitRepoError::SchemaCapture`] when reading a running database's schema
+    /// fails. Neither records a commit without its schema.
+    async fn commit_schema(
         &self,
         path: &Path,
         runtime_config: &Option<RuntimeConfig>,
         environment: &Option<EnvironmentConfig>,
-    ) -> Option<String> {
-        let environment = environment.as_ref()?;
+        is_stopped: bool,
+    ) -> Result<Option<String>, CommitRepoError> {
+        let Some(environment) = environment.as_ref() else {
+            return Ok(None);
+        };
+        if !self.provider_extracts_schema(environment) {
+            return Ok(None);
+        }
+        if is_stopped {
+            return match &self.schema_when_stopped {
+                Some(hash) if schema_object_exists(path, hash) => Ok(Some(hash.clone())),
+                _ => Err(CommitRepoError::StoppedWithoutSchema),
+            };
+        }
 
         // A container-backed provider needs its instance running to be queried.
         // An embedded provider has no instance and no `RuntimeConfig`, so
@@ -442,11 +552,19 @@ impl<R: DatabaseProviderRegistry> CommitRepoUseCase<R> {
                 .registry
                 .get(&environment.database_provider)
                 .is_some_and(|p| !p.requires_compute());
-
-        if extractable {
-            self.extract_and_store_schema(path).await.ok()
-        } else {
-            None
+        if !extractable {
+            return Ok(None);
+        }
+        match ExtractSchemaUseCase::new(self.compute.clone(), self.registry.clone())
+            .run_and_store(path)
+            .await
+        {
+            Ok(hash) => {
+                tracing::info!("Schema stored with hash: {}", hash);
+                Ok(Some(hash))
+            }
+            Err(ExtractSchemaError::Unsupported(_)) => Ok(None),
+            Err(e) => Err(CommitRepoError::SchemaCapture(e.to_string())),
         }
     }
 
@@ -562,11 +680,24 @@ impl<R: DatabaseProviderRegistry> CommitRepoUseCase<R> {
         environment: &Option<EnvironmentConfig>,
         mount_point: Option<String>,
         db_live_during_snapshot: bool,
+        needs_quiesce: bool,
     ) -> Result<String, CommitRepoError> {
         // 3. Prepare the database container for snapshotting (if present).
         let mut unpause_guard: Option<UnpauseGuard> = None;
         let mut paused_instance_id: Option<InstanceId> = None;
-        if let (Some(runtime), Some(env)) = (runtime_config, environment) {
+
+        // A stopped database needs no quiescing: a clean shutdown has already
+        // flushed and closed everything, which is the state CHECKPOINT and pause
+        // exist to reach. Asking it to checkpoint fails with "instance is not
+        // running", and refusing the commit for that reason left both commands
+        // that could move the repository forward refusing at once -- checkout
+        // because the shutdown's own writes to pg_control read as uncommitted
+        // work, commit because the database is down -- leaving --force, which
+        // discards work, as the only way out.
+        // Only a positive "stopped" skips it (see `instance_is_stopped`).
+        if let (Some(runtime), Some(env)) = (runtime_config, environment)
+            && needs_quiesce
+        {
             let instance_id = InstanceId(runtime.container_name.clone());
 
             let provider = self.registry.get(&env.database_provider).ok_or_else(|| {
@@ -577,7 +708,7 @@ impl<R: DatabaseProviderRegistry> CommitRepoUseCase<R> {
             })?;
             let conn_info = self
                 .compute
-                .get_connection_info(&instance_id, container.default_port())
+                .get_task_connection_info(&instance_id, container.default_port())
                 .await?;
             let params = ConnectionParams {
                 host: conn_info.host,
@@ -802,12 +933,12 @@ impl<R: DatabaseProviderRegistry> CommitRepoUseCase<R> {
                     let canonical_ws = self.repository.get_active_workspace_data_dir(path).await;
                     if let Ok(ws) = canonical_ws {
                         if let Some(m) = repo_layout::repair_marker_path(&ws) {
-                            let _ = std::fs::write(&m, b"");
+                            let _ = crate::repo_utils::durable_write::write_durable(&m, b"", None);
                         }
                     } else if let Some(m) = repo_layout::repair_marker_path(
                         std::path::Path::new(volume_id.0.as_str()),
                     ) {
-                        let _ = std::fs::write(&m, b"");
+                        let _ = crate::repo_utils::durable_write::write_durable(&m, b"", None);
                     }
 
                     Ok(())
@@ -864,53 +995,123 @@ impl<R: DatabaseProviderRegistry> CommitRepoUseCase<R> {
             return Err(e);
         }
 
+        self.refuse_a_snapshot_that_captured_nothing(
+            path,
+            &snapshot_dest,
+            runtime_config,
+            environment,
+        )
+        .await?;
+
         Ok(snapshot_hash)
     }
 
-    /// Extract and store schema for the current database state.
-    /// Returns the schema hash on success, or None if extraction fails.
-    /// This is best-effort - failures are logged but don't fail the commit.
+    /// Refuse a commit whose snapshot captured nothing while the database still
+    /// holds data.
     ///
-    /// Both the schema metadata and the schema-only DDL are captured from a
-    /// SINGLE extraction sidecar's stdout. Stdout is the only channel that
-    /// survives runtimes where the sidecar runs on a different host than the
-    /// repository (e.g. Kubernetes, where the task pod and `.gfs` live on
-    /// separate nodes): a mounted output file the sidecar writes is never
-    /// readable by the gfs process. Routing the DDL through stdout — instead of
-    /// a second `pg_dump -f <file>` sidecar whose file the host then reads —
-    /// fixes schema history on Kubernetes and halves the per-commit sidecar
-    /// cost (one cold start instead of two).
-    async fn extract_and_store_schema(
+    /// The case this exists for: the workspace directory is not actually shared
+    /// with the container. Docker still creates the bind mount, the database
+    /// starts and serves queries from its own view, and the host side stays empty
+    /// — so a snapshot taken from the host copies zero bytes and the commit
+    /// reports success. Measured on colima: the container saw 24 entries / 39M at
+    /// `/var/lib/postgresql/data` while the host workspace saw 0, and every
+    /// descendant of that commit came up as a freshly initdb-ed, empty database.
+    ///
+    /// Three facts have to agree before refusing, because each one alone is
+    /// ambiguous:
+    ///
+    /// 1. the snapshot captured nothing — and `None` from `captured_any_data`
+    ///    means the adapter could not say, which is not evidence of anything;
+    /// 2. the instance is running, so there is something to ask;
+    /// 3. the container's own data directory is NOT empty.
+    ///
+    /// Without (3) this would refuse a legitimately empty database — a repository
+    /// initialised and committed before any data was written is a normal thing to
+    /// do, and it also captures zero bytes. Any failure to establish (3) leaves
+    /// the commit alone: a guard that fires when it cannot see is worse than no
+    /// guard, because it blocks healthy repositories.
+    async fn refuse_a_snapshot_that_captured_nothing(
         &self,
         repo_path: &std::path::Path,
-    ) -> Result<String, Box<dyn std::error::Error>> {
-        tracing::debug!("Extracting schema for commit");
+        snapshot_dest: &std::path::Path,
+        runtime_config: &Option<RuntimeConfig>,
+        environment: &Option<EnvironmentConfig>,
+    ) -> Result<(), CommitRepoError> {
+        // (1) Did it capture nothing? `None` is "cannot tell" and stops here.
+        // This is the only unconditional cost the guard adds to a commit, and it
+        // stops at the first file it finds rather than measuring the tree.
+        match self.storage.captured_any_data(snapshot_dest).await {
+            Ok(Some(false)) => {}
+            _ => return Ok(()),
+        }
 
-        // Extract schema metadata + DDL via a single ExtractSchemaUseCase run.
-        let extract_use_case =
-            ExtractSchemaUseCase::new(self.compute.clone(), self.registry.clone());
-        let schema_output = extract_use_case.run(repo_path).await.map_err(|e| {
-            tracing::warn!("Schema extraction failed: {}", e);
-            e
-        })?;
+        let Some(runtime) = runtime_config.as_ref() else {
+            return Ok(());
+        };
+        let instance = InstanceId(runtime.container_name.clone());
 
-        // Store schema object in repo. The hash is derived from the metadata
-        // (schema.json); the DDL (schema.sql) is stored alongside for `gfs
-        // schema show --ddl`. An empty DDL is acceptable — `schema show`
-        // (metadata) and `schema diff` operate on the metadata and remain
-        // fully functional.
-        let schema_hash = repo_layout::write_schema_object(
-            repo_path,
-            &schema_output.metadata,
-            &schema_output.schema_sql,
-        )
-        .map_err(|e| {
-            tracing::warn!("Failed to write schema object: {}", e);
-            e
-        })?;
+        // (2) Is there a running instance to ask?
+        match self.compute.status(&instance).await {
+            Ok(status) if status.state == InstanceState::Running => {}
+            _ => return Ok(()),
+        }
 
-        tracing::info!("Schema stored with hash: {}", schema_hash);
-        Ok(schema_hash)
+        // (3) Does the container hold data the host did not see? Asking the
+        // container is the only way to tell this apart from an empty database:
+        // the host side is empty in both cases.
+        // Derived the same way the snapshot path above derives it, so the probe
+        // asks about the directory the snapshot was actually meant to capture.
+        let Some(data_path) = environment
+            .as_ref()
+            .map(|e| e.database_provider.trim().to_string())
+            .filter(|name| !name.is_empty())
+            .and_then(|name| self.registry.get(&name))
+            .and_then(|provider| {
+                // The owned String is taken inside the closure: the reference
+                // `require_container` hands back borrows `provider`, which drops here.
+                provider.require_container().ok().map(|container| {
+                    container
+                        .definition()
+                        .data_dir
+                        .to_string_lossy()
+                        .into_owned()
+                })
+            })
+        else {
+            return Ok(());
+        };
+
+        let probe = format!("ls -A {data_path} 2>/dev/null | head -1");
+        let container_has_data = match self.compute.exec(&instance, &probe, None).await {
+            Ok(out) => !out.stdout.trim().is_empty(),
+            // Cannot ask, so cannot distinguish. Stay silent.
+            Err(_) => return Ok(()),
+        };
+        if !container_has_data {
+            return Ok(());
+        }
+
+        let host_path = self
+            .compute
+            .get_instance_data_mount_host_path(&instance, &data_path)
+            .await
+            .ok()
+            .flatten()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| repo_path.display().to_string());
+
+        Err(CommitRepoError::Repository(RepositoryError::Internal(
+            format!(
+                "refusing this commit: the snapshot captured 0 bytes while the database \
+                 still holds data. The workspace is not visible inside the container, so \
+                 the host copied an empty directory: the container has files under \
+                 {data_path} and the host sees none at {host_path}. A commit recorded this \
+                 way restores as an empty database. Share the repository's path with the \
+                 container runtime and retry — on colima or Docker Desktop the repository \
+                 must sit under a shared prefix such as your home directory, not under \
+                 /private/tmp."
+            ),
+        )))
     }
 }
 
@@ -1142,6 +1343,12 @@ mod tests {
         /// Reported via `capabilities()`. `true` models an atomic-snapshot runtime
         /// (e.g. Kubernetes + ZFS `VolumeSnapshot`) that snapshots a live database.
         db_live_during_snapshot: bool,
+        /// What an `exec` probe of the container's data dir prints. `None` models a
+        /// runtime where `exec` is unavailable, which is the trait default.
+        exec_stdout: Option<String>,
+        /// When set, `status()` fails with this message.
+        status_fails_with: Option<String>,
+        is_unexposed: bool,
     }
 
     impl Default for MockCompute {
@@ -1155,6 +1362,9 @@ mod tests {
                 stream_snapshot_calls: AtomicUsize::new(0),
                 pause_fails_with: None,
                 db_live_during_snapshot: false,
+                exec_stdout: None,
+                status_fails_with: None,
+                is_unexposed: false,
             }
         }
     }
@@ -1198,7 +1408,28 @@ mod tests {
                 exit_code: None,
             })
         }
+        async fn exec(
+            &self,
+            _id: &InstanceId,
+            _command: &str,
+            _user: Option<&str>,
+        ) -> crate::ports::compute::Result<crate::ports::compute::ExecOutput> {
+            match self.exec_stdout.as_ref() {
+                Some(out) => Ok(crate::ports::compute::ExecOutput {
+                    exit_code: 0,
+                    stdout: out.clone(),
+                    stderr: String::new(),
+                }),
+                None => Err(ComputeError::Internal("exec not supported".into())),
+            }
+        }
+
         async fn status(&self, id: &InstanceId) -> crate::ports::compute::Result<InstanceStatus> {
+            if let Some(message) = &self.status_fails_with {
+                return Err(crate::ports::compute::ComputeError::Internal(
+                    message.clone(),
+                ));
+            }
             Ok(InstanceStatus {
                 id: id.clone(),
                 state: self.state.clone(),
@@ -1277,6 +1508,11 @@ mod tests {
             _id: &InstanceId,
             compute_port: u16,
         ) -> crate::ports::compute::Result<crate::ports::compute::InstanceConnectionInfo> {
+            if self.is_unexposed {
+                return Err(ComputeError::Internal(
+                    "NodePort not allocated yet for service mock-svc port 5432".into(),
+                ));
+            }
             Ok(crate::ports::compute::InstanceConnectionInfo {
                 host: "127.0.0.1".into(),
                 port: compute_port,
@@ -1344,6 +1580,9 @@ mod tests {
         finalized: Mutex<Option<std::path::PathBuf>>,
         /// When set, `snapshot()` returns this error (e.g. permission denied).
         snapshot_fail: Mutex<Option<crate::ports::storage::StorageError>>,
+        /// What `captured_any_data` reports. `None` is the trait default,
+        /// "cannot tell"; `Some(false)` is a snapshot that captured nothing.
+        captured: Option<bool>,
     }
 
     impl MockStorage {
@@ -1354,6 +1593,7 @@ mod tests {
                 last_label: Mutex::new(None),
                 finalized: Mutex::new(None),
                 snapshot_fail: Mutex::new(None),
+                captured: None,
             }
         }
     }
@@ -1419,6 +1659,13 @@ mod tests {
                 free_bytes: 0,
             })
         }
+        async fn captured_any_data(
+            &self,
+            _dest: &std::path::Path,
+        ) -> crate::ports::storage::Result<Option<bool>> {
+            Ok(self.captured)
+        }
+
         async fn finalize_snapshot(
             &self,
             dest: &std::path::Path,
@@ -1612,6 +1859,151 @@ mod tests {
         let compute_arc = uc.compute.clone();
         // We can't downcast Arc<dyn Compute>, so we just check the result is correct.
         let _ = compute_arc;
+    }
+
+    /// A repo with a container-backed database named `container`.
+    fn repo_with_database(container: &str) -> MockRepository {
+        MockRepository {
+            commit_hash: "q1".into(),
+            current_commit: "previous-hash".into(),
+            mount_point: Some("/vol/main".into()),
+            runtime_config: Some(RuntimeConfig {
+                runtime_provider: "docker".into(),
+                runtime_version: "24".into(),
+                container_name: container.into(),
+            }),
+            environment: Some(EnvironmentConfig {
+                database_provider: "mock-db".into(),
+                database_version: "16".into(),
+                database_port: None,
+                display_name: None,
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_commit_whose_database_state_cannot_be_read_is_refused_not_taken_unquiesced() {
+        let compute = Arc::new(MockCompute {
+            status_fails_with: Some("runtime API unreachable".into()),
+            ..Default::default()
+        });
+        let storage = Arc::new(MockStorage::new("snap-q1"));
+        let uc = CommitRepoUseCase::new(
+            Arc::new(repo_with_database("q-pg")),
+            compute.clone(),
+            storage.clone(),
+            Arc::new(MockRegistry),
+        );
+
+        let err = uc
+            .run(existing_repo_path(), "w".into(), None, None, None, None)
+            .await
+            .expect_err("a commit that cannot tell whether to quiesce must not proceed");
+
+        assert!(err.to_string().contains("Refusing to commit"), "{err}");
+        assert!(
+            storage.last_volume.lock().unwrap().is_none(),
+            "no snapshot taken"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_database_in_an_unknown_state_is_quiesced_before_its_snapshot() {
+        let compute = Arc::new(MockCompute {
+            state: InstanceState::Unknown,
+            ..Default::default()
+        });
+        let uc = CommitRepoUseCase::new(
+            Arc::new(repo_with_database("q-pg")),
+            compute.clone(),
+            Arc::new(MockStorage::new("snap-q2")),
+            Arc::new(MockRegistry),
+        );
+
+        uc.run(existing_repo_path(), "w".into(), None, None, None, None)
+            .await
+            .expect("commit");
+
+        assert!(
+            *compute.prepared.lock().unwrap(),
+            "Unknown is not a positive stop"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_stopped_database_is_committed_without_quiescing() {
+        let compute = Arc::new(MockCompute {
+            state: InstanceState::Stopped,
+            ..Default::default()
+        });
+        let storage = Arc::new(MockStorage::new("snap-q3"));
+        let uc = CommitRepoUseCase::new(
+            Arc::new(repo_with_database("q-pg")),
+            compute.clone(),
+            storage.clone(),
+            Arc::new(MockRegistry),
+        );
+
+        uc.run(existing_repo_path(), "w".into(), None, None, None, None)
+            .await
+            .expect("a stopped database is committed");
+
+        assert!(
+            !*compute.prepared.lock().unwrap(),
+            "no CHECKPOINT on a stopped database"
+        );
+        assert_eq!(
+            storage.last_volume.lock().unwrap().as_deref(),
+            Some("/vol/main")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_running_database_with_no_published_port_is_quiesced_and_committed() {
+        let compute = Arc::new(MockCompute {
+            state: InstanceState::Running,
+            is_unexposed: true,
+            ..Default::default()
+        });
+        let repo = MockRepository {
+            commit_hash: "def456".into(),
+            current_commit: "previous-hash".into(),
+            mount_point: Some("/vol/main".into()),
+            runtime_config: Some(RuntimeConfig {
+                runtime_provider: "kubernetes".into(),
+                runtime_version: "1".into(),
+                container_name: "masked-pg".into(),
+            }),
+            environment: Some(EnvironmentConfig {
+                database_provider: "mock-db".into(),
+                database_version: "16".into(),
+                database_port: None,
+                display_name: None,
+            }),
+            ..Default::default()
+        };
+        let uc = CommitRepoUseCase::new(
+            Arc::new(repo),
+            compute.clone(),
+            Arc::new(MockStorage::new("snap-def")),
+            Arc::new(MockRegistry),
+        );
+
+        let hash = uc
+            .run(
+                existing_repo_path(),
+                "Forked from source@main".into(),
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect("an unexposed database commits through its internal address");
+
+        assert_eq!(hash, "def456");
+        assert!(*compute.prepared.lock().unwrap());
     }
 
     #[tokio::test]
@@ -2091,6 +2483,121 @@ mod tests {
         assert!(matches!(result, Err(CommitRepoError::Storage(_))));
     }
 
+    /// Builds the use case for the zero-byte guard: a running instance, a
+    /// repository whose snapshot captured `captured` bytes, and a container whose
+    /// data-dir probe prints `probe`.
+    fn zero_byte_case(
+        captured: Option<bool>,
+        probe: Option<&str>,
+    ) -> CommitRepoUseCase<MockRegistry> {
+        let compute = Arc::new(MockCompute {
+            state: InstanceState::Running,
+            db_live_during_snapshot: true,
+            exec_stdout: probe.map(str::to_string),
+            ..Default::default()
+        });
+        let repo = MockRepository {
+            commit_hash: "abc123".into(),
+            current_commit: "prev".into(),
+            mount_point: Some("/vol/main".into()),
+            runtime_config: Some(RuntimeConfig {
+                runtime_provider: "docker".into(),
+                runtime_version: "29".into(),
+                container_name: "gfs-postgres-test".into(),
+            }),
+            environment: Some(EnvironmentConfig {
+                database_provider: "mock-db".into(),
+                database_version: "17".into(),
+                database_port: None,
+                display_name: None,
+            }),
+            ..Default::default()
+        };
+        let mut storage = MockStorage::new("snap-abc");
+        storage.captured = captured;
+        CommitRepoUseCase::new(
+            Arc::new(repo),
+            compute,
+            Arc::new(storage),
+            Arc::new(MockRegistry),
+        )
+    }
+
+    /// The defect this guards. Measured on colima: the workspace was not visible
+    /// inside the container, the database served rows from its own view, the host
+    /// copied an empty directory, and the commit reported success — after which
+    /// every descendant came up as an empty database.
+    #[tokio::test]
+    async fn a_commit_that_captured_nothing_from_a_live_database_is_refused() {
+        let uc = zero_byte_case(Some(false), Some("PG_VERSION\n"));
+        let result = uc
+            .run(
+                existing_repo_path(),
+                "parent snapshot".into(),
+                None,
+                None,
+                None,
+                None,
+            )
+            .await;
+
+        let Err(e) = result else {
+            panic!("a snapshot of 0 bytes from a database holding data must not commit");
+        };
+        let msg = e.to_string();
+        assert!(
+            msg.contains("captured 0 bytes"),
+            "the refusal must say what it measured; got: {msg}"
+        );
+        assert!(
+            msg.contains("not visible inside the container"),
+            "the refusal must name the cause, not report a generic IO error; got: {msg}"
+        );
+    }
+
+    /// The case that makes the guard safe to have. A repository initialised and
+    /// committed before any data was written captures zero bytes too, and that is
+    /// a normal thing to do. Only the container's own view separates the two.
+    #[tokio::test]
+    async fn a_commit_of_a_genuinely_empty_database_is_allowed() {
+        let uc = zero_byte_case(Some(false), Some(""));
+        let result = uc
+            .run(
+                existing_repo_path(),
+                "empty but legitimate".into(),
+                None,
+                None,
+                None,
+                None,
+            )
+            .await;
+
+        assert!(
+            result.is_ok(),
+            "an empty container means an empty database, which may be committed: {result:?}"
+        );
+    }
+
+    /// A measurement that could not be taken is not evidence. `captured_bytes`
+    /// answering `None` must leave the commit alone — a guard that fires when it
+    /// cannot see blocks healthy repositories.
+    #[tokio::test]
+    async fn a_snapshot_whose_size_cannot_be_measured_does_not_block_the_commit() {
+        let uc = zero_byte_case(None, Some("PG_VERSION\n"));
+        let result = uc
+            .run(
+                existing_repo_path(),
+                "unmeasurable".into(),
+                None,
+                None,
+                None,
+                None,
+            )
+            .await;
+
+        assert!(result.is_ok(), "cannot-tell must not refuse: {result:?}");
+    }
+
     /// Rootless Podman on cgroup v1 returns a `PauseUnsupported` error from `pause()`.
     /// By default (no `GFS_ALLOW_UNFROZEN_SNAPSHOT`), the commit must *refuse* with
     /// a message that surfaces all three workarounds — switching runtime, upgrading
@@ -2296,10 +2803,8 @@ mod tests {
     mod overlap_tests {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicUsize, Ordering};
-        use std::time::Duration;
 
         use async_trait::async_trait;
-        use tokio::sync::Notify;
 
         use super::{MockRepository, existing_repo_path};
         use crate::model::config::{EnvironmentConfig, GfsConfig, RuntimeConfig};
@@ -2326,20 +2831,10 @@ mod tests {
         /// stdout the schema-extraction `exec` returns so parsing succeeds.
         const SCHEMA_STDOUT: &str = "GFS_SCHEMA_VERSION\nPostgreSQL 16.0\nGFS_SCHEMA_SCHEMAS\n[]\nGFS_SCHEMA_TABLES\n[]\nGFS_SCHEMA_COLUMNS\n[]";
 
-        /// A pair of rendezvous notifies shared by the two arms to prove they run
-        /// concurrently: each arm signals its own entry and awaits the other's.
-        #[derive(Default)]
-        struct Latch {
-            /// Fired by the snapshot arm on entry; awaited by the schema arm.
-            snapshot_entered: Notify,
-            /// Fired by the schema arm on entry; awaited by the snapshot arm.
-            schema_entered: Notify,
-        }
-
         // ---------------------------------------------------------------
-        // Compute mock: capability flag + latching/step-counting `exec`.
-        // `status -> Stopped` so the snapshot arm never pauses — snapshot
-        // entry is gated ONLY by the storage rendezvous, never by env flags.
+        // Compute mock: capability flag + step-counting `exec`.
+        // Snapshot entry is gated ONLY by the storage rendezvous, never by env
+        // flags.
         // ---------------------------------------------------------------
         struct OverlapCompute {
             db_live_during_snapshot: bool,
@@ -2347,8 +2842,8 @@ mod tests {
             step: Arc<AtomicUsize>,
             /// Step at which `exec` (schema arm) ran. 0 means never.
             exec_step: AtomicUsize,
-            /// Optional rendezvous latch (overlap test only).
-            latch: Option<Arc<Latch>>,
+            /// Report the database as stopped (scaled to zero).
+            is_stopped: bool,
         }
 
         impl OverlapCompute {
@@ -2357,12 +2852,12 @@ mod tests {
                     db_live_during_snapshot,
                     step,
                     exec_step: AtomicUsize::new(0),
-                    latch: None,
+                    is_stopped: false,
                 }
             }
 
-            fn with_latch(mut self, latch: Arc<Latch>) -> Self {
-                self.latch = Some(latch);
+            fn stopped(mut self) -> Self {
+                self.is_stopped = true;
                 self
             }
         }
@@ -2395,8 +2890,13 @@ mod tests {
                 &self,
                 id: &InstanceId,
             ) -> crate::ports::compute::Result<InstanceStatus> {
-                // Stopped → the snapshot arm skips pause/unpause entirely.
-                Ok(stopped(id))
+                // Running unless told otherwise: the schema arm reads it through
+                // `exec`, which a stopped database cannot answer.
+                Ok(if self.is_stopped {
+                    stopped(id)
+                } else {
+                    running(id)
+                })
             }
             async fn prepare_for_snapshot(
                 &self,
@@ -2489,12 +2989,6 @@ mod tests {
                 _: &str,
                 _: Option<&str>,
             ) -> crate::ports::compute::Result<ExecOutput> {
-                // `exec` is unique to the schema arm — the snapshot arm never
-                // calls it — so it is the schema-side rendezvous point.
-                if let Some(latch) = &self.latch {
-                    latch.schema_entered.notify_one();
-                    latch.snapshot_entered.notified().await;
-                }
                 self.exec_step.store(
                     self.step.fetch_add(1, Ordering::SeqCst) + 1,
                     Ordering::SeqCst,
@@ -2527,14 +3021,14 @@ mod tests {
         }
 
         // ---------------------------------------------------------------
-        // Storage mock: latching/step-counting `snapshot` + optional failure.
+        // Storage mock: step-counting `snapshot` + optional failure.
         // ---------------------------------------------------------------
         struct OverlapStorage {
             step: Arc<AtomicUsize>,
             /// Step at which `snapshot` ran. 0 means never.
             snapshot_step: AtomicUsize,
-            latch: Option<Arc<Latch>>,
             fail: bool,
+            discarded: std::sync::Mutex<Vec<String>>,
         }
 
         impl OverlapStorage {
@@ -2542,13 +3036,9 @@ mod tests {
                 Self {
                     step,
                     snapshot_step: AtomicUsize::new(0),
-                    latch: None,
                     fail: false,
+                    discarded: std::sync::Mutex::new(Vec::new()),
                 }
-            }
-            fn with_latch(mut self, latch: Arc<Latch>) -> Self {
-                self.latch = Some(latch);
-                self
             }
             fn failing(mut self) -> Self {
                 self.fail = true;
@@ -2573,12 +3063,6 @@ mod tests {
                 id: &VolumeId,
                 options: SnapshotOptions,
             ) -> crate::ports::storage::Result<Snapshot> {
-                // `snapshot` is unique to the snapshot arm, so it is the
-                // snapshot-side rendezvous point.
-                if let Some(latch) = &self.latch {
-                    latch.snapshot_entered.notify_one();
-                    latch.schema_entered.notified().await;
-                }
                 self.snapshot_step.store(
                     self.step.fetch_add(1, Ordering::SeqCst) + 1,
                     Ordering::SeqCst,
@@ -2629,6 +3113,10 @@ mod tests {
                 &self,
                 _: &std::path::Path,
             ) -> crate::ports::storage::Result<()> {
+                Ok(())
+            }
+            async fn discard_snapshot(&self, hash: &str) -> crate::ports::storage::Result<()> {
+                self.discarded.lock().unwrap().push(hash.to_string());
                 Ok(())
             }
         }
@@ -2772,8 +3260,7 @@ mod tests {
         /// Sequential proof: with `db_live_during_snapshot = false`, schema
         /// extraction (`exec`) MUST run strictly before the snapshot. The step
         /// counter records the order; `exec_step` being non-zero also proves the
-        /// fixture drives the schema arm all the way to `exec` (so the overlap
-        /// test's latch can rely on it firing).
+        /// fixture drives the schema arm all the way to `exec`.
         #[tokio::test]
         async fn incapable_runtime_runs_schema_before_snapshot() {
             let (path, repo) = configured_repo();
@@ -2806,41 +3293,124 @@ mod tests {
             );
         }
 
-        /// Overlap proof (load-bearing): with `db_live_during_snapshot = true`,
-        /// the two arms are `join!`ed. The rendezvous latch makes each arm block
-        /// until the OTHER has started: this completes iff both run concurrently.
-        /// If the code were sequential, the first arm would block forever waiting
-        /// for the second to start, and the `timeout` would elapse. We assert NO
-        /// timeout.
         #[tokio::test]
-        async fn capable_runtime_overlaps_schema_and_snapshot() {
+        async fn a_live_database_is_captured_before_its_schema_is_read() {
             let (path, repo) = configured_repo();
             let step = Arc::new(AtomicUsize::new(0));
-            let latch = Arc::new(Latch::default());
-            let compute =
-                Arc::new(OverlapCompute::new(true, step.clone()).with_latch(latch.clone()));
-            let storage = Arc::new(OverlapStorage::new(step.clone()).with_latch(latch.clone()));
+            let compute = Arc::new(OverlapCompute::new(true, step.clone()));
+            let storage = Arc::new(OverlapStorage::new(step.clone()));
 
-            let uc =
-                CommitRepoUseCase::new(Arc::new(repo), compute, storage, Arc::new(OverlapRegistry));
-
-            let outcome = tokio::time::timeout(
-                Duration::from_secs(5),
-                uc.run(path, "overlap".into(), None, None, None, None),
-            )
-            .await;
-
-            let hash = outcome
-                .expect("arms must overlap: a sequential commit would deadlock on the latch")
+            let uc = CommitRepoUseCase::new(
+                Arc::new(repo),
+                compute.clone(),
+                storage.clone(),
+                Arc::new(OverlapRegistry),
+            );
+            let hash = uc
+                .run(path, "capture first".into(), None, None, None, None)
+                .await
                 .expect("commit should succeed");
+
             assert_eq!(hash, "overlap-commit");
+            let snapshot_step = storage.snapshot_step.load(Ordering::SeqCst);
+            let exec_step = compute.exec_step.load(Ordering::SeqCst);
+            assert!(snapshot_step > 0 && exec_step > 0);
+            assert!(
+                snapshot_step < exec_step,
+                "the volume (step {snapshot_step}) is captured before the schema is read (step {exec_step})"
+            );
         }
 
-        /// Error asymmetry (a): schema extraction fails, snapshot succeeds → the
-        /// commit still SUCCEEDS with `schema_hash == None`. Schema capture is
-        /// best-effort and never aborts a commit.
+        /// The schema object a running database stores, as captured at pause time.
+        async fn schema_captured_while_running(path: &std::path::Path) -> String {
+            let compute = Arc::new(OverlapCompute::new(false, Arc::new(AtomicUsize::new(0))));
+            super::super::ExtractSchemaUseCase::new(compute, Arc::new(OverlapRegistry))
+                .run_and_store(path)
+                .await
+                .expect("schema captured while running")
+        }
+
         #[tokio::test]
-        async fn schema_failure_does_not_abort_commit() {
+        async fn a_stopped_database_records_the_schema_captured_when_it_stopped() {
+            let (path, repo) = configured_repo();
+            let captured = schema_captured_while_running(&path).await;
+            let step = Arc::new(AtomicUsize::new(0));
+            let compute = Arc::new(OverlapCompute::new(false, step.clone()).stopped());
+            let repo = Arc::new(repo);
+            let uc = CommitRepoUseCase::new(
+                repo.clone(),
+                compute.clone(),
+                Arc::new(OverlapStorage::new(step)),
+                Arc::new(OverlapRegistry),
+            )
+            .with_schema_when_stopped(captured.clone());
+
+            uc.run(path, "while stopped".into(), None, None, None, None)
+                .await
+                .expect("a stopped database with its captured schema commits");
+
+            let committed = repo.committed.lock().unwrap();
+            let commit = committed.as_ref().expect("a commit was recorded");
+            assert_eq!(commit.schema_hash.as_deref(), Some(captured.as_str()));
+            assert_eq!(
+                compute.exec_step.load(Ordering::SeqCst),
+                0,
+                "nothing is read from a stopped database"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_stopped_database_without_a_captured_schema_is_refused() {
+            let (path, repo) = configured_repo();
+            let step = Arc::new(AtomicUsize::new(0));
+            let repo = Arc::new(repo);
+            let uc = CommitRepoUseCase::new(
+                repo.clone(),
+                Arc::new(OverlapCompute::new(false, step.clone()).stopped()),
+                Arc::new(OverlapStorage::new(step)),
+                Arc::new(OverlapRegistry),
+            );
+
+            let err = uc
+                .run(path, "while stopped".into(), None, None, None, None)
+                .await
+                .expect_err("no schema-less commit");
+            assert!(
+                matches!(err, CommitRepoError::StoppedWithoutSchema),
+                "{err}"
+            );
+            assert!(repo.committed.lock().unwrap().is_none());
+        }
+
+        #[tokio::test]
+        async fn a_captured_schema_missing_from_the_repo_is_refused() {
+            let (path, repo) = configured_repo();
+            let step = Arc::new(AtomicUsize::new(0));
+            let repo = Arc::new(repo);
+            let uc = CommitRepoUseCase::new(
+                repo.clone(),
+                Arc::new(OverlapCompute::new(false, step.clone()).stopped()),
+                Arc::new(OverlapStorage::new(step)),
+                Arc::new(OverlapRegistry),
+            )
+            .with_schema_when_stopped("ab".repeat(32));
+
+            let err = uc
+                .run(path, "while stopped".into(), None, None, None, None)
+                .await
+                .expect_err("a dangling schema hash is not recorded");
+            assert!(
+                matches!(err, CommitRepoError::StoppedWithoutSchema),
+                "{err}"
+            );
+            assert!(repo.committed.lock().unwrap().is_none());
+        }
+
+        /// Schema extraction fails, snapshot succeeds → the commit FAILS and
+        /// nothing is recorded: a commit without its schema would break `gfs
+        /// schema show` / `schema diff` for it.
+        #[tokio::test]
+        async fn a_failed_schema_capture_fails_the_commit() {
             let path = existing_repo_path();
             // No `.gfs/config.toml` on disk → the schema arm fails at config load,
             // but the snapshot arm still runs from the MockRepository getters.
@@ -2869,28 +3439,30 @@ mod tests {
             let uc = CommitRepoUseCase::new(
                 repo_arc.clone(),
                 compute,
-                storage,
+                storage.clone(),
                 Arc::new(OverlapRegistry),
             );
-            let hash = uc
+            let err = uc
                 .run(path, "schema-failed".into(), None, None, None, None)
                 .await
-                .expect("commit should succeed despite schema failure");
-            assert_eq!(hash, "schema-failed");
-
-            let committed = repo_arc.committed.lock().unwrap();
-            let new_commit = committed.as_ref().expect("a commit was recorded");
+                .expect_err("a commit whose schema cannot be read must not be recorded");
+            assert!(matches!(err, CommitRepoError::SchemaCapture(_)), "{err}");
             assert!(
-                new_commit.schema_hash.is_none(),
-                "failed schema extraction must yield schema_hash == None"
+                repo_arc.committed.lock().unwrap().is_none(),
+                "no schema-less commit is recorded"
             );
+            // The snapshot taken alongside (the arms overlap) is referenced by no
+            // commit, so it is discarded rather than left for a collector.
+            assert!(
+                storage.snapshot_step.load(Ordering::SeqCst) > 0,
+                "fixture sanity: the snapshot arm ran"
+            );
+            assert_eq!(storage.discarded.lock().unwrap().len(), 1);
         }
 
-        /// Error asymmetry (b): snapshot fails, schema succeeds → the commit
-        /// FAILS with the storage error and the partial snapshot tree is removed.
-        /// Because the arms are `join!`ed (not `try_join!`ed), the schema object
-        /// is still written even though the snapshot failed — proving the schema
-        /// arm was not cancelled.
+        /// Error asymmetry (b): the snapshot fails → the commit FAILS with the
+        /// storage error, the partial snapshot tree is removed, and no schema is
+        /// read for a capture that does not exist.
         #[tokio::test]
         async fn snapshot_failure_aborts_commit_and_cleans_up() {
             let (path, mut repo) = configured_repo();
@@ -2923,10 +3495,10 @@ mod tests {
                 matches!(result, Err(CommitRepoError::Storage(_))),
                 "snapshot failure must abort the commit with a storage error: {result:?}"
             );
-            // The schema arm completed (join!, not try_join!): exec ran.
-            assert!(
-                compute.exec_step.load(Ordering::SeqCst) > 0,
-                "schema arm must run to completion even when the snapshot fails"
+            assert_eq!(
+                compute.exec_step.load(Ordering::SeqCst),
+                0,
+                "a failed capture reads no schema"
             );
             // No partial snapshot tree is left behind.
             assert!(

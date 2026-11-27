@@ -2,10 +2,12 @@ use crate::model::commit::{Commit, FileEntry};
 use crate::model::config::{EnvironmentConfig, GfsConfig, RuntimeConfig, UserConfig};
 use crate::model::errors::RepoError;
 use crate::model::layout::{
-    BRANCH_WORKSPACE_SEGMENT, CONFIG_FILE, DEFAULT_SHORT_HASH_LEN, DELETED_REFS_DIR, GFS_DIR,
-    HEAD_FILE, HEADS_DIR, MAIN_BRANCH, MIN_SHORT_HASH_LEN, OBJECTS_DIR, REFS_DIR,
-    SHORT_COMMIT_ID_LEN, SNAPSHOTS_DIR, WORKSPACE_DATA_DIR, WORKSPACE_FILE, WORKSPACES_DIR,
+    BRANCH_WORKSPACE_SEGMENT, CONFIG_FILE, DEFAULT_SHORT_HASH_LEN, DELETED_REFS_DIR,
+    DETACHED_WORKSPACE_SEGMENT, GFS_DIR, HEAD_FILE, HEADS_DIR, MAIN_BRANCH, MIN_SHORT_HASH_LEN,
+    OBJECTS_DIR, REFS_DIR, SHORT_COMMIT_ID_LEN, SNAPSHOTS_DIR, WORKSPACE_DATA_DIR, WORKSPACE_FILE,
+    WORKSPACES_DIR,
 };
+use crate::repo_utils::durable_write::{is_temp_name, write_durable};
 use anyhow::Result;
 use std::collections::HashSet;
 use std::fs;
@@ -103,11 +105,12 @@ pub fn init_repo_layout(working_dir: &Path, mount_point: Option<String>) -> Resu
     fs::create_dir_all(&snapshots_dir).map_err(RepoError::from)?;
 
     let head_content = format!("ref: {}/{}/{}", REFS_DIR, HEADS_DIR, MAIN_BRANCH);
-    fs::write(gfs_dir.join(HEAD_FILE), head_content).map_err(RepoError::from)?;
+    write_durable(&gfs_dir.join(HEAD_FILE), head_content.as_bytes(), None)
+        .map_err(RepoError::from)?;
 
     // Create initial main branch reference (0 = no commits yet)
     let main_ref_path = refs_dir.join(MAIN_BRANCH);
-    fs::write(&main_ref_path, BRANCH_WORKSPACE_SEGMENT) // Initial commit hash "0"
+    write_durable(&main_ref_path, BRANCH_WORKSPACE_SEGMENT.as_bytes(), None) // Initial commit hash "0"
         .map_err(RepoError::from)?;
 
     // Record the active workspace data directory.
@@ -117,9 +120,10 @@ pub fn init_repo_layout(working_dir: &Path, mount_point: Option<String>) -> Resu
     // have accumulated since init.  It is updated by checkout / branch
     // operations; commit intentionally leaves it unchanged.
     let workspace_file = gfs_dir.join(WORKSPACE_FILE);
-    fs::write(
+    write_durable(
         &workspace_file,
-        workspace_data_dir.to_string_lossy().as_ref(),
+        workspace_data_dir.to_string_lossy().as_bytes(),
+        None,
     )
     .map_err(RepoError::from)?;
 
@@ -182,14 +186,22 @@ pub fn local_connection_params(
 /// Return the path recorded in `.gfs/WORKSPACE` — the directory where the
 /// database is currently running.
 ///
+/// Resolved against `repo_path`, never against the process working directory.
+/// `gfs init .` records a relative value (`./.gfs/workspaces/...`) while
+/// `checkout` records an absolute one, so a caller that did not happen to be
+/// standing in the repository root used to get a path that does not exist —
+/// `gfs commit --path <repo>` failed in the storage adapter with
+/// `cp -cRp './.gfs/workspaces/main/0/data' ... No such file or directory`.
+/// `Path::join` returns the argument unchanged when it is absolute, so this is
+/// correct for both forms.
+///
 /// Falls back to the workspace for the current HEAD commit when the
 /// `WORKSPACE` file does not exist (e.g. repos created before this feature).
 pub fn get_active_workspace_data_dir(repo_path: &Path) -> Result<std::path::PathBuf, RepoError> {
     let workspace_file = repo_path.join(GFS_DIR).join(WORKSPACE_FILE);
     if workspace_file.exists() {
         let raw = fs::read_to_string(&workspace_file).map_err(RepoError::from)?;
-        let path = std::path::PathBuf::from(raw.trim());
-        return Ok(path);
+        return Ok(repo_path.join(raw.trim()));
     }
     // Legacy fallback: derive from current HEAD.
     get_workspace_data_dir_for_head(repo_path)
@@ -204,7 +216,7 @@ pub fn set_active_workspace_data_dir(
     path: &std::path::Path,
 ) -> Result<(), RepoError> {
     let workspace_file = repo_path.join(GFS_DIR).join(WORKSPACE_FILE);
-    fs::write(&workspace_file, path.to_string_lossy().as_ref()).map_err(RepoError::from)
+    write_durable(&workspace_file, path.to_string_lossy().as_bytes(), None).map_err(RepoError::from)
 }
 
 pub fn get_current_branch(path: &Path) -> Result<String, RepoError> {
@@ -382,12 +394,26 @@ pub fn directory_logical_size_bytes(dir: &Path) -> Result<u64, RepoError> {
     Ok(total)
 }
 
-/// Physical (on-disk) size of a directory tree in bytes.
+/// Bytes this directory tree *references*, as `du -s` would report them.
 ///
-/// On Unix this is the sum of allocated 512-byte blocks per file (equivalent to `du -s`).
-/// On APFS, COW snapshots share blocks with the source, so volume usage does not increase
-/// by this amount until the copy diverges; this value is still useful for reporting
-/// "disk usage of this tree" as tools like `du` would show.
+/// On Unix this is the sum of allocated 512-byte blocks per file. **It is not
+/// the space that removing the tree would free**, and the two differ by however
+/// much the tree shares with something else.
+///
+/// Every filesystem GFS runs on shares blocks. On APFS a snapshot is a
+/// `clonefile` of the workspace; on ZFS — which is what the Kubernetes backend
+/// sits on — a snapshot shares by construction. Measured: a 20 MB file cloned
+/// with `cp -c` reports `st_blocks = 39064` on *both* copies, so this function
+/// returns 20 MB for each while the volume grew by nothing. ZFS names the same
+/// distinction explicitly: this is `referenced`, not `used`.
+///
+/// **Never sum this across snapshots and call the total reclaimable.** Doing so
+/// counts every shared block once per sharer. On a real pool that over-reported
+/// 35 snapshots as 1.4 GB when the entire pool held 767 MB.
+///
+/// It is the right number for "how big is this tree", which is what `du`
+/// answers and what a single commit's `snapshot_size_bytes` records. It is the
+/// wrong number for "how much would I get back".
 #[cfg(unix)]
 pub fn directory_physical_size_bytes(dir: &Path) -> Result<u64, RepoError> {
     use std::os::unix::fs::MetadataExt;
@@ -679,11 +705,31 @@ pub fn write_files_object(repo_path: &Path, entries: &[FileEntry]) -> Result<Str
     let (dir_part, file_part) = hash.split_at(2);
     let object_dir = repo_path.join(GFS_DIR).join(OBJECTS_DIR).join(dir_part);
     fs::create_dir_all(&object_dir).map_err(RepoError::from)?;
-    fs::write(object_dir.join(file_part), &bytes).map_err(RepoError::from)?;
+    write_durable(&object_dir.join(file_part), &bytes, None).map_err(RepoError::from)?;
     Ok(hash)
 }
 
 /// Read the file entries list from the object store by its content hash.
+/// Decode a file-list object from raw bytes.
+///
+/// Asserts the whole buffer was consumed. `decode_from_slice` stops at the end
+/// of the value and reports how far it got; ignoring that lets a blob which
+/// merely *begins* with something bincode-shaped decode successfully, which
+/// matters when the caller is trying to identify an unknown file rather than
+/// read one it already trusts.
+pub fn decode_file_entries(bytes: &[u8]) -> Result<Vec<FileEntry>, RepoError> {
+    let (entries, read): (Vec<FileEntry>, usize) =
+        bincode::serde::decode_from_slice(bytes, files_bincode_config())
+            .map_err(|e| RepoError::InvalidConfig(e.to_string()))?;
+    if read != bytes.len() {
+        return Err(RepoError::InvalidConfig(format!(
+            "trailing bytes after the file list ({read} of {} consumed)",
+            bytes.len()
+        )));
+    }
+    Ok(entries)
+}
+
 pub fn get_file_entries_by_ref(
     repo_path: &Path,
     files_ref: &str,
@@ -759,8 +805,14 @@ pub fn write_schema_object(
     fs::create_dir_all(&schema_dir).map_err(RepoError::from)?;
 
     // 4. Write both files
-    fs::write(schema_dir.join("schema.json"), schema_json).map_err(RepoError::from)?;
-    fs::write(schema_dir.join("schema.sql"), schema_sql).map_err(RepoError::from)?;
+    write_durable(
+        &schema_dir.join("schema.json"),
+        schema_json.as_bytes(),
+        None,
+    )
+    .map_err(RepoError::from)?;
+    write_durable(&schema_dir.join("schema.sql"), schema_sql.as_bytes(), None)
+        .map_err(RepoError::from)?;
 
     Ok(hash)
 }
@@ -890,6 +942,12 @@ pub fn is_commit(repo_path: &Path, commit_hash: &str) -> bool {
     if !commit_hash.is_char_boundary(2) {
         return false;
     }
+    // Only hex names are objects. Anything else under `objects/<2>/` is a
+    // leftover temp from an interrupted write (`.<62 hex>.tmp.<pid>.<n>`) and
+    // must not answer "yes, that commit exists".
+    if !commit_hash.chars().all(|c| c.is_ascii_hexdigit()) {
+        return false;
+    }
     let objects_dir = repo_path.join(GFS_DIR).join(OBJECTS_DIR);
     let (dir_part, file_part) = commit_hash.split_at(2);
     let object_path = objects_dir.join(dir_part).join(file_part);
@@ -900,9 +958,10 @@ pub fn update_head_with_branch(repo_path: &Path, branch_name: &str) -> Result<()
     tracing::trace!("Updating HEAD to branch '{}'", branch_name);
 
     let head_path = repo_path.join(GFS_DIR).join(HEAD_FILE);
-    fs::write(
+    write_durable(
         &head_path,
-        format!("ref: {}/{}/{}", REFS_DIR, HEADS_DIR, branch_name),
+        format!("ref: {}/{}/{}", REFS_DIR, HEADS_DIR, branch_name).as_bytes(),
+        None,
     )
     .map_err(RepoError::from)?;
 
@@ -913,7 +972,7 @@ pub fn update_head_with_commit(repo_path: &Path, commit_hash: &str) -> Result<()
     tracing::trace!("Updating HEAD to commit '{}'", commit_hash);
 
     let head_path = repo_path.join(GFS_DIR).join(HEAD_FILE);
-    fs::write(&head_path, commit_hash).map_err(RepoError::from)?;
+    write_durable(&head_path, commit_hash.as_bytes(), None).map_err(RepoError::from)?;
 
     Ok(())
 }
@@ -922,6 +981,11 @@ pub fn update_head_with_commit(repo_path: &Path, commit_hash: &str) -> Result<()
 ///
 /// Writes `refs/heads/<branch_name>` with the given commit hash. This is the
 /// operation performed after a new commit is recorded to advance the branch tip.
+///
+/// Durable and atomic ([`write_durable`]): a reader sees the old tip or the new
+/// one, never an empty or partial ref, and a crash at any point leaves one of
+/// the two on disk. A truncating write here was the one place a crash could
+/// lose a branch's whole history pointer.
 pub fn update_branch_ref(
     repo_path: &Path,
     branch_name: &str,
@@ -933,7 +997,7 @@ pub fn update_branch_ref(
         .join(REFS_DIR)
         .join(HEADS_DIR)
         .join(branch_name);
-    fs::write(&ref_path, commit_hash).map_err(RepoError::from)?;
+    write_durable(&ref_path, commit_hash.as_bytes(), None).map_err(RepoError::from)?;
     Ok(())
 }
 
@@ -985,6 +1049,30 @@ pub fn validate_branch_name(name: &str) -> Result<(), RepoError> {
     if name.contains('\\') {
         return Err(RepoError::invalid_layout(format!(
             "branch name '{name}' must not contain a backslash"
+        )));
+    }
+    // `detached` names the directory holding every detached working copy, and a
+    // branch's workspace is `workspaces/<branch>` -- so a branch of that name owns
+    // the namespace root rather than a directory inside it.
+    //
+    // Checked HERE as well as in `branch_name::validate_branch_name` because there
+    // are two validators and the paths split between them: `gfs branch` reaches
+    // the other one, while `gfs checkout -b` on a filesystem repository reaches
+    // only this. Adding the rule to one left the other accepting it, which is how
+    // the collision survived its first fix. `a_reserved_name_is_refused_by_both`
+    // pins the pair together.
+    // Case-insensitive and first-segment, matching `branch_name::` -- see the long
+    // note there. `Detached` resolves to the same directory on a case-insensitive
+    // filesystem, and `detached/foo` lands inside the namespace.
+    if name
+        .split('/')
+        .next()
+        .is_some_and(|first| first.eq_ignore_ascii_case(DETACHED_WORKSPACE_SEGMENT))
+    {
+        return Err(RepoError::invalid_layout(format!(
+            "branch name '{name}' is reserved: it names the directory holding detached \
+             working copies, so a branch starting with that segment would land inside or \
+             on that namespace"
         )));
     }
     Ok(())
@@ -1383,8 +1471,12 @@ fn find_commits_by_prefix(repo_path: &Path, prefix: &str) -> Result<Vec<String>,
         let dir_name = entry.file_name();
         let dir_name_str = dir_name.to_string_lossy();
 
-        // Skip directories that don't match prefix
-        if !dir_name_str.starts_with(dir_prefix) {
+        // Skip directories that don't match prefix, and anything that is not a
+        // two-hex shard directory.
+        if dir_name_str.len() != 2
+            || !dir_name_str.chars().all(|c| c.is_ascii_hexdigit())
+            || !dir_name_str.starts_with(dir_prefix)
+        {
             continue;
         }
 
@@ -1400,6 +1492,15 @@ fn find_commits_by_prefix(repo_path: &Path, prefix: &str) -> Result<Vec<String>,
             let file_entry = file_entry.map_err(RepoError::from)?;
             let file_name = file_entry.file_name();
             let file_name_str = file_name.to_string_lossy();
+
+            // Only a hex name is an object. A crash can leave a temp from an
+            // interrupted write next to the objects (`.<62 hex>.tmp.<pid>.<n>`);
+            // it is not a commit, and counting it would turn a unique short hash
+            // into an ambiguous one. (Hex, not exactly 62: test fixtures in this
+            // module use other lengths, and the dot is what marks a temp.)
+            if !file_name_str.chars().all(|c| c.is_ascii_hexdigit()) {
+                continue;
+            }
 
             // Check if file matches prefix
             if file_name_str.starts_with(file_prefix) {
@@ -1426,6 +1527,11 @@ fn collect_branch_refs(dir: &Path, prefix: &str) -> Result<Vec<(String, String)>
             .file_name()
             .and_then(|n| n.to_str())
             .ok_or_else(|| RepoError::invalid_layout("invalid ref name".to_string()))?;
+        // A dotted entry is a temp left by an interrupted ref write, never a
+        // branch (`validate_branch_name` refuses a segment starting with '.').
+        if is_temp_name(name) {
+            continue;
+        }
         let branch_name = if prefix.is_empty() {
             name.to_string()
         } else {
@@ -1444,14 +1550,22 @@ fn collect_branch_refs(dir: &Path, prefix: &str) -> Result<Vec<(String, String)>
 
 /// List every branch in `refs/heads/` as `(branch_name, tip_commit_hash)` pairs.
 ///
-/// Returns an empty vec when the heads directory is absent (fresh repo with no
-/// committed branch refs yet) rather than erroring.
+/// Returns an empty vec when the heads directory is **absent** (fresh repo with
+/// no committed branch refs yet) rather than erroring.
+///
+/// Absent, specifically, and not merely unreachable. `Path::exists` is also
+/// false when a *parent* directory cannot be opened, and collapsing the two here
+/// is unusually expensive: branch tips are the roots of every reachability walk
+/// in GFS, so "no branches" and "could not read the branches" differ by the
+/// entire repository. An unreadable `refs/` made `gfs fsck` see zero roots and
+/// therefore consider every object in the repository collectable.
 pub fn list_branches(repo_path: &Path) -> Result<Vec<(String, String)>, RepoError> {
     let refs_dir = repo_path.join(GFS_DIR).join(REFS_DIR).join(HEADS_DIR);
-    if !refs_dir.exists() {
-        return Ok(Vec::new());
+    match fs::metadata(&refs_dir) {
+        Ok(_) => collect_branch_refs(&refs_dir, ""),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(RepoError::from(e)),
     }
-    collect_branch_refs(&refs_dir, "")
 }
 
 /// Returns the list of ref names pointing to the given commit hash.
@@ -1597,9 +1711,66 @@ fn is_ignorable_sidecar(path: &str, size: u64) -> bool {
     path.ends_with("-shm") || (path.ends_with("-wal") && size == 0)
 }
 
+/// Whether `path` is one the engine maintains for itself.
+///
+/// A pattern matches as an exact relative path, as a directory when it ends in
+/// `/`, or as a bare file name when it contains no `/` -- the last because a
+/// name like `pg_internal.init` appears once per database under a directory
+/// named after an id that is not known in advance.
+fn is_engine_owned(path: &str, patterns: &[&str]) -> bool {
+    patterns.iter().any(|pattern| {
+        if let Some(dir) = pattern.strip_suffix('/') {
+            path == dir || path.starts_with(&format!("{dir}/"))
+        } else if pattern.contains('/') {
+            path == *pattern
+        } else {
+            path.rsplit('/').next() == Some(*pattern)
+        }
+    })
+}
+
+/// Whether a `workspace_changes` comparison could consult mtime for every file
+/// it found in both places.
+///
+/// `workspace_changes` falls back to comparing size alone when either side lacks
+/// `mtime_ns` -- `FileAttrs.mtime_ns` is `Option` behind `#[serde(default)]` so
+/// commits written before the field existed still decode. An empty change list
+/// from a size-only comparison means "no file changed length", which for a
+/// database is nearly worthless: PostgreSQL pages and SQLite pages are
+/// fixed-width, so an in-place update changes content without changing size.
+///
+/// A caller that only reports differences can ignore this. A caller that acts on
+/// the absence of differences -- deleting something because it "matches" -- must
+/// not, which is why this is a separate query rather than a stricter comparison:
+/// making `workspace_changes` itself report every file changed would turn every
+/// pre-`mtime_ns` commit into a false positive for `gfs status`.
+pub fn workspace_changes_are_conclusive(
+    workspace: &Path,
+    baseline: &[FileEntry],
+) -> Result<bool, RepoError> {
+    if !workspace.exists() {
+        return Ok(true);
+    }
+    let current = collect_file_entries(workspace, "")?;
+    let by_path: std::collections::HashMap<&str, &FileEntry> = baseline
+        .iter()
+        .map(|e| (e.relative_path.as_str(), e))
+        .collect();
+    Ok(current
+        .iter()
+        .filter(|entry| !is_ignorable_sidecar(&entry.relative_path, entry.file_size))
+        .filter_map(|entry| {
+            by_path
+                .get(entry.relative_path.as_str())
+                .map(|b| (b, entry))
+        })
+        .all(|(base, entry)| mtime_ns(base).is_some() && mtime_ns(entry).is_some()))
+}
+
 pub fn workspace_changes(
     workspace: &Path,
     baseline: &[FileEntry],
+    engine_owned: &[&str],
 ) -> Result<Vec<String>, RepoError> {
     if !workspace.exists() {
         return Ok(Vec::new());
@@ -1613,7 +1784,9 @@ pub fn workspace_changes(
     let mut changed: Vec<String> = current
         .iter()
         .filter(|entry| {
-            if is_ignorable_sidecar(&entry.relative_path, entry.file_size) {
+            if is_ignorable_sidecar(&entry.relative_path, entry.file_size)
+                || is_engine_owned(&entry.relative_path, engine_owned)
+            {
                 return false;
             }
             match by_path.get(entry.relative_path.as_str()) {
@@ -1627,6 +1800,11 @@ pub fn workspace_changes(
                     }
                     match (mtime_ns(base), mtime_ns(entry)) {
                         (Some(a), Some(b)) => a != b,
+                        // Size matched and mtime could not be consulted, so this
+                        // file is "unchanged as far as we can tell" -- which is not
+                        // the same as unchanged. `workspace_changes_are_conclusive`
+                        // reports whether that happened, for callers that need the
+                        // difference.
                         _ => false,
                     }
                 }
@@ -1719,11 +1897,11 @@ mod tests {
         let baseline = collect_file_entries(ws, "").unwrap();
 
         // Untouched.
-        assert!(workspace_changes(ws, &baseline).unwrap().is_empty());
+        assert!(workspace_changes(ws, &baseline, &[]).unwrap().is_empty());
 
         // A write that changes the size.
         fs::write(ws.join("db"), "aaaaaaaa").unwrap();
-        assert_eq!(workspace_changes(ws, &baseline).unwrap(), vec!["db"]);
+        assert_eq!(workspace_changes(ws, &baseline, &[]).unwrap(), vec!["db"]);
 
         // A new file, and `db` rewritten back to its original SIZE.
         //
@@ -1737,7 +1915,10 @@ mod tests {
         // so a one-row INSERT is a size-identical write.
         fs::write(ws.join("db"), "aaaa").unwrap();
         fs::write(ws.join("new"), "x").unwrap();
-        assert_eq!(workspace_changes(ws, &baseline).unwrap(), vec!["db", "new"]);
+        assert_eq!(
+            workspace_changes(ws, &baseline, &[]).unwrap(),
+            vec!["db", "new"]
+        );
     }
 
     /// A commit written before `mtime_ns` existed must still give a usable
@@ -1764,13 +1945,13 @@ mod tests {
         // documented limit of an old baseline -- not an error, not everything.
         fs::write(ws.join("db"), "bbbb").unwrap();
         assert!(
-            workspace_changes(ws, &baseline).unwrap().is_empty(),
+            workspace_changes(ws, &baseline, &[]).unwrap().is_empty(),
             "an old baseline degrades to the size comparison, it does not fail"
         );
 
         // A size change is still caught, so the old guarantee is intact.
         fs::write(ws.join("db"), "bbbbbbbb").unwrap();
-        assert_eq!(workspace_changes(ws, &baseline).unwrap(), vec!["db"]);
+        assert_eq!(workspace_changes(ws, &baseline, &[]).unwrap(), vec!["db"]);
     }
 
     /// Sidecars APPEARING must not read as uncommitted work.
@@ -1794,14 +1975,14 @@ mod tests {
         fs::write(ws.join("app.db-shm"), "").unwrap();
         fs::write(ws.join("app.db-wal"), "").unwrap();
         assert!(
-            workspace_changes(ws, &baseline).unwrap().is_empty(),
+            workspace_changes(ws, &baseline, &[]).unwrap().is_empty(),
             "a plain read must not report uncommitted work"
         );
 
         // A -wal with frames in it is real work and must be reported.
         fs::write(ws.join("app.db-wal"), "committed frames").unwrap();
         assert_eq!(
-            workspace_changes(ws, &baseline).unwrap(),
+            workspace_changes(ws, &baseline, &[]).unwrap(),
             vec!["app.db-wal"],
             "a populated -wal holds data a restore would destroy"
         );
@@ -1824,7 +2005,7 @@ mod tests {
         fs::remove_file(ws.join("db-wal")).unwrap();
         fs::remove_file(ws.join("db-shm")).unwrap();
         assert!(
-            workspace_changes(ws, &baseline).unwrap().is_empty(),
+            workspace_changes(ws, &baseline, &[]).unwrap().is_empty(),
             "closing the database is not uncommitted work"
         );
     }
@@ -1841,7 +2022,7 @@ mod tests {
         fs::write(&file, "aaaa").unwrap();
         let mut baseline = collect_file_entries(ws, "").unwrap();
         baseline[0].permissions = Some("0400".to_string());
-        assert!(workspace_changes(ws, &baseline).unwrap().is_empty());
+        assert!(workspace_changes(ws, &baseline, &[]).unwrap().is_empty());
     }
 
     /// A workspace that is not there yet has nothing to lose.
@@ -1849,7 +2030,7 @@ mod tests {
     fn workspace_changes_on_a_missing_workspace_is_empty() {
         let dir = tempfile::tempdir().unwrap();
         assert!(
-            workspace_changes(&dir.path().join("gone"), &[])
+            workspace_changes(&dir.path().join("gone"), &[], &[])
                 .unwrap()
                 .is_empty()
         );
@@ -2317,6 +2498,50 @@ name = "test-repo"
             "physical (blocks) should be >= logical"
         );
         Ok(())
+    }
+
+    /// `gfs init .` records a relative WORKSPACE, so resolving it against the
+    /// process working directory rather than the repository made `gfs commit
+    /// --path <repo>` fail in the storage adapter from any other directory.
+    #[test]
+    fn a_relative_workspace_resolves_against_the_repository_not_the_cwd() {
+        let temp_dir = TempDir::new().unwrap();
+        let repo_dir = temp_dir.path().join("repo");
+        let relative = format!("./{GFS_DIR}/{WORKSPACES_DIR}/{MAIN_BRANCH}/0/{WORKSPACE_DATA_DIR}");
+        fs::create_dir_all(repo_dir.join(GFS_DIR)).unwrap();
+        fs::write(repo_dir.join(GFS_DIR).join(WORKSPACE_FILE), &relative).unwrap();
+
+        let resolved = get_active_workspace_data_dir(&repo_dir).unwrap();
+
+        assert!(
+            resolved.starts_with(&repo_dir),
+            "expected a path under {}, got {}",
+            repo_dir.display(),
+            resolved.display()
+        );
+        assert_eq!(resolved, repo_dir.join(&relative));
+    }
+
+    /// An absolute WORKSPACE, which is what `checkout` writes, must survive the
+    /// join unchanged.
+    #[test]
+    fn an_absolute_workspace_is_returned_as_recorded() {
+        let temp_dir = TempDir::new().unwrap();
+        let repo_dir = temp_dir.path().join("repo");
+        let absolute = repo_dir
+            .join(GFS_DIR)
+            .join(WORKSPACES_DIR)
+            .join("other")
+            .join("0")
+            .join(WORKSPACE_DATA_DIR);
+        fs::create_dir_all(repo_dir.join(GFS_DIR)).unwrap();
+        fs::write(
+            repo_dir.join(GFS_DIR).join(WORKSPACE_FILE),
+            absolute.to_string_lossy().as_ref(),
+        )
+        .unwrap();
+
+        assert_eq!(get_active_workspace_data_dir(&repo_dir).unwrap(), absolute);
     }
 
     #[test]
@@ -3340,5 +3565,242 @@ name = "test-repo"
     fn repair_marker_path_bare_component_returns_none() {
         let marker = repair_marker_path(std::path::Path::new("data"));
         assert_eq!(marker, None);
+    }
+
+    // -------------------------------------------------------------------------
+    // Interrupted writes: torn refs and leftover temps
+    // -------------------------------------------------------------------------
+
+    /// The defect `write_durable` exists for, at the ref: a writer advances
+    /// `refs/heads/main` in a loop while a reader reads it in a loop, and every
+    /// read must be a complete 64-hex tip. A truncating write is observable as
+    /// an empty or short ref, which `gfs log` cannot resolve.
+    #[test]
+    fn a_concurrent_reader_never_sees_a_torn_branch_ref() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let temp_dir = TempDir::new().unwrap();
+        let repo = Arc::new(temp_dir.path().join("repo"));
+        init_repo_layout(&repo, None).unwrap();
+        update_branch_ref(&repo, MAIN_BRANCH, &format!("{:064x}", 0)).unwrap();
+        let ref_path = repo
+            .join(GFS_DIR)
+            .join(REFS_DIR)
+            .join(HEADS_DIR)
+            .join(MAIN_BRANCH);
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let writer = {
+            let (repo, stop) = (repo.clone(), stop.clone());
+            std::thread::spawn(move || {
+                for i in 1..=400u64 {
+                    update_branch_ref(&repo, MAIN_BRANCH, &format!("{i:064x}")).unwrap();
+                }
+                stop.store(true, Ordering::SeqCst);
+            })
+        };
+
+        let mut reads = 0usize;
+        let mut torn: Option<String> = None;
+        while !stop.load(Ordering::SeqCst) {
+            if let Ok(seen) = fs::read_to_string(&ref_path) {
+                reads += 1;
+                if !(seen.len() == 64 && seen.chars().all(|c| c.is_ascii_hexdigit())) {
+                    torn = Some(seen);
+                    break;
+                }
+            }
+        }
+        stop.store(true, Ordering::SeqCst);
+        writer.join().unwrap();
+        assert!(
+            torn.is_none(),
+            "read a torn branch ref after {reads} reads: {:?}",
+            torn.unwrap_or_default()
+        );
+        assert!(reads > 0, "the reader never observed the ref");
+    }
+
+    /// A crash mid-write leaves `.main.tmp.<pid>.<n>`. It is not a branch.
+    #[test]
+    fn list_branches_ignores_a_leftover_temp() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        create_valid_repo_layout(repo).unwrap();
+        let tip = "a".repeat(64);
+        write_branch(repo, MAIN_BRANCH, &tip);
+        write_branch(repo, "team/alpha", &tip);
+        write_branch(repo, ".foo.tmp.123", &tip);
+        write_branch(repo, "team/.alpha.tmp.123.0", "");
+
+        let mut names: Vec<String> = list_branches(repo)
+            .unwrap()
+            .into_iter()
+            .map(|(n, _)| n)
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            vec![MAIN_BRANCH.to_string(), "team/alpha".to_string()]
+        );
+    }
+
+    /// `gfs log` decorates commits with the refs pointing at them; a leftover
+    /// temp holding the same tip must not appear as one.
+    #[test]
+    fn get_refs_pointing_to_ignores_a_leftover_temp() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        create_valid_repo_layout(repo).unwrap();
+        let tip = "c".repeat(64);
+        write_branch(repo, MAIN_BRANCH, &tip);
+        write_branch(repo, ".main.tmp.123.0", &tip);
+
+        let refs = get_refs_pointing_to(repo, &tip).unwrap();
+        assert!(
+            refs.iter().all(|r| !r.contains(".tmp.")),
+            "a temp was reported as a ref: {refs:?}"
+        );
+        assert!(refs.contains(&MAIN_BRANCH.to_string()), "{refs:?}");
+    }
+
+    /// Deleted refs live under `refs/deleted/<ms>/`; a temp inside one is not a
+    /// recoverable branch, and a dotted directory beside them is not a deletion.
+    #[test]
+    fn list_deleted_branch_refs_ignores_a_leftover_temp() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        create_valid_repo_layout(repo).unwrap();
+        write_branch(repo, "feature", &"a".repeat(64));
+        soft_delete_branch_ref(repo, "feature").unwrap();
+
+        let base = deleted_refs_dir(repo);
+        let stamp = fs::read_dir(&base).unwrap().next().unwrap().unwrap().path();
+        fs::write(stamp.join(".foo.tmp.123"), "a".repeat(64)).unwrap();
+        fs::create_dir_all(base.join(".1700000000000.tmp.1")).unwrap();
+        fs::write(base.join(".1700000000000.tmp.1").join("x"), "a".repeat(64)).unwrap();
+
+        let listed = list_deleted_branch_refs(repo).unwrap();
+        let names: Vec<&str> = listed.iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(names, vec!["feature"]);
+    }
+
+    /// Only 62-hex names under a 2-hex shard are objects. Plants a dotted temp
+    /// and an undotted one (the shape `write_atomic`'s `with_extension` would
+    /// give an object name); neither may turn a unique prefix ambiguous.
+    #[test]
+    fn find_commits_by_prefix_ignores_a_leftover_temp() {
+        let temp_dir = TempDir::new().unwrap();
+        let repo_dir = temp_dir.path().join("repo");
+        init_repo_layout(&repo_dir, None).unwrap();
+        let hash = "a1b2c3d4e5f60000000000000000000000000000000000000000000000000000";
+        create_test_commit_with_hash(&repo_dir, hash, None);
+
+        let shard = repo_dir.join(GFS_DIR).join(OBJECTS_DIR).join("a1");
+        fs::write(shard.join(".foo.tmp.123"), "{}").unwrap();
+        fs::write(shard.join(format!(".{}.tmp.123.0", &hash[2..])), "{}").unwrap();
+        fs::write(shard.join(format!("{}.tmp.123", &hash[2..])), "{}").unwrap();
+
+        assert_eq!(
+            find_commits_by_prefix(&repo_dir, "a1b2").unwrap(),
+            vec![hash.to_string()]
+        );
+        assert_eq!(rev_parse(&repo_dir, "a1b2c3").unwrap(), hash);
+    }
+
+    /// `is_commit` is `pub`; a leftover temp's name must not answer "exists".
+    #[test]
+    fn is_commit_ignores_a_leftover_temp() {
+        let temp_dir = TempDir::new().unwrap();
+        let repo_dir = temp_dir.path().join("repo");
+        init_repo_layout(&repo_dir, None).unwrap();
+        let shard = repo_dir.join(GFS_DIR).join(OBJECTS_DIR).join("ab");
+        fs::create_dir_all(&shard).unwrap();
+        fs::write(shard.join(".foo.tmp.123"), "{}").unwrap();
+
+        assert!(!is_commit(&repo_dir, "ab.foo.tmp.123"));
+    }
+
+    /// The routed writes leave nothing behind on the success path.
+    #[test]
+    fn routed_writes_leave_no_temp_behind() {
+        let temp_dir = TempDir::new().unwrap();
+        let repo_dir = temp_dir.path().join("repo");
+        init_repo_layout(&repo_dir, None).unwrap();
+        update_branch_ref(&repo_dir, MAIN_BRANCH, &"d".repeat(64)).unwrap();
+        update_head_with_commit(&repo_dir, &"d".repeat(64)).unwrap();
+        update_head_with_branch(&repo_dir, MAIN_BRANCH).unwrap();
+        set_active_workspace_data_dir(&repo_dir, Path::new("/x")).unwrap();
+        write_files_object(&repo_dir, &[]).unwrap();
+
+        fn strays(d: &Path, out: &mut Vec<PathBuf>) {
+            for e in fs::read_dir(d).unwrap().flatten() {
+                let p = e.path();
+                if e.file_name().to_string_lossy().contains(".tmp.") {
+                    out.push(p.clone());
+                }
+                if p.is_dir() {
+                    strays(&p, out);
+                }
+            }
+        }
+        let mut found = Vec::new();
+        strays(&repo_dir.join(GFS_DIR), &mut found);
+        assert!(found.is_empty(), "temp files left behind: {found:?}");
+    }
+}
+
+#[cfg(test)]
+mod engine_owned_tests {
+    use super::is_engine_owned;
+
+    const POSTGRES: &[&str] = &[
+        "pg_stat/",
+        "global/pg_control",
+        "pg_logical/replorigin_checkpoint",
+        "pg_internal.init",
+    ];
+
+    #[test]
+    fn a_directory_pattern_covers_the_directory_and_its_contents() {
+        assert!(is_engine_owned("pg_stat", POSTGRES));
+        assert!(is_engine_owned("pg_stat/pgstat.stat", POSTGRES));
+        assert!(is_engine_owned("pg_stat/nested/other.stat", POSTGRES));
+    }
+
+    #[test]
+    fn an_exact_pattern_matches_only_that_path() {
+        assert!(is_engine_owned("global/pg_control", POSTGRES));
+        assert!(!is_engine_owned("pg_control", POSTGRES));
+        assert!(!is_engine_owned("base/1/global/pg_control", POSTGRES));
+    }
+
+    #[test]
+    fn a_bare_name_matches_the_file_in_any_directory() {
+        // Each database has its own, under a directory named after an id that is
+        // not known in advance.
+        assert!(is_engine_owned("base/5/pg_internal.init", POSTGRES));
+        assert!(is_engine_owned("base/16384/pg_internal.init", POSTGRES));
+        assert!(is_engine_owned("pg_internal.init", POSTGRES));
+    }
+
+    #[test]
+    fn user_data_is_never_matched() {
+        assert!(!is_engine_owned("base/5/16401", POSTGRES));
+        assert!(!is_engine_owned("postgresql.conf", POSTGRES));
+        assert!(!is_engine_owned(
+            "pg_wal/000000010000000000000001",
+            POSTGRES
+        ));
+        // A name that merely contains a pattern is not that pattern.
+        assert!(!is_engine_owned("base/5/pg_internal.init.bak", POSTGRES));
+        assert!(!is_engine_owned("pg_statistic", POSTGRES));
+    }
+
+    #[test]
+    fn a_provider_declaring_nothing_keeps_every_path() {
+        assert!(!is_engine_owned("pg_stat/pgstat.stat", &[]));
+        assert!(!is_engine_owned("global/pg_control", &[]));
     }
 }

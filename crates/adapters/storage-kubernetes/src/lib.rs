@@ -22,6 +22,12 @@ use kube::api::{Api, DeleteParams, DynamicObject, ListParams, Patch, PatchParams
 use kube::core::{ApiResource, GroupVersionKind};
 use serde_json::json;
 
+use gfs_domain::model::fsck::SnapshotFacts;
+use std::time::SystemTime;
+
+mod openebs_zfs;
+pub use openebs_zfs::{ReclaimReport, Verdict, VolumeAssessment};
+
 const DEFAULT_NAMESPACE: &str = "gfs";
 const DEFAULT_PVC_SIZE_GI: &str = "1";
 
@@ -113,7 +119,13 @@ fn snapshot_hash_from_label(label: Option<&str>) -> Option<String> {
     }
 }
 
-fn volumesnapshot_name_for_hash(hash: &str) -> String {
+/// The VolumeSnapshot a commit's snapshot hash is stored under.
+///
+/// Public so the restore side — `gfs-compute-kubernetes`'s checkout and the
+/// CLI's pre-flight check — names the snapshot with the function that created
+/// it. A checkout that confirmed one spelling and restored from another would
+/// pass its own check and then destroy the live volume.
+pub fn volumesnapshot_name_for_hash(hash: &str) -> String {
     // DNS label <= 63. Keep stable + deterministic.
     // Use first 32 chars to keep name short but collision-resistant.
     format!("gfs-snap-{}", &hash[..32.min(hash.len())])
@@ -178,10 +190,156 @@ impl KubernetesStorage {
         )))
     }
 
-    /// Delete every VolumeSnapshot whose source PVC is `pvc_name` (best-effort).
-    /// Instance teardown removes the pods/PVCs but not the per-commit snapshots;
-    /// this reclaims them so they don't accumulate after a database is destroyed.
-    /// Returns the number deleted.
+    /// Every GFS snapshot hash the cluster currently holds a `VolumeSnapshot`
+    /// for, taken from the `gfs.guepard.run/snapshot_hash` annotation this
+    /// adapter writes when it creates one.
+    ///
+    /// Exists so an integrity check has something to compare against on this
+    /// backend. On a filesystem backend a snapshot is a directory and can be
+    /// walked; here it is an API object, so the only way to know whether a
+    /// commit's snapshot still exists is to ask Kubernetes.
+    ///
+    /// Only snapshots that are `readyToUse` are returned. One that exists but
+    /// is not ready cannot restore anything, so counting it as present would
+    /// report a repository healthy when a checkout from it would fail.
+    /// The snapshots **this repository owns**, with what is known about each.
+    ///
+    /// `owner_prefix` is the repository's own `.gfs/snapshots` directory, and it
+    /// is the whole point of this signature. The namespace is shared by every
+    /// deployment on the cluster, and this used to list all of it: fsck in one
+    /// repository was handed 37 snapshots belonging to 14 others, found no local
+    /// commit referencing them — of course not, they are not its snapshots —
+    /// and reported another deployment's live branch tips as collectable, into
+    /// a plan file. The owning path was on each object the whole time, in the
+    /// `gfs.guepard.run/label` annotation written at creation, and simply unread.
+    ///
+    /// A snapshot that cannot be positively attributed to this repository is
+    /// left out. That direction is deliberate: excluding one of ours costs a
+    /// missed piece of garbage, while including one of theirs proposes deleting
+    /// live data.
+    pub async fn list_snapshot_facts(
+        &self,
+        owner_prefix: &str,
+    ) -> std::result::Result<std::collections::HashMap<String, SnapshotFacts>, StorageError> {
+        let api = self.api_volume_snapshots();
+        let list = api
+            .list(&ListParams::default())
+            .await
+            .map_err(|e| StorageError::Internal(format!("list volumesnapshots failed: {e}")))?;
+
+        let mut out: std::collections::HashMap<String, SnapshotFacts> =
+            std::collections::HashMap::new();
+        let mut hash_by_content: std::collections::HashMap<String, String> =
+            std::collections::HashMap::new();
+
+        for item in list {
+            let annotations = item.metadata.annotations.as_ref();
+            // Attribution first: everything below is about a snapshot we have
+            // already established is ours.
+            let owned = annotations
+                .and_then(|a| a.get("gfs.guepard.run/label"))
+                .map(|l| l.starts_with(owner_prefix))
+                .unwrap_or(false);
+            if !owned {
+                continue;
+            }
+            let Some(hash) = annotations
+                .and_then(|a| a.get("gfs.guepard.run/snapshot_hash"))
+                .map(|h| h.trim().to_ascii_lowercase())
+                .filter(|h| h.len() == 64 && h.chars().all(|c| c.is_ascii_hexdigit()))
+            else {
+                continue;
+            };
+
+            let ready = item
+                .data
+                .get("status")
+                .and_then(|s| s.get("readyToUse"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            // The cluster's own record of when it was made, which is what the
+            // grace window needs. A local file's timestamp says nothing here:
+            // there is no local file.
+            let created = item
+                .metadata
+                .creation_timestamp
+                .as_ref()
+                .map(|t| SystemTime::from(t.0));
+
+            if ready
+                && let Some(content) = item
+                    .data
+                    .get("status")
+                    .and_then(|s| s.get("boundVolumeSnapshotContentName"))
+                    .and_then(|v| v.as_str())
+            {
+                hash_by_content.insert(content.to_string(), hash.clone());
+            }
+
+            out.insert(
+                hash,
+                SnapshotFacts {
+                    ready,
+                    created,
+                    bytes: None,
+                },
+            );
+        }
+
+        // hop 2: content name -> ZFS snapshot handle
+        let contents = self.api_volume_snapshot_contents();
+        let clist = contents
+            .list(&ListParams::default())
+            .await
+            .map_err(|e| StorageError::Internal(format!("list vscontents failed: {e}")))?;
+        let mut hash_by_handle: std::collections::HashMap<String, String> =
+            std::collections::HashMap::new();
+        for item in clist {
+            let Some(name) = item.metadata.name.as_deref() else {
+                continue;
+            };
+            let Some(hash) = hash_by_content.get(name) else {
+                continue;
+            };
+            if let Some(handle) = item
+                .data
+                .get("status")
+                .and_then(|s| s.get("snapshotHandle"))
+                .and_then(|v| v.as_str())
+            {
+                hash_by_handle.insert(handle.to_string(), hash.clone());
+            }
+        }
+
+        // hop 3: handle -> exclusive bytes. Sizes stay `None` when this cannot
+        // run — `zfs list` exits 0 with no rows where there is no pool, and a
+        // zero written into the map there would read as a measurement.
+        let out_zfs = tokio::process::Command::new("zfs")
+            .args(["list", "-Hp", "-t", "snapshot", "-o", "name,used"])
+            .output()
+            .await
+            .map_err(|e| StorageError::Internal(format!("zfs list failed: {e}")))?;
+        if out_zfs.status.success() {
+            for line in String::from_utf8_lossy(&out_zfs.stdout).lines() {
+                let mut cols = line.split('\t');
+                let (Some(name), Some(used)) = (cols.next(), cols.next()) else {
+                    continue;
+                };
+                let Ok(used) = used.parse::<u64>() else {
+                    continue;
+                };
+                // `zfs list` prints `<pool>/<handle>`; the handle has no pool.
+                if let Some((_, tail)) = name.split_once('/')
+                    && let Some(hash) = hash_by_handle.get(tail)
+                    && let Some(facts) = out.get_mut(hash)
+                {
+                    facts.bytes = Some(used);
+                }
+            }
+        }
+        Ok(out)
+    }
+
     pub async fn delete_snapshots_for_pvc(
         &self,
         pvc_name: &str,
@@ -291,6 +449,24 @@ impl KubernetesStorage {
                 .get(name)
                 .await
                 .map_err(|e| StorageError::Internal(format!("get volumesnapshot failed: {e}")))?;
+            // A snapshot being DELETED is not usable, however ready it looks.
+            //
+            // A VolumeSnapshot whose content is bound carries
+            // `volumesnapshot-bound-protection`, so deleting it does not remove
+            // it: it sits Terminating, still answering `get`, still reporting
+            // readyToUse: true. Cloning from one produces a PVC whose dataSource
+            // can never resolve — it stays Pending, the pod never schedules, and
+            // the only thing that eventually complains is a compute readiness
+            // timeout blaming the INSTANCE. Nothing in that path mentions the
+            // snapshot. Reproduced exactly that way on the k3s stack, which is
+            // why "does it exist" was never the right question.
+            if vs.metadata.deletion_timestamp.is_some() {
+                return Err(StorageError::Internal(format!(
+                    "volumesnapshot '{name}' is being deleted, so it cannot be restored from; \
+                     a snapshot whose content is bound stays visible while it terminates, and \
+                     cloning from it would create a volume that never binds"
+                )));
+            }
             let status = vs.data.get("status");
             let ready = status
                 .and_then(|s| s.get("readyToUse"))
@@ -330,6 +506,21 @@ impl StoragePort for KubernetesStorage {
 
     async fn unmount(&self, _id: &VolumeId) -> Result<()> {
         Ok(())
+    }
+
+    async fn discard_snapshot(&self, snapshot_hash: &str) -> Result<()> {
+        let name = volumesnapshot_name_for_hash(snapshot_hash);
+        match self
+            .api_volume_snapshots()
+            .delete(&name, &DeleteParams::default())
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(kube::Error::Api(err)) if err.code == 404 => Ok(()),
+            Err(e) => Err(StorageError::Internal(format!(
+                "delete volumesnapshot '{name}' failed: {e}"
+            ))),
+        }
     }
 
     async fn snapshot(&self, id: &VolumeId, options: SnapshotOptions) -> Result<Snapshot> {
@@ -518,5 +709,24 @@ impl StoragePort for KubernetesStorage {
     async fn finalize_snapshot(&self, _dest: &Path) -> Result<()> {
         // Not applicable to CSI snapshots.
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::volumesnapshot_name_for_hash;
+
+    #[test]
+    fn volumesnapshot_name_is_the_first_32_hex_of_the_hash() {
+        // Both the commit path (which creates the snapshot) and the checkout
+        // path (which restores from it) now call this one function; this pins
+        // the spelling they share.
+        let hash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        assert_eq!(
+            volumesnapshot_name_for_hash(hash),
+            "gfs-snap-0123456789abcdef0123456789abcdef"
+        );
+        // Shorter than 32 characters takes everything rather than panicking.
+        assert_eq!(volumesnapshot_name_for_hash("abc"), "gfs-snap-abc");
     }
 }

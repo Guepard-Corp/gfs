@@ -563,6 +563,32 @@ enum TopLevel {
         path: Option<PathBuf>,
     },
 
+    /// Check repository integrity: report unreachable and dangling objects
+    Fsck {
+        /// Record the marked set under .gfs/gc/<id>/ for a later `gfs gc`
+        #[arg(long)]
+        plan: bool,
+
+        /// Seconds an entry must have existed before it can be called garbage
+        /// (default 86400). A commit writes its snapshot before the object that
+        /// references it, so anything recent may belong to a running operation.
+        /// Values below the one-hour floor need
+        /// `--disable-grace-period-check`.
+        #[arg(long, value_name = "SECONDS")]
+        grace: Option<u64>,
+
+        /// Allow a grace below the one-hour floor, including zero. Named for what
+        /// it disables on purpose: without the grace period a commit still in
+        /// flight can be reported as garbage, and a plan written from such a run
+        /// records live data for a later collector to act on.
+        #[arg(long)]
+        disable_grace_period_check: bool,
+
+        /// Path to the GFS repository root (default: current directory)
+        #[arg(long)]
+        path: Option<PathBuf>,
+    },
+
     /// Export data from the running database instance to a file
     Export {
         /// Path to the GFS repository root (default: current directory)
@@ -651,7 +677,7 @@ enum TopLevel {
         output: Option<String>,
     },
 
-    /// Storage operations (mount, unmount, snapshot, clone, status, quota)
+    /// Storage operations (mount, unmount, snapshot, clone, status, quota, reclaim)
     Storage {
         #[command(subcommand)]
         action: StorageAction,
@@ -752,6 +778,23 @@ enum StorageAction {
         #[arg(long)]
         id: String,
     },
+    /// Delete the OpenEBS ZFS volumes the driver was asked to delete and never
+    /// did (marked for deletion, no PV, no snapshot left), so the data of
+    /// databases destroyed earlier leaves the node. Lists them, then asks
+    /// before deleting when run at a terminal; elsewhere only --yes deletes.
+    Reclaim {
+        /// Delete them without asking
+        #[arg(short = 'y', long)]
+        yes: bool,
+        /// Seconds to keep waiting for volumes that are still held, e.g. a
+        /// parent whose snapshot a stranded clone keeps alive
+        #[arg(long, default_value_t = 120)]
+        wait_secs: u64,
+        /// Only consider these volumes (repeatable); default: every volume
+        /// the driver was asked to delete
+        #[arg(long = "volume")]
+        volumes: Vec<String>,
+    },
 }
 
 // ---------------------------------------------------------------------------
@@ -783,6 +826,7 @@ fn command_name(cmd: &TopLevel) -> &'static str {
         TopLevel::Checkout { .. } => "checkout",
         TopLevel::Destroy { .. } => "destroy",
         TopLevel::Branch { .. } => "branch",
+        TopLevel::Fsck { .. } => "fsck",
         TopLevel::Export { .. } => "export",
         TopLevel::Import { .. } => "import",
         TopLevel::Providers { .. } => "providers",
@@ -817,8 +861,14 @@ where
     let cli = match Cli::try_parse_from(args_os) {
         Ok(c) => c,
         Err(e) if e.kind() == ErrorKind::DisplayVersion || e.kind() == ErrorKind::DisplayHelp => {
-            e.print().expect("writing version/help to stdout/stderr");
-            return Ok(0);
+            // A closed reader (`gfs --help | head -1`) is not a failure, as in
+            // `println_safe!`; any other write error still is.
+            match e.print() {
+                Err(err) if err.kind() != std::io::ErrorKind::BrokenPipe => {
+                    return Err(err.into());
+                }
+                _ => return Ok(0),
+            }
         }
         Err(e) => return Err(e.into()),
     };
@@ -1021,6 +1071,15 @@ where
                 .await?;
                 Ok(0)
             }
+            TopLevel::Fsck {
+                plan,
+                grace,
+                disable_grace_period_check,
+                path,
+            } => {
+                commands::cmd_fsck::run(path, plan, grace, disable_grace_period_check, json_output)
+                    .await
+            }
             TopLevel::Status { path, output } => {
                 let output = resolve_output_format(output, json_output);
                 let exit_code = commands::cmd_status::run(path, output).await?;
@@ -1187,7 +1246,7 @@ where
                 Ok(0)
             }
             TopLevel::Version => {
-                commands::cmd_version::run();
+                commands::cmd_version::run()?;
                 Ok(0)
             }
         }
@@ -1227,6 +1286,17 @@ where
 // ---------------------------------------------------------------------------
 
 async fn run_storage(action: StorageAction, json_output: bool) -> Result<()> {
+    // Reclaim works on the cluster's OpenEBS ZFS volumes, not on a local path,
+    // so it does not go through the host's storage adapter.
+    if let StorageAction::Reclaim {
+        yes,
+        wait_secs,
+        volumes,
+    } = action
+    {
+        return commands::cmd_storage_reclaim::run(yes, wait_secs, volumes, json_output).await;
+    }
+
     #[cfg(target_os = "macos")]
     {
         use gfs_storage_apfs::ApfsStorage;
@@ -1263,6 +1333,7 @@ fn storage_action_path(action: &StorageAction) -> &std::path::Path {
         | StorageAction::Status { id }
         | StorageAction::Quota { id } => std::path::Path::new(id),
         StorageAction::Clone { source, .. } => std::path::Path::new(source),
+        StorageAction::Reclaim { .. } => std::path::Path::new("."),
     }
 }
 
@@ -1278,12 +1349,12 @@ async fn dispatch_storage(
                 .await
                 .map_err(anyhow::Error::from)?;
             if json_output {
-                println!(
+                println_safe!(
                     "{}",
                     serde_json::to_string_pretty(&json!({"status":"mounted"}))?
-                );
+                )?;
             } else {
-                println!("mounted");
+                println_safe!("mounted")?;
             }
         }
         StorageAction::Unmount { id } => {
@@ -1292,12 +1363,12 @@ async fn dispatch_storage(
                 .await
                 .map_err(anyhow::Error::from)?;
             if json_output {
-                println!(
+                println_safe!(
                     "{}",
                     serde_json::to_string_pretty(&json!({"status":"unmounted"}))?
-                );
+                )?;
             } else {
-                println!("unmounted");
+                println_safe!("unmounted")?;
             }
         }
         StorageAction::Snapshot { id, label } => {
@@ -1306,7 +1377,7 @@ async fn dispatch_storage(
                 .await
                 .map_err(anyhow::Error::from)?;
             if json_output {
-                println!(
+                println_safe!(
                     "{}",
                     serde_json::to_string_pretty(&json!({
                         "snapshot": {
@@ -1316,13 +1387,13 @@ async fn dispatch_storage(
                             "label": snap.label,
                         }
                     }))?
-                );
+                )?;
             } else {
-                println!("snapshot id  : {}", snap.id);
-                println!("volume       : {}", snap.volume_id);
-                println!("created_at   : {}", snap.created_at);
+                println_safe!("snapshot id  : {}", snap.id)?;
+                println_safe!("volume       : {}", snap.volume_id)?;
+                println_safe!("created_at   : {}", snap.created_at)?;
                 if let Some(lbl) = &snap.label {
-                    println!("label        : {lbl}");
+                    println_safe!("label        : {lbl}")?;
                 }
             }
         }
@@ -1353,7 +1424,7 @@ async fn dispatch_storage(
                 .await
                 .map_err(anyhow::Error::from)?;
             if json_output {
-                println!(
+                println_safe!(
                     "{}",
                     serde_json::to_string_pretty(&json!({
                         "quota": {
@@ -1363,13 +1434,16 @@ async fn dispatch_storage(
                             "free_bytes": quota.free_bytes,
                         }
                     }))?
-                );
+                )?;
             } else {
-                println!("volume      : {}", quota.volume_id);
-                println!("limit_bytes : {}", quota.limit_bytes);
-                println!("used_bytes  : {}", quota.used_bytes);
-                println!("free_bytes  : {}", quota.free_bytes);
+                println_safe!("volume      : {}", quota.volume_id)?;
+                println_safe!("limit_bytes : {}", quota.limit_bytes)?;
+                println_safe!("used_bytes  : {}", quota.used_bytes)?;
+                println_safe!("free_bytes  : {}", quota.free_bytes)?;
             }
+        }
+        StorageAction::Reclaim { .. } => {
+            anyhow::bail!("`storage reclaim` is handled before the storage adapter is chosen")
         }
     }
     Ok(())
@@ -1388,7 +1462,7 @@ fn print_volume_status(
     json_output: bool,
 ) -> Result<()> {
     if json_output {
-        println!(
+        println_safe!(
             "{}",
             serde_json::to_string_pretty(&json!({
                 "volume": {
@@ -1399,20 +1473,20 @@ fn print_volume_status(
                     "used_bytes": s.used_bytes,
                 }
             }))?
-        );
+        )?;
         Ok(())
     } else {
-        println!("id          : {}", s.id);
-        println!(
+        println_safe!("id          : {}", s.id)?;
+        println_safe!(
             "mount_point : {}",
             s.mount_point
                 .as_deref()
                 .map(|p| p.display().to_string())
                 .unwrap_or_else(|| "-".to_owned())
-        );
-        println!("status      : {:?}", s.status);
-        println!("size_bytes  : {}", s.size_bytes);
-        println!("used_bytes  : {}", s.used_bytes);
+        )?;
+        println_safe!("status      : {:?}", s.status)?;
+        println_safe!("size_bytes  : {}", s.size_bytes)?;
+        println_safe!("used_bytes  : {}", s.used_bytes)?;
         Ok(())
     }
 }

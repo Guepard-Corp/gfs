@@ -4,6 +4,7 @@
 //! When the repo has a compute container, the use case stops it before checkout
 //! and starts (or recreates with the new workspace mount) after checkout.
 
+use crate::println_safe;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -45,6 +46,25 @@ pub async fn checkout(
         }
     };
 
+    // Validated here, before the runtime is chosen, because this check used to sit
+    // inside the Kubernetes arm below and the filesystem arm reached none of it.
+    // `gfs branch <name>` and `gfs checkout -b <name>` both create a ref, so the
+    // same rules have to apply, and they did not: `checkout -b x.lock` and
+    // `checkout -b detached` were both accepted on a filesystem repository while
+    // `gfs branch` refused them. `detached` is the one that cost data -- it names
+    // the directory holding every detached working copy, so the new branch's
+    // workspace resolved onto that namespace and the checkout's repopulate wiped
+    // what was in it.
+    //
+    // `../escaped` was refused on both paths even before this, but by an unrelated
+    // containment check further down rather than by name validation -- which is why
+    // the gap went unnoticed: the one rule anybody would have tested for was
+    // covered by accident.
+    if let Some(ref branch_name) = create_branch {
+        gfs_domain::repo_utils::branch_name::validate_branch_name(branch_name.trim())
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+    }
+
     let repository: Arc<dyn Repository> = Arc::new(GfsRepository::new());
     let compute: Arc<dyn Compute> = compute_for_repo(&repository, &repo_path).await?;
     let registry = Arc::new(InMemoryDatabaseProviderRegistry::new());
@@ -55,7 +75,7 @@ pub async fn checkout(
     let is_k8s = GfsConfig::load(&repo_path)
         .ok()
         .and_then(|c| c.runtime.map(|r| r.runtime_provider))
-        .map(|p| p.trim().eq_ignore_ascii_case("kubernetes"))
+        .map(|p| gfs_domain::model::config::is_kubernetes_provider(&p))
         .unwrap_or(false);
 
     let commit_hash = if is_k8s {
@@ -75,7 +95,7 @@ pub async fn checkout(
         })?;
 
         // Validate refs before stopping compute — bad input must not leave the DB offline.
-        let checkout_rev = if let Some(ref branch_name) = create_branch {
+        let (checkout_rev, target_commit) = if let Some(ref branch_name) = create_branch {
             let branch_name = branch_name.trim();
             // Same rule as `gfs branch`: this path creates the ref too, and an
             // unchecked name here would escape just as readily.
@@ -93,22 +113,60 @@ pub async fn checkout(
             if tip == "0" {
                 anyhow::bail!("cannot create branch: start revision has no commits");
             }
-            repository
-                .create_branch(&repo_path, branch_name, &tip)
-                .await
-                .map_err(|e| anyhow::anyhow!("{e}"))?;
-            branch_name.to_string()
+            (branch_name.to_string(), tip)
         } else {
             if revision.trim().is_empty() {
                 anyhow::bail!("revision required or use -b <branch_name>");
             }
             let target = revision.trim();
-            repository
+            let target_commit = repository
                 .rev_parse(&repo_path, target)
                 .await
                 .map_err(|e| anyhow::anyhow!("{e}"))?;
-            target.to_string()
+            (target.to_string(), target_commit)
         };
+
+        let storage = gfs_storage_kubernetes::KubernetesStorage::new(None).await?;
+
+        // The restore below clones the data volume from the VolumeSnapshot the
+        // target commit recorded. Confirm that snapshot is usable BEFORE anything
+        // changes — before a `-b` ref is created, before the database is stopped,
+        // and before `repository.checkout` rewrites HEAD and WORKSPACE — so a
+        // commit the cluster cannot restore is refused with the repository exactly
+        // as it was. The restore repeats the check before its own teardown, which
+        // is what keeps the volume safe; this earlier one keeps HEAD off an
+        // unrestorable commit, which that one cannot do because HEAD has already
+        // moved by the time it runs.
+        //
+        // "0" is a branch with no commits: there is no snapshot to confirm, and
+        // `repository.checkout` refuses it below, as it always has.
+        if target_commit != "0" {
+            let commit = gfs_domain::repo_utils::repo_layout::get_commit_from_hash(
+                &repo_path,
+                &target_commit,
+            )
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+            // Named by the function that created the snapshot at commit time.
+            let vs_name =
+                gfs_storage_kubernetes::volumesnapshot_name_for_hash(&commit.snapshot_hash);
+            storage.wait_snapshot_ready(&vs_name).await.map_err(|e| {
+                anyhow::anyhow!(
+                    "cannot checkout '{checkout_rev}': the VolumeSnapshot '{vs_name}' recorded \
+                     by commit {} is not restorable ({e}). Nothing was changed: HEAD was not \
+                     moved and the database is still running on its current volume",
+                    &target_commit[..7.min(target_commit.len())]
+                )
+            })?;
+        }
+
+        // Only now create the ref: a refused checkout leaves nothing behind, not
+        // even a branch pointing at the commit it refused.
+        if create_branch.is_some() {
+            repository
+                .create_branch(&repo_path, &checkout_rev, &target_commit)
+                .await
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+        }
 
         if let Ok(cfg) = GfsConfig::load(&repo_path)
             && let Some(rt) = cfg.runtime
@@ -130,7 +188,6 @@ pub async fn checkout(
                 .map_err(|e| anyhow::anyhow!("{e}"))?;
         let snapshot_hash = commit.snapshot_hash;
 
-        let storage = gfs_storage_kubernetes::KubernetesStorage::new(None).await?;
         let k8s_compute = KubernetesCompute::new(None)
             .await
             .map_err(|e| anyhow::anyhow!("kubernetes compute: {e}"))?;
@@ -156,30 +213,30 @@ pub async fn checkout(
     };
 
     if json_output {
-        println!(
+        println_safe!(
             "{}",
             json!({
                 "hash": commit_hash,
                 "branch": create_branch.as_deref().unwrap_or(&revision),
                 "new_branch": create_branch.is_some(),
             })
-        );
+        )?;
     } else {
         let short_hash = &commit_hash[..7.min(commit_hash.len())];
         if let Some(ref name) = create_branch {
-            println!(
+            println_safe!(
                 "{} Switched to new branch '{}' ({})",
                 green("✓"),
                 green(name.trim()),
                 dimmed(short_hash)
-            );
+            )?;
         } else {
-            println!(
+            println_safe!(
                 "{} Switched to {} ({})",
                 green("✓"),
                 cyan(revision.trim()),
                 dimmed(short_hash)
-            );
+            )?;
         }
     }
     Ok(())

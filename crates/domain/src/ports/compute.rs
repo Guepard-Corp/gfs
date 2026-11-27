@@ -155,10 +155,10 @@ pub struct ExecOutput {
 pub struct ComputeCapabilities {
     pub supports_stream_snapshot: bool,
     pub supports_exec_as_root: bool,
-    /// `true` when `pause()` does not freeze the database, so a read-only exec
-    /// (e.g. schema extraction) may run concurrently with the snapshot without
-    /// observing or perturbing an in-flight freeze. Defaults to `false`, which
-    /// forces the safe, strictly-sequential commit path.
+    /// `true` when `pause()` does not freeze the database. The database keeps
+    /// taking writes during a commit, so the commit captures the volume first
+    /// and reads the schema after. Defaults to `false`: the schema is read, then
+    /// the database is frozen and captured.
     pub db_live_during_snapshot: bool,
 }
 
@@ -177,6 +177,14 @@ pub struct StartOptions {
 
     /// Whether to wait until the instance reaches `Running` before returning.
     pub wait: bool,
+
+    /// CPU and memory to enforce on the instance from this start on. `None`
+    /// leaves whatever it already has.
+    ///
+    /// An instance built before its database declared any keeps running
+    /// unconstrained until something rebuilds it; this lets the next start apply
+    /// the declaration instead of waiting for a rebuild that may never come.
+    pub resources: Option<ComputeResources>,
 }
 
 /// Options controlling how logs are streamed or fetched.
@@ -405,6 +413,15 @@ pub trait Compute: Send + Sync {
     /// Return the current runtime status of the instance.
     async fn status(&self, id: &InstanceId) -> Result<InstanceStatus>;
 
+    /// An opaque marker that changes whenever the instance is started, stopped
+    /// or rebuilt, whoever does it. Two equal readings mean the instance stayed
+    /// in the same run (or the same stop) in between. `None` when the runtime
+    /// cannot tell, which callers must read as "may have changed".
+    async fn instance_epoch(&self, id: &InstanceId) -> Result<Option<String>> {
+        let _ = id;
+        Ok(None)
+    }
+
     /// Watch for instance state changes, delivering `(InstanceId, InstanceState)`
     /// the moment a runtime transition is observed (e.g. a pod becoming ready)
     /// rather than on the next poll tick.
@@ -500,6 +517,15 @@ pub trait Compute: Send + Sync {
 
     /// Stop the instance if running, then remove it. Used when recreating a container with a new data bind.
     async fn remove_instance(&self, id: &InstanceId) -> Result<()>;
+
+    /// The instances provisioned for the repository at `repo`, found by the
+    /// `gfs.repo` mark every provision leaves on them. This is how a caller
+    /// finds an instance whose id was never recorded: a provisioning cut off
+    /// between creating the instance and writing the runtime config leaves one.
+    /// A runtime that cannot search its instances reports none.
+    async fn instances_for_repo(&self, _repo: &Path) -> Result<Vec<InstanceId>> {
+        Ok(Vec::new())
+    }
 
     /// Stream the contents of `container_path` from inside the running instance
     /// and unpack them into `dest` on the host.
