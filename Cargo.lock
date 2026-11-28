@@ -1444,6 +1444,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "chrono",
+ "gfs-db-providers",
  "gfs-domain",
  "gfs-storage-kubernetes",
  "k8s-openapi",

@@ -908,6 +908,18 @@ fn task_env_and_secret(
     (env, secret)
 }
 
+fn pgpass_key_is_out_of_step(secret: &Secret) -> bool {
+    let entry = |key: &str| {
+        secret
+            .data
+            .as_ref()
+            .and_then(|data| data.get(key))
+            .and_then(|value| std::str::from_utf8(&value.0).ok())
+    };
+    let expected = entry(POSTGRES_PASSWORD_ENV).and_then(pgpass_line);
+    expected.as_deref() != entry(MANAGEMENT_PGPASS_FILE)
+}
+
 /// Decode the UTF-8 credential entries of a credentials Secret.
 fn decode_secret_values(secret: Secret) -> BTreeMap<String, String> {
     secret
@@ -1397,6 +1409,7 @@ impl KubernetesCompute {
     }
 
     async fn ensure_statefulset(&self, instance: &str, def: &ComputeDefinition) -> Result<()> {
+        self.bring_pgpass_key_in_step(instance).await?;
         let api = self.api_statefulsets();
         let sts = self.statefulset_manifest(instance, def);
         let pp = PatchParams::apply("gfs").force();
@@ -1668,6 +1681,26 @@ impl KubernetesCompute {
             .await
             .map_err(|e| {
                 ComputeError::Internal(format!("k8s credentials secret apply failed: {e}"))
+            })?;
+        Ok(())
+    }
+
+    async fn bring_pgpass_key_in_step(&self, instance: &str) -> Result<()> {
+        let api = self.api_secrets();
+        let name = credentials_secret_name(instance);
+        let secret = api.get_opt(&name).await.map_err(|e| {
+            ComputeError::Internal(format!("k8s credentials secret get failed: {e}"))
+        })?;
+        let Some(secret) = secret.filter(pgpass_key_is_out_of_step) else {
+            return Ok(());
+        };
+        let values = decode_secret_values(secret);
+        let manifest = credentials_secret_manifest(&self.namespace, instance, &values);
+        let pp = PatchParams::apply("gfs").force();
+        api.patch(&name, &pp, &Patch::Apply(&manifest))
+            .await
+            .map_err(|e| {
+                ComputeError::Internal(format!("k8s credentials secret pgpass apply failed: {e}"))
             })?;
         Ok(())
     }
@@ -3488,6 +3521,35 @@ mod tests {
             secret_entry(&secret, "pgpass").as_deref(),
             Some("*:*:*:*:rotated\n")
         );
+    }
+
+    #[test]
+    fn a_secret_written_before_the_pgpass_key_existed_is_out_of_step() {
+        let values = BTreeMap::from([("POSTGRES_PASSWORD".to_string(), "pw".to_string())]);
+        let current = credentials_secret_manifest("gfs", "gfs-pg-1", &values);
+        let mut written_by_an_older_release = current.clone();
+        written_by_an_older_release
+            .data
+            .as_mut()
+            .unwrap()
+            .remove("pgpass");
+        let mut rotated_without_its_file = current.clone();
+        rotated_without_its_file.data.as_mut().unwrap().insert(
+            "POSTGRES_PASSWORD".to_string(),
+            k8s_openapi::ByteString(b"rotated".to_vec()),
+        );
+
+        assert!(!pgpass_key_is_out_of_step(&current));
+        assert!(pgpass_key_is_out_of_step(&written_by_an_older_release));
+        assert!(pgpass_key_is_out_of_step(&rotated_without_its_file));
+    }
+
+    #[test]
+    fn a_secret_without_a_postgres_password_is_never_out_of_step() {
+        let values = BTreeMap::from([("MYSQL_ROOT_PASSWORD".to_string(), "pw".to_string())]);
+        let secret = credentials_secret_manifest("gfs", "gfs-my-1", &values);
+
+        assert!(!pgpass_key_is_out_of_step(&secret));
     }
 
     #[test]

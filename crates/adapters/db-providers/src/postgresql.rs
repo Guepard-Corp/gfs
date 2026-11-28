@@ -74,7 +74,7 @@ const DEFAULT_DB: &str = "postgres";
 /// guarded by a marker line for idempotency, and leaves the reload to the
 /// caller (a following `SELECT pg_reload_conf()`).
 const RESTRICT_MGMT_ROLE_TO_LOOPBACK: &str = concat!(
-    r#"ADMIN="${POSTGRES_USER:-postgres}"; "#,
+    r#"ADMIN="$POSTGRES_USER"; [ -n "$ADMIN" ] || exit 1; "#,
     r#"[ -f "$HBA" ] || exit 1; "#,
     r#"if ! grep -q "gfs-managed loopback-only ${ADMIN}" "$HBA" 2>/dev/null; then "#,
     r#"{ printf '# gfs-managed loopback-only %s\n' "$ADMIN"; "#,
@@ -217,14 +217,19 @@ impl Default for PostgresqlProvider {
     }
 }
 
-/// Resolve `(user, password, db)` from connection params, falling back to the
-/// provider defaults. Shared by every spec that builds a psql/pg_* command.
-fn conn_creds(params: &ConnectionParams) -> (&str, &str, &str) {
-    (
+/// Resolve `(user, password, db)` from connection params. The user and the
+/// database fall back to the provider defaults; a missing password is an error.
+/// Shared by every spec that builds a psql/pg_* command.
+fn conn_creds(params: &ConnectionParams) -> std::result::Result<(&str, &str, &str), ProviderError> {
+    let password = params
+        .get_env(ENV_PASSWORD)
+        .filter(|password| !password.is_empty())
+        .ok_or_else(|| ProviderError::MissingEnvVar(ENV_PASSWORD.to_string()))?;
+    Ok((
         params.get_env(ENV_USER).unwrap_or(DEFAULT_USER),
-        params.get_env(ENV_PASSWORD).unwrap_or(DEFAULT_PASSWORD),
+        password,
         params.get_env(ENV_DB).unwrap_or(DEFAULT_DB),
-    )
+    ))
 }
 
 /// Wrap a value in single quotes for safe use in a `sh -c` command, escaping any
@@ -263,6 +268,14 @@ macro_rules! management_search_path_pin {
 
 pub const MANAGEMENT_SEARCH_PATH_PIN: &str = management_search_path_pin!();
 
+macro_rules! management_password_file {
+    () => {
+        "PGPASSFILE=/run/guepard/pg/pgpass"
+    };
+}
+
+const MANAGEMENT_PASSWORD_FILE: &str = management_password_file!();
+
 impl PostgresqlProvider {
     /// Single-line `psql -c` for k8s exec (stdin=false); heredocs hang there.
     fn psql_inline_instance_command(
@@ -271,7 +284,7 @@ impl PostgresqlProvider {
     ) -> std::result::Result<String, ProviderError> {
         // Single-quoted, so the shell expands nothing in the SQL ($(…), `…`, ${…}).
         Ok(format!(
-            r#"{MANAGEMENT_SEARCH_PATH_PIN} PGPASSWORD="${{POSTGRES_PASSWORD:-postgres}}" psql -h 127.0.0.1 -U "${{POSTGRES_USER:-postgres}}" -d "${{POSTGRES_DB:-postgres}}" -v ON_ERROR_STOP=1 -c {}"#,
+            r#"{MANAGEMENT_SEARCH_PATH_PIN} {MANAGEMENT_PASSWORD_FILE} psql -h 127.0.0.1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -v ON_ERROR_STOP=1 -c {}"#,
             shell_single_quote(sql)
         ))
     }
@@ -305,17 +318,17 @@ impl PostgresqlProvider {
 
     fn pinned_instance_psql(output_flags: &str, sql_source: &str) -> String {
         format!(
-            r#"{MANAGEMENT_SEARCH_PATH_PIN} PGPASSWORD="${{POSTGRES_PASSWORD:-postgres}}" psql -h 127.0.0.1 -U "${{POSTGRES_USER:-postgres}}" -d "${{POSTGRES_DB:-postgres}}" {output_flags}-v ON_ERROR_STOP=1 {sql_source}"#
+            r#"{MANAGEMENT_SEARCH_PATH_PIN} {MANAGEMENT_PASSWORD_FILE} psql -h 127.0.0.1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" {output_flags}-v ON_ERROR_STOP=1 {sql_source}"#
         )
     }
 
     fn psql_stdin_instance_command(database: Option<&str>) -> String {
         let db = match database.map(str::trim).filter(|s| !s.is_empty()) {
             Some(name) => gfs_domain::utils::shell::shell_single_quote(name),
-            None => r#""${POSTGRES_DB:-postgres}""#.to_string(),
+            None => r#""$POSTGRES_DB""#.to_string(),
         };
         format!(
-            r#"PGPASSWORD="${{POSTGRES_PASSWORD:-postgres}}" psql -h 127.0.0.1 -U "${{POSTGRES_USER:-postgres}}" -d {db} -v ON_ERROR_STOP=1 -f -"#
+            r#"{MANAGEMENT_PASSWORD_FILE} psql -h 127.0.0.1 -U "$POSTGRES_USER" -d {db} -v ON_ERROR_STOP=1 -f -"#
         )
     }
 }
@@ -373,7 +386,7 @@ impl DatabaseProvider for PostgresqlProvider {
         &self,
         params: &ConnectionParams,
     ) -> std::result::Result<String, ProviderError> {
-        let (user, password, db) = conn_creds(params);
+        let (user, password, db) = conn_creds(params)?;
         Ok(format!(
             "postgresql://{}:{}@{}:{}/{}",
             user, password, params.host, params.port, db
@@ -485,7 +498,7 @@ impl DatabaseProvider for PostgresqlProvider {
         params: &ConnectionParams,
         query: Option<&str>,
     ) -> std::result::Result<std::process::Command, ProviderError> {
-        let (user, password, db) = conn_creds(params);
+        let (user, password, db) = conn_creds(params)?;
 
         // Build psql command with connection parameters
         let mut cmd = std::process::Command::new("psql");
@@ -925,7 +938,7 @@ impl ContainerProvider for PostgresqlProvider {
         // Use TCP (127.0.0.1) + env vars so the command works when run via docker exec as root.
         // Peer auth would fail for root; password auth over TCP works.
         Ok(vec![format!(
-            r#"{MANAGEMENT_SEARCH_PATH_PIN} PGPASSWORD="$POSTGRES_PASSWORD" psql -h 127.0.0.1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "CHECKPOINT;""#
+            r#"{MANAGEMENT_SEARCH_PATH_PIN} {MANAGEMENT_PASSWORD_FILE} psql -h 127.0.0.1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "CHECKPOINT;""#
         )])
     }
 
@@ -938,7 +951,9 @@ impl ContainerProvider for PostgresqlProvider {
             "pg_isready -h 127.0.0.1 -U \"$POSTGRES_USER\" -d \"$POSTGRES_DB\" >/dev/null",
             concat!(
                 management_search_path_pin!(),
-                r#" PGPASSWORD="$POSTGRES_PASSWORD" psql -h 127.0.0.1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -v ON_ERROR_STOP=1 -c "SELECT 1;" >/dev/null"#
+                " ",
+                management_password_file!(),
+                r#" psql -h 127.0.0.1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -v ON_ERROR_STOP=1 -c "SELECT 1;" >/dev/null"#
             ),
         ]
     }
@@ -948,7 +963,7 @@ impl ContainerProvider for PostgresqlProvider {
         params: &ConnectionParams,
         format: &str,
     ) -> std::result::Result<ExportSpec, ProviderError> {
-        let (user, password, db) = conn_creds(params);
+        let (user, password, db) = conn_creds(params)?;
 
         let (pg_format, filename, schema_only) = match format {
             "sql" => ("plain", "export.sql", false),
@@ -981,7 +996,7 @@ impl ContainerProvider for PostgresqlProvider {
         format: &str,
         input_filename: &str,
     ) -> std::result::Result<ImportSpec, ProviderError> {
-        let (user, password, db) = conn_creds(params);
+        let (user, password, db) = conn_creds(params)?;
 
         let command = match format {
             "sql" => format!(
@@ -1027,7 +1042,7 @@ impl ContainerProvider for PostgresqlProvider {
         local: &ConnectionParams,
         remote: &RemoteSource,
     ) -> std::result::Result<CloneSpec, ProviderError> {
-        let (user, password, db) = conn_creds(local);
+        let (user, password, db) = conn_creds(local)?;
 
         let bootstrap_sql = build_clone_bootstrap_sql(remote);
 
@@ -1157,10 +1172,10 @@ impl ContainerProvider for PostgresqlProvider {
         // container's configured POSTGRES_DB.
         let db = match database.map(str::trim).filter(|s| !s.is_empty()) {
             Some(name) => gfs_domain::utils::shell::shell_single_quote(name),
-            None => r#""${POSTGRES_DB:-postgres}""#.to_string(),
+            None => r#""$POSTGRES_DB""#.to_string(),
         };
         Ok(format!(
-            r#"PGPASSWORD="${{POSTGRES_PASSWORD:-postgres}}" psql -h 127.0.0.1 -U "${{POSTGRES_USER:-postgres}}" -d {db} -v ON_ERROR_STOP=1 -c "{body}""#
+            r#"{MANAGEMENT_PASSWORD_FILE} psql -h 127.0.0.1 -U "$POSTGRES_USER" -d {db} -v ON_ERROR_STOP=1 -c "{body}""#
         ))
     }
 
@@ -1182,7 +1197,7 @@ impl ContainerProvider for PostgresqlProvider {
         &self,
         params: &ConnectionParams,
     ) -> std::result::Result<Option<SchemaExtractionSpec>, ProviderError> {
-        let (user, password, db) = conn_creds(params);
+        let (user, password, db) = conn_creds(params)?;
         let queries = self.schema_extraction_queries();
         let schemas_q = queries
             .get("schemas")
@@ -1208,25 +1223,26 @@ impl ContainerProvider for PostgresqlProvider {
         // while keeping metadata-driven `schema show`/`schema diff` working.
         let command = format!(
             r#"echo "GFS_SCHEMA_VERSION"
-{pin} PGPASSWORD="${{POSTGRES_PASSWORD:-postgres}}" psql -h {host} -p {port} -U {user} -d {db} -t -A -c "SELECT version();"
+{pin} {password_file} psql -h {host} -p {port} -U {user} -d {db} -t -A -c "SELECT version();"
 echo "GFS_SCHEMA_SCHEMAS"
-{pin} PGPASSWORD="${{POSTGRES_PASSWORD:-postgres}}" psql -h {host} -p {port} -U {user} -d {db} -t -A -c "$(cat <<'SCHEMAS_EOF'
+{pin} {password_file} psql -h {host} -p {port} -U {user} -d {db} -t -A -c "$(cat <<'SCHEMAS_EOF'
 {schemas_query}
 SCHEMAS_EOF
 )"
 echo "GFS_SCHEMA_TABLES"
-{pin} PGPASSWORD="${{POSTGRES_PASSWORD:-postgres}}" psql -h {host} -p {port} -U {user} -d {db} -t -A -c "$(cat <<'TABLES_EOF'
+{pin} {password_file} psql -h {host} -p {port} -U {user} -d {db} -t -A -c "$(cat <<'TABLES_EOF'
 {tables_query}
 TABLES_EOF
 )"
 echo "GFS_SCHEMA_COLUMNS"
-{pin} PGPASSWORD="${{POSTGRES_PASSWORD:-postgres}}" psql -h {host} -p {port} -U {user} -d {db} -t -A -c "$(cat <<'COLUMNS_EOF'
+{pin} {password_file} psql -h {host} -p {port} -U {user} -d {db} -t -A -c "$(cat <<'COLUMNS_EOF'
 {columns_query}
 COLUMNS_EOF
 )"
 echo "GFS_SCHEMA_DDL"
-PGPASSWORD="${{POSTGRES_PASSWORD:-postgres}}" pg_dump -h {host} -p {port} -U {user} -d {db} --schema-only --no-owner --no-privileges || true"#,
+{password_file} pg_dump -h {host} -p {port} -U {user} -d {db} --schema-only --no-owner --no-privileges || true"#,
             pin = MANAGEMENT_SEARCH_PATH_PIN,
+            password_file = MANAGEMENT_PASSWORD_FILE,
             host = params.host,
             port = params.port,
             user = user,
@@ -1613,15 +1629,111 @@ mod tests {
     use super::*;
 
     #[test]
-    fn connection_string_uses_defaults() {
+    fn connection_string_defaults_the_user_and_the_database_but_never_the_password() {
         let provider = PostgresqlProvider::new();
         let params = ConnectionParams {
             host: "localhost".to_string(),
             port: 5432,
-            env: vec![],
+            env: vec![("POSTGRES_PASSWORD".to_string(), "secret".to_string())],
         };
         let s = provider.connection_string(&params).unwrap();
-        assert_eq!(s, "postgresql://postgres:postgres@localhost:5432/postgres");
+        assert_eq!(s, "postgresql://postgres:secret@localhost:5432/postgres");
+    }
+
+    #[test]
+    fn a_missing_or_empty_password_is_an_error_not_the_default_password() {
+        let provider = PostgresqlProvider::new();
+        for env in [
+            vec![],
+            vec![("POSTGRES_PASSWORD".to_string(), String::new())],
+        ] {
+            let params = ConnectionParams {
+                host: "localhost".to_string(),
+                port: 5432,
+                env,
+            };
+            assert!(matches!(
+                provider.connection_string(&params),
+                Err(ProviderError::MissingEnvVar(name)) if name == "POSTGRES_PASSWORD"
+            ));
+            assert!(matches!(
+                provider.export_spec(&params, "sql"),
+                Err(ProviderError::MissingEnvVar(_))
+            ));
+            assert!(matches!(
+                provider.import_spec(&params, "sql", "dump.sql"),
+                Err(ProviderError::MissingEnvVar(_))
+            ));
+            assert!(matches!(
+                provider.schema_extraction_spec(&params),
+                Err(ProviderError::MissingEnvVar(_))
+            ));
+            assert!(matches!(
+                provider.clone_bootstrap_spec(&params, &sample_remote()),
+                Err(ProviderError::MissingEnvVar(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn no_provider_command_falls_back_to_a_default_user_database_or_password() {
+        let source = include_str!("postgresql.rs");
+        let production = &source[..source.find("#[cfg(test)]\nmod tests").unwrap()];
+        let fallback = [":-", "postgres"].concat();
+
+        let offending: Vec<&str> = production
+            .lines()
+            .filter(|line| line.contains(&fallback))
+            .collect();
+
+        assert!(offending.is_empty(), "{offending:#?}");
+        assert!(!production.contains("PGPASSWORD=\"$"));
+        assert!(!production.contains("unwrap_or(DEFAULT_PASSWORD)"));
+    }
+
+    #[test]
+    fn every_in_instance_login_reads_the_mounted_password_file() {
+        use gfs_domain::utils::pgpass::{MANAGEMENT_PGPASS_PATH, PGPASSFILE_ENV};
+
+        assert_eq!(
+            MANAGEMENT_PASSWORD_FILE,
+            format!("{PGPASSFILE_ENV}={MANAGEMENT_PGPASS_PATH}")
+        );
+        let provider = PostgresqlProvider::new();
+        let params = ConnectionParams {
+            host: "127.0.0.1".to_string(),
+            port: 5432,
+            env: vec![("POSTGRES_PASSWORD".to_string(), "secret".to_string())],
+        };
+        let mut commands = vec![
+            provider
+                .query_in_instance_command("SELECT 1;", None)
+                .unwrap(),
+            PostgresqlProvider::psql_stdin_instance_command(None),
+            provider.psql_inline_instance_command("SELECT 1").unwrap(),
+            provider.management_sql_command("SELECT 1;").unwrap(),
+            provider.management_tuples_command("SELECT 1;").unwrap(),
+            PostgresqlProvider::management_stdin_command("SELECT 1;".to_string()).command,
+            provider
+                .schema_extraction_spec(&params)
+                .unwrap()
+                .unwrap()
+                .command,
+        ];
+        commands.extend(provider.prepare_for_snapshot(&params).unwrap());
+        commands.push(provider.container_startup_probes()[1].to_string());
+
+        for command in commands {
+            let logins =
+                command.matches("psql -h ").count() + command.matches("pg_dump -h ").count();
+            assert!(logins > 0, "{command}");
+            assert_eq!(
+                command.matches(MANAGEMENT_PASSWORD_FILE).count(),
+                logins,
+                "{command}"
+            );
+            assert!(!command.contains("PGPASSWORD"), "{command}");
+        }
     }
 
     #[test]
@@ -1714,12 +1826,15 @@ mod tests {
         let params = ConnectionParams {
             host: "localhost".to_string(),
             port: 5432,
-            env: vec![],
+            env: vec![("POSTGRES_PASSWORD".to_string(), "secret".to_string())],
         };
         let commands = provider.prepare_for_snapshot(&params).unwrap();
         assert_eq!(commands.len(), 1);
         let cmd = &commands[0];
-        assert!(cmd.contains("PGPASSWORD="), "uses password from env");
+        assert!(
+            cmd.contains("PGPASSFILE=/run/guepard/pg/pgpass") && !cmd.contains("PGPASSWORD"),
+            "uses the mounted password file"
+        );
         assert!(
             cmd.contains("-h 127.0.0.1"),
             "uses TCP to avoid peer auth in docker exec"
@@ -1776,7 +1891,7 @@ mod tests {
         let params = ConnectionParams {
             host: "172.17.0.2".into(),
             port: 5432,
-            env: vec![],
+            env: vec![("POSTGRES_PASSWORD".to_string(), "secret".to_string())],
         };
         let spec = provider.export_spec(&params, "custom").unwrap();
         assert!(spec.command.contains("--format=custom"));
@@ -1809,7 +1924,7 @@ mod tests {
         let params = ConnectionParams {
             host: "172.17.0.2".into(),
             port: 5432,
-            env: vec![],
+            env: vec![("POSTGRES_PASSWORD".to_string(), "secret".to_string())],
         };
         let spec = provider
             .import_spec(&params, "custom", "import.dump")
@@ -1876,8 +1991,8 @@ mod tests {
             .query_in_instance_command("SELECT 1;", None)
             .expect("query command");
         assert!(cmd.contains("127.0.0.1"));
-        assert!(cmd.contains("POSTGRES_USER:-postgres"));
-        assert!(cmd.contains(r#"-d "${POSTGRES_DB:-postgres}""#));
+        assert!(cmd.contains(r#"-U "$POSTGRES_USER""#));
+        assert!(cmd.contains(r#"-d "$POSTGRES_DB""#));
         assert!(cmd.contains("GFS_SQL_EOF"));
         assert!(cmd.contains("SELECT 1;"));
 
@@ -2810,7 +2925,7 @@ mod tests {
         );
         assert!(
             shell.contains(r#"host all "%s" all reject"#)
-                && shell.contains(r#""${POSTGRES_USER:-postgres}""#),
+                && shell.contains(r#"ADMIN="$POSTGRES_USER""#),
             "management role must be rejected off-loopback"
         );
         assert!(
@@ -2904,7 +3019,7 @@ mod tests {
         let params = ConnectionParams {
             host: "172.17.0.2".into(),
             port: 5432,
-            env: vec![],
+            env: vec![("POSTGRES_PASSWORD".to_string(), "secret".to_string())],
         };
         let result = provider.export_spec(&params, "csv");
         assert!(matches!(result, Err(ProviderError::UnsupportedFormat(_))));
@@ -2940,7 +3055,7 @@ mod tests {
         let params = ConnectionParams {
             host: "localhost".into(),
             port: 5432,
-            env: vec![],
+            env: vec![("POSTGRES_PASSWORD".to_string(), "secret".to_string())],
         };
         let spec = provider
             .import_spec(&params, "sql", "demo-small-en-20170815.sql")
@@ -2955,7 +3070,7 @@ mod tests {
         let params = ConnectionParams {
             host: "172.17.0.2".into(),
             port: 5432,
-            env: vec![],
+            env: vec![("POSTGRES_PASSWORD".to_string(), "secret".to_string())],
         };
         let result = provider.import_spec(&params, "unknown", "file.sql");
         assert!(matches!(result, Err(ProviderError::UnsupportedFormat(_))));
@@ -2967,7 +3082,7 @@ mod tests {
         let params = ConnectionParams {
             host: "172.17.0.2".into(),
             port: 5432,
-            env: vec![],
+            env: vec![("POSTGRES_PASSWORD".to_string(), "secret".to_string())],
         };
         let spec = provider.export_spec(&params, "sql").unwrap();
         assert_eq!(spec.definition.image, provider.definition().image);
@@ -4069,6 +4184,10 @@ mod tests {
             &cn,
             "-e",
             "POSTGRES_PASSWORD=x",
+            "-e",
+            "POSTGRES_USER=postgres",
+            "-e",
+            "POSTGRES_DB=postgres",
             "postgres:17",
         ]);
         assert!(
@@ -4210,6 +4329,10 @@ mod tests {
             &cn,
             "-e",
             "POSTGRES_PASSWORD=postgres",
+            "-e",
+            "POSTGRES_USER=postgres",
+            "-e",
+            "POSTGRES_DB=postgres",
             "postgres:17",
         ]);
         assert!(

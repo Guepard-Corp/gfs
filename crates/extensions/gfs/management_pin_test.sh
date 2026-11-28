@@ -19,7 +19,7 @@ cleanup(){
 }
 trap cleanup EXIT
 
-super(){ local clone="$1"; shift; docker exec -i "$clone" psql -X -q -At -v ON_ERROR_STOP=1 -U postgres -d postgres "$@"; }
+super(){ local clone="$1"; shift; docker exec -i -e PGPASSWORD=postgres "$clone" psql -X -q -At -v ON_ERROR_STOP=1 -U postgres -d postgres "$@"; }
 as_client(){ local clone="$1"; shift; docker exec -i -e PGPASSWORD=pw "$clone" psql -X -q -At -v ON_ERROR_STOP=1 -h 127.0.0.1 -U mallory -d postgres "$@"; }
 ready(){ for _ in $(seq 1 90); do docker exec "$1" pg_isready -h 127.0.0.1 >/dev/null 2>&1 && return 0; sleep 1; done; return 1; }
 shadow_calls(){ super "$1" -c "SELECT coalesce(string_agg(DISTINCT fn, ' ' ORDER BY fn), '') FROM public.shadow_calls"; }

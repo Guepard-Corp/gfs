@@ -4,9 +4,11 @@ use std::time::{Duration, Instant};
 
 use gfs_compute_docker::DockerCompute;
 use gfs_db_providers::postgresql::PostgresqlProvider;
-use gfs_domain::model::db_user::DeployEnvSpec;
-use gfs_domain::ports::compute::{Compute, InstanceId, StartOptions};
-use gfs_domain::ports::database_provider::{ContainerProvider, DatabaseProvider};
+use gfs_domain::model::db_user::{DeployEnvSpec, RoleSpec};
+use gfs_domain::ports::compute::{Compute, ExecOutput, InstanceId, StartOptions};
+use gfs_domain::ports::database_provider::{
+    ConnectionParams, ContainerProvider, DatabaseProvider, StdinCommand,
+};
 use gfs_domain::utils::current_user::current_user_uid_gid;
 use tempfile::TempDir;
 
@@ -150,6 +152,50 @@ impl Database {
                 );
             }
         }
+    }
+
+    async fn run(&self, compute: &DockerCompute, command: &str) -> ExecOutput {
+        let output = compute.exec(&self.id, command, None).await.expect("exec");
+        assert_eq!(
+            output.exit_code, 0,
+            "`{command}` failed: {}{}",
+            output.stdout, output.stderr
+        );
+        output
+    }
+
+    async fn run_with_stdin(&self, compute: &DockerCompute, command: &StdinCommand) -> ExecOutput {
+        let output = compute
+            .exec_with_stdin(&self.id, &command.command, command.stdin.as_bytes(), None)
+            .await
+            .expect("exec");
+        assert_eq!(
+            output.exit_code, 0,
+            "`{}` failed: {}{}",
+            command.command, output.stdout, output.stderr
+        );
+        output
+    }
+
+    fn login_from_a_sidecar(&self, password: Option<&str>) -> (bool, String) {
+        let address = self.inspect("{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}");
+        let image = self.inspect("{{.Config.Image}}");
+        let mut command = Command::new("docker");
+        command.args(["run", "--rm", "--entrypoint", "psql"]);
+        if let Some(password) = password {
+            command.args(["-e", &format!("PGPASSWORD={password}")]);
+        }
+        let output = command
+            .args([image.as_str(), "-w", "-h", address.as_str()])
+            .args(["-U", "postgres", "-d", "postgres", "-tAc", "select 1"])
+            .output()
+            .expect("docker run");
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        (output.status.success(), text.trim().to_string())
     }
 
     fn inspect(&self, format: &str) -> String {
@@ -377,5 +423,105 @@ async fn the_deploy_bootstrap_confines_the_management_role_in_the_file_the_serve
         ),
         (true, "1".to_string()),
         "a client role still logs in over the endpoint with its own password"
+    );
+}
+
+#[tokio::test]
+async fn every_management_flow_logs_in_on_a_sealed_database() {
+    if !docker_ok() {
+        eprintln!("skip: set GFS_DOCKER_IT=1 and ensure docker is running");
+        return;
+    }
+    let compute = DockerCompute::new().expect("docker compute");
+    let database = Database::provision(&compute).await;
+    let provider = PostgresqlProvider::new();
+    let params = ConnectionParams {
+        host: "127.0.0.1".to_string(),
+        port: 5432,
+        env: vec![("POSTGRES_PASSWORD".to_string(), PASSWORD.to_string())],
+    };
+    database.assert_local_logins_need_the_password_file();
+
+    for probe in provider.container_startup_probes() {
+        database.run(&compute, probe).await;
+    }
+
+    let create = provider
+        .create_role_command(&RoleSpec {
+            username: "app_user".into(),
+            password: "first pw".into(),
+            preset: None,
+            default_privileges_owner: None,
+        })
+        .expect("create role command");
+    database.run_with_stdin(&compute, &create).await;
+
+    let alter = provider
+        .alter_password_command("app_user", "second pw")
+        .expect("alter password command");
+    database.run_with_stdin(&compute, &alter).await;
+    assert_eq!(
+        database.exec(
+            &["-e", "PGPASSWORD=second pw"],
+            r#"psql -w -h "$(hostname -i)" -U app_user -d postgres -tAc 'select 1'"#
+        ),
+        (true, "1".to_string())
+    );
+
+    let roles = database
+        .run(
+            &compute,
+            &provider.list_roles_command().expect("list roles"),
+        )
+        .await;
+    assert!(roles.stdout.contains("app_user"), "got: {}", roles.stdout);
+
+    let query = provider
+        .query_in_instance_command("SELECT 41 + 1;", None)
+        .expect("query command");
+    assert!(database.run(&compute, &query).await.stdout.contains("42"));
+    let query_on_stdin = provider
+        .query_in_instance_stdin_command("SELECT 20 + 3;", None)
+        .expect("stdin query command");
+    assert!(
+        database
+            .run_with_stdin(&compute, &query_on_stdin)
+            .await
+            .stdout
+            .contains("23")
+    );
+
+    for checkpoint in
+        ContainerProvider::prepare_for_snapshot(&provider, &params).expect("checkpoint")
+    {
+        database.run(&compute, &checkpoint).await;
+    }
+
+    let extraction = provider
+        .schema_extraction_spec(&params)
+        .expect("schema extraction spec")
+        .expect("postgres extracts schemas");
+    let extracted = database.run(&compute, &extraction.command).await;
+    assert!(
+        extracted.stdout.contains("PostgreSQL") && extracted.stdout.contains("GFS_SCHEMA_DDL"),
+        "got: {}",
+        extracted.stdout
+    );
+    assert!(
+        !extracted.stderr.contains("no password supplied")
+            && !extracted.stderr.contains("authentication failed"),
+        "got: {}",
+        extracted.stderr
+    );
+
+    assert_eq!(
+        database.login_from_a_sidecar(Some(PASSWORD)),
+        (true, "1".to_string()),
+        "a sidecar, like the local side of the clone bootstrap, logs in with its own PGPASSWORD"
+    );
+    let (logged_in, output) = database.login_from_a_sidecar(None);
+    assert!(
+        !logged_in && output.contains("no password supplied"),
+        "got: {output}"
     );
 }
