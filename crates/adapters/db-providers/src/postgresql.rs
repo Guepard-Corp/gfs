@@ -3085,6 +3085,72 @@ mod tests {
         );
     }
 
+    const GFS_WORKER_RS: &str = include_str!("../../../extensions/gfs/src/worker.rs");
+    const GFS_PUSHDOWN_RS: &str = include_str!("../../../extensions/gfs/src/pushdown.rs");
+
+    #[test]
+    fn predicates_are_never_dollar_quoted_or_quoted_by_hand() {
+        for (file, source) in [
+            ("hydrate.rs", GFS_HYDRATE_RS),
+            ("catalog.rs", GFS_CATALOG_RS),
+            ("worker.rs", GFS_WORKER_RS),
+            ("pushdown.rs", GFS_PUSHDOWN_RS),
+        ] {
+            assert!(
+                !source.contains("$gfsq$"),
+                "{file}: a literal containing the dollar tag closes the quote and runs as SQL"
+            );
+        }
+        for (file, source) in [
+            ("catalog.rs", GFS_CATALOG_RS),
+            ("pushdown.rs", GFS_PUSHDOWN_RS),
+        ] {
+            assert!(
+                !source.contains("replace('\\'', \"''\")"),
+                "{file}: hand quoting breaks under standard_conforming_strings = off; pass a parameter"
+            );
+            assert!(
+                !source.contains("deparse_expression"),
+                "{file}: a deparsed predicate is SQL text; store typed terms"
+            );
+        }
+        assert!(
+            GFS_WORKER_RS.contains("crate::predicate::render(relid, &pred)"),
+            "the worker must rebuild the claimed predicate from its terms"
+        );
+    }
+
+    #[test]
+    fn queued_predicates_are_checked_as_typed_terms_at_enqueue() {
+        for header in [
+            "CREATE FUNCTION gfs.enqueue_partial(",
+            "CREATE FUNCTION gfs.note_pred_seen(",
+        ] {
+            let body = GFS_SCHEMA_SQL
+                .split(header)
+                .nth(1)
+                .and_then(|rest| rest.split("\n$$;").next())
+                .unwrap_or_else(|| panic!("{header} must be defined"));
+            assert!(
+                body.contains("SELECT gfs.check_predicate(p_relid::oid, p_pred);"),
+                "{header} must refuse a predicate that is not typed terms"
+            );
+        }
+        assert!(
+            GFS_SCHEMA_SQL
+                .contains("REVOKE EXECUTE ON FUNCTION gfs.check_predicate(oid, text) FROM PUBLIC;")
+                && GFS_SCHEMA_SQL.contains(
+                    "GRANT EXECUTE ON FUNCTION gfs.check_predicate(oid, text) TO gfs_definer;"
+                ),
+            "check_predicate is called by the gfs_definer functions only"
+        );
+        assert!(
+            GFS_SCHEMA_SQL
+                .contains("COMMENT ON COLUMN gfs.cached_predicate.pred IS 'Typed predicate terms"),
+            "the stored predicate is documented as terms, never SQL"
+        );
+    }
+
     #[test]
     fn upkeep_alters_and_truncates_customer_tables_only_as_their_owner() {
         assert!(

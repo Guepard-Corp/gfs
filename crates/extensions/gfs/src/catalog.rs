@@ -356,30 +356,14 @@ pub(crate) unsafe fn gfs_is_covered(relid: pg_sys::Oid, lo: i64, hi: i64) -> boo
 /// copy is pending in the background (federate meanwhile); (false,false,false) ->
 /// a "seen once" second-chance marker (the next identical touch may partial-hydrate).
 pub(crate) unsafe fn gfs_pred_state(relid: pg_sys::Oid, pred: &str) -> Option<(bool, bool, bool)> {
-    if pg_sys::SPI_connect() != pg_sys::SPI_OK_CONNECT as i32 {
-        return None;
-    }
-    let q = CString::new(format!(
+    let pred = text_arg(pred)?;
+    let row = select_first_with_args(
         "SELECT complete::int::text, overflowed::int::text, queued::int::text \
-           FROM gfs.cached_predicate WHERE relid::oid = {} AND pred = '{}'",
-        u32::from(relid),
-        pred.replace('\'', "''")
-    ))
-    .unwrap();
-    let mut out = None;
-    if pg_sys::SPI_execute(q.as_ptr(), true, 1) == pg_sys::SPI_OK_SELECT as i32
-        && pg_sys::SPI_processed == 1
-    {
-        let tt = pg_sys::SPI_tuptable;
-        let row = *(*tt).vals;
-        let td = (*tt).tupdesc;
-        let c = spi_text(pg_sys::SPI_getvalue(row, td, 1)).as_deref() == Some("1");
-        let o = spi_text(pg_sys::SPI_getvalue(row, td, 2)).as_deref() == Some("1");
-        let q_ = spi_text(pg_sys::SPI_getvalue(row, td, 3)).as_deref() == Some("1");
-        out = Some((c, o, q_));
-    }
-    pg_sys::SPI_finish();
-    out
+           FROM gfs.cached_predicate WHERE relid = $1::pg_catalog.regclass AND pred = $2",
+        &[oid_arg(relid), pred.arg()],
+    )?;
+    let flag = |i: usize| row.get(i).and_then(|v| v.as_deref()) == Some("1");
+    Some((flag(0), flag(1), flag(2)))
 }
 
 /// Mark a (seen) predicate as QUEUED for an asynchronous partial copy. Idempotent:
@@ -435,18 +419,14 @@ pub(crate) unsafe fn gfs_claim_copy() -> Option<(pg_sys::Oid, String)> {
 /// Clear the queued flag for a predicate after its async copy has run (the copy
 /// itself set complete or overflowed). Runs in the worker's job transaction.
 pub(crate) unsafe fn gfs_clear_queued(relid: pg_sys::Oid, pred: &str) {
-    if pg_sys::SPI_connect() != pg_sys::SPI_OK_CONNECT as i32 {
+    let Some(pred) = text_arg(pred) else {
         return;
-    }
-    let q = CString::new(format!(
+    };
+    run_with_args(
         "UPDATE gfs.cached_predicate SET queued = false \
-           WHERE relid::oid = {} AND pred = '{}'",
-        u32::from(relid),
-        pred.replace('\'', "''")
-    ))
-    .unwrap();
-    pg_sys::SPI_execute(q.as_ptr(), false, 0);
-    pg_sys::SPI_finish();
+           WHERE relid = $1::pg_catalog.regclass AND pred = $2",
+        &[oid_arg(relid), pred.arg()],
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -545,19 +525,14 @@ pub(crate) unsafe fn gfs_claim_copy_job() -> Option<(pg_sys::Oid, String, i64, i
 
 /// Remove a finished/aborted async copy job. Runs in the worker's job transaction.
 pub(crate) unsafe fn gfs_clear_copy_job(relid: pg_sys::Oid, kind: &str, lo: i64, hi: i64) {
-    if pg_sys::SPI_connect() != pg_sys::SPI_OK_CONNECT as i32 {
+    let Some(kind) = text_arg(kind) else {
         return;
-    }
-    let q = CString::new(format!(
-        "DELETE FROM gfs.copy_queue WHERE relid::oid = {} AND kind = '{}' AND lo = {} AND hi = {}",
-        u32::from(relid),
-        kind.replace('\'', "''"),
-        lo,
-        hi
-    ))
-    .unwrap();
-    pg_sys::SPI_execute(q.as_ptr(), false, 0);
-    pg_sys::SPI_finish();
+    };
+    run_with_args(
+        "DELETE FROM gfs.copy_queue \
+          WHERE relid = $1::pg_catalog.regclass AND kind = $2 AND lo = $3 AND hi = $4",
+        &[oid_arg(relid), kind.arg(), int8_arg(lo), int8_arg(hi)],
+    );
 }
 
 /// Record a predicate as SEEN (second-chance marker, complete=false) without
@@ -685,6 +660,70 @@ unsafe fn execute_with_args_as(
     );
     drop(as_role);
     pg_sys::SPI_finish();
+}
+
+unsafe fn run_with_args(sql: &str, args: &[(pg_sys::Oid, pg_sys::Datum)]) {
+    let Ok(query) = CString::new(sql) else {
+        return;
+    };
+    if pg_sys::SPI_connect() != pg_sys::SPI_OK_CONNECT as i32 {
+        return;
+    }
+    spi_with_args(&query, args, false, 0);
+    pg_sys::SPI_finish();
+}
+
+unsafe fn select_first_with_args(
+    sql: &str,
+    args: &[(pg_sys::Oid, pg_sys::Datum)],
+) -> Option<Vec<Option<String>>> {
+    let query = CString::new(sql).ok()?;
+    if pg_sys::SPI_connect() != pg_sys::SPI_OK_CONNECT as i32 {
+        return None;
+    }
+    let mut row = None;
+    if spi_with_args(&query, args, true, 1) == pg_sys::SPI_OK_SELECT as i32
+        && pg_sys::SPI_processed == 1
+    {
+        let table = pg_sys::SPI_tuptable;
+        let width = (*(*table).tupdesc).natts;
+        row = Some(
+            (1..=width)
+                .map(|i| spi_text(pg_sys::SPI_getvalue(*(*table).vals, (*table).tupdesc, i)))
+                .collect(),
+        );
+    }
+    pg_sys::SPI_finish();
+    row
+}
+
+unsafe fn spi_with_args(
+    query: &CString,
+    args: &[(pg_sys::Oid, pg_sys::Datum)],
+    read_only: bool,
+    count: i64,
+) -> i32 {
+    let mut types: Vec<pg_sys::Oid> = args.iter().map(|(oid, _)| *oid).collect();
+    let mut values: Vec<pg_sys::Datum> = args.iter().map(|(_, datum)| *datum).collect();
+    pg_sys::SPI_execute_with_args(
+        query.as_ptr(),
+        args.len() as i32,
+        types.as_mut_ptr(),
+        values.as_mut_ptr(),
+        std::ptr::null(),
+        read_only,
+        count as _,
+    )
+}
+
+pub(crate) unsafe fn refuse_predicate(relid: pg_sys::Oid, pred: &str) {
+    let Some(pred) = text_arg(pred) else {
+        return;
+    };
+    execute_with_args(
+        "SELECT gfs.note_pred_result($1::pg_catalog.regclass, $2, true)",
+        &[oid_arg(relid), pred.arg()],
+    );
 }
 
 pub(crate) unsafe fn note_copy(relid: pg_sys::Oid) {

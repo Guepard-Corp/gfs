@@ -1580,6 +1580,7 @@ CREATE TABLE gfs.cached_predicate (
     PRIMARY KEY (relid, pred)
 );
 COMMENT ON TABLE gfs.cached_predicate IS 'Non-key predicates seen by the router: complete=fully hydrated (local), overflowed=too many matches (federate), queued=async copy pending (federate meanwhile). A bare row (all false) is a second-chance "seen once" marker.';
+COMMENT ON COLUMN gfs.cached_predicate.pred IS 'Typed predicate terms as canonical JSON (columns by attnum, pg_catalog operators, constants), never SQL; rendered with quote_literal by gfs.check_predicate and the copy worker';
 -- The async copy worker scans for queued-but-not-yet-done predicates to drain.
 CREATE INDEX cached_predicate_queued_idx ON gfs.cached_predicate (relid)
     WHERE queued AND NOT complete AND NOT overflowed;
@@ -2157,8 +2158,13 @@ BEGIN
     INSERT INTO gfs.copy_queue(relid, kind, lo, hi) VALUES (p_relid, p_kind, p_lo, p_hi) ON CONFLICT DO NOTHING;
 END $$;
 
+CREATE FUNCTION gfs.check_predicate(p_relid oid, p_pred text) RETURNS void
+LANGUAGE c STRICT SET search_path = pg_catalog, pg_temp AS 'MODULE_PATHNAME', 'gfs_check_predicate';
+REVOKE EXECUTE ON FUNCTION gfs.check_predicate(oid, text) FROM PUBLIC;
+
 CREATE FUNCTION gfs.enqueue_partial(p_relid regclass, p_pred text) RETURNS void LANGUAGE sql
 SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+    SELECT gfs.check_predicate(p_relid::oid, p_pred);
     INSERT INTO gfs.cached_predicate(relid, pred, queued) VALUES (p_relid, p_pred, true)
     ON CONFLICT (relid, pred) DO UPDATE SET queued = true
      WHERE NOT gfs.cached_predicate.complete AND NOT gfs.cached_predicate.overflowed;
@@ -2166,6 +2172,7 @@ $$;
 
 CREATE FUNCTION gfs.note_pred_seen(p_relid regclass, p_pred text) RETURNS void LANGUAGE sql
 SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+    SELECT gfs.check_predicate(p_relid::oid, p_pred);
     INSERT INTO gfs.cached_predicate(relid, pred) VALUES (p_relid, p_pred) ON CONFLICT DO NOTHING;
 $$;
 
@@ -2202,6 +2209,7 @@ ALTER FUNCTION gfs.enqueue_copy(regclass, text, bigint, bigint) OWNER TO gfs_def
 ALTER FUNCTION gfs.enqueue_partial(regclass, text) OWNER TO gfs_definer;
 ALTER FUNCTION gfs.note_pred_seen(regclass, text) OWNER TO gfs_definer;
 ALTER FUNCTION gfs.note_pred_result(regclass, text, boolean) OWNER TO gfs_definer;
+GRANT EXECUTE ON FUNCTION gfs.check_predicate(oid, text) TO gfs_definer;
 REVOKE EXECUTE ON FUNCTION gfs.note_copy(regclass) FROM PUBLIC;
 REVOKE EXECUTE ON FUNCTION gfs.bump_federate(regclass), gfs.record_fetch(regclass, bigint),
   gfs.enqueue_copy(regclass, text, bigint, bigint), gfs.enqueue_partial(regclass, text),

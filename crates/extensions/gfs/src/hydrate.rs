@@ -193,6 +193,15 @@ unsafe fn conflict_clause(h: &Hydration) -> String {
 /// predicate and cap (a dblink rowset gets no pushdown; without them a partial
 /// hydration would transfer the parent's whole own heap). The caller's local
 /// WHERE/LIMIT re-apply over the rowset, harmlessly idempotent.
+unsafe fn quoted_literal(text: &str) -> Option<String> {
+    let text = CString::new(text).ok()?;
+    let quoted = pg_sys::quote_literal_cstr(text.as_ptr());
+    if quoted.is_null() {
+        return None;
+    }
+    Some(std::ffi::CStr::from_ptr(quoted).to_string_lossy().into_owned())
+}
+
 unsafe fn src_from(h: &Hydration, only: bool, remote_where: &str, remote_limit: i64) -> String {
     if !only {
         return format!("{} src", h.source_ref);
@@ -205,10 +214,11 @@ unsafe fn src_from(h: &Hydration, only: bool, remote_where: &str, remote_limit: 
     };
     let w = if remote_where.is_empty() { "true" } else { remote_where };
     let lim = if remote_limit > 0 { format!(" LIMIT {}", remote_limit) } else { String::new() };
-    format!(
-        "dblink('gfs_remote_srv', $gfsq$SELECT {} FROM ONLY {} WHERE {}{}$gfsq$) AS src({})",
-        h.collist, qual, w, lim, coldef
-    )
+    let remote = format!("SELECT {} FROM ONLY {} WHERE {}{}", h.collist, qual, w, lim);
+    let Some(remote) = quoted_literal(&remote) else {
+        pgrx::error!("gfs: the remote statement for {} cannot be quoted", h.local_ref);
+    };
+    format!("dblink('gfs_remote_srv', {}) AS src({})", remote, coldef)
 }
 
 /// Fan a large whole/int-range backfill over N concurrent dblink scans against the
@@ -320,9 +330,12 @@ unsafe fn try_parallel_backfill(h: &Hydration, has_tomb: bool, overriding: &str,
             cleanup_backfill_conns(h.relid, k);
             return None;
         }
-        // dollar-quote the remote SQL so the ctid literals need no escaping.
         let remote = format!("SELECT {} FROM {} WHERE {}", h.collist, src_qual, pred);
-        let s = CString::new(format!("SELECT dblink_send_query('{}', $gfsq${}$gfsq$)", conn, remote)).unwrap();
+        let Some(remote) = quoted_literal(&remote) else {
+            cleanup_backfill_conns(h.relid, k + 1);
+            return None;
+        };
+        let s = CString::new(format!("SELECT dblink_send_query('{}', {})", conn, remote)).unwrap();
         if pg_sys::SPI_execute(s.as_ptr(), false, 0) != pg_sys::SPI_OK_SELECT as i32 {
             cleanup_backfill_conns(h.relid, k + 1);
             return None;
