@@ -1,15 +1,21 @@
 use std::process::Command;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use gfs_compute_kubernetes::KubernetesCompute;
+use gfs_compute_kubernetes::checkout::reprovision_unexposed_after_pvc_restore;
+use gfs_compute_kubernetes::{KubernetesCompute, ManagementPassword};
 use gfs_db_providers::postgresql::PostgresqlProvider;
+use gfs_domain::adapters::gfs_repository::GfsRepository;
+use gfs_domain::model::config::{EnvironmentConfig, GfsConfig, RuntimeConfig};
 use gfs_domain::model::db_user::RoleSpec;
 use gfs_domain::ports::compute::{
     Compute, ComputeDefinition, ExecOutput, InstanceId, StartOptions,
 };
 use gfs_domain::ports::database_provider::{
-    ConnectionParams, ContainerProvider, DatabaseProvider, StdinCommand,
+    ConnectionParams, ContainerProvider, DatabaseProvider, InMemoryDatabaseProviderRegistry,
+    StdinCommand,
 };
+use gfs_domain::ports::repository::Repository;
 
 const PASSWORD: &str = r"s3:cr\et p@ss";
 const LOCAL_LOGINS: [(&str, &str); 2] = [
@@ -28,6 +34,34 @@ fn bench_namespace() -> Option<String> {
         return None;
     }
     std::env::var("GFS_K8S_IT_NAMESPACE").ok()
+}
+
+fn write_repository_of(instance: &str, repo_path: &std::path::Path) {
+    let image = definition().image;
+    let version = image.split(':').nth(1).unwrap_or("17").to_string();
+    std::fs::create_dir_all(repo_path.join(".gfs")).expect("mkdir .gfs");
+    GfsConfig {
+        mount_point: None,
+        version: String::new(),
+        description: String::new(),
+        user: None,
+        environment: Some(EnvironmentConfig {
+            database_provider: "postgres".into(),
+            database_version: version,
+            database_port: None,
+            display_name: None,
+        }),
+        runtime: Some(RuntimeConfig {
+            runtime_provider: "kubernetes".into(),
+            runtime_version: "latest".into(),
+            container_name: instance.into(),
+        }),
+        storage: None,
+        compute: None,
+        deleted_branch_retention_days: None,
+    }
+    .save(repo_path)
+    .expect("save config");
 }
 
 fn definition() -> ComputeDefinition {
@@ -311,4 +345,106 @@ async fn a_database_whose_secret_predates_the_pgpass_key_gets_it_when_it_is_repr
         "the reprovision completes the Secret from its own password"
     );
     assert!(!database.secret_entry(&secret, "pgpass").is_empty());
+}
+
+#[tokio::test]
+async fn a_reprovision_with_a_fresh_management_password_logs_in_with_it_and_refuses_the_old_one() {
+    let Some(namespace) = bench_namespace() else {
+        eprintln!("skip: set GFS_K8S_IT=1 and GFS_K8S_IT_NAMESPACE");
+        return;
+    };
+    const FRESH_PASSWORD: &str = r"fr3sh:p\w for-the-clone";
+    let database = Database::provision(namespace).await;
+    let instance = database.id.0.clone();
+    let secret = format!("{instance}-credentials");
+    let login = LOCAL_LOGINS[1].1;
+    let login_with_the_old_password =
+        format!("PGPASSFILE=/nonexistent PGPASSWORD='{PASSWORD}' {login}");
+    assert_eq!(
+        database
+            .run(&login_with_the_old_password)
+            .await
+            .stdout
+            .trim(),
+        "1"
+    );
+
+    database
+        .run(&format!(
+            "psql -w -h 127.0.0.1 -U postgres -d postgres -v ON_ERROR_STOP=1 \
+             -c \"ALTER ROLE postgres PASSWORD '{FRESH_PASSWORD}'\""
+        ))
+        .await;
+    let stale_file = database.exec(login).await;
+    assert!(
+        stale_file.exit_code != 0 && stale_file.stderr.contains("password authentication failed"),
+        "the source's password file no longer opens the masked clone, got: {}{}",
+        stale_file.stdout,
+        stale_file.stderr
+    );
+
+    let repo = tempfile::tempdir().expect("repo dir");
+    write_repository_of(&instance, repo.path());
+    let registry = Arc::new(InMemoryDatabaseProviderRegistry::new());
+    gfs_db_providers::register_all(&*registry).expect("register providers");
+    let repository: Arc<dyn Repository> = Arc::new(GfsRepository::new());
+    let fresh = ManagementPassword::new(FRESH_PASSWORD).expect("management password");
+
+    reprovision_unexposed_after_pvc_restore(
+        &database.compute,
+        registry,
+        repository,
+        repo.path(),
+        format!("{instance}-data"),
+        Some(&fresh),
+    )
+    .await
+    .expect("reprovision with a fresh management password");
+    database
+        .wait_until("the fresh password file to reach the pod", login)
+        .await;
+
+    assert_eq!(database.run(login).await.stdout.trim(), "1");
+    let old_password = database.exec(&login_with_the_old_password).await;
+    assert!(
+        old_password.exit_code != 0
+            && old_password
+                .stderr
+                .contains("password authentication failed"),
+        "the source's password is refused, got: {}{}",
+        old_password.stdout,
+        old_password.stderr
+    );
+    database
+        .assert_passwordless_local_logins_are_refused()
+        .await;
+    assert_eq!(
+        database
+            .run("cat /run/guepard/pg/pgpass")
+            .await
+            .stdout
+            .trim(),
+        r"*:*:*:*:fr3sh\:p\\w for-the-clone"
+    );
+    assert_eq!(
+        database.kubectl(&[
+            "get",
+            "secret",
+            &secret,
+            "-o",
+            "go-template={{.data.POSTGRES_PASSWORD | base64decode}}"
+        ]),
+        FRESH_PASSWORD
+    );
+    let template_env = database.kubectl(&[
+        "get",
+        "statefulset",
+        &instance,
+        "-o",
+        "jsonpath={.spec.template.spec.containers[0].env}",
+    ]);
+    assert!(
+        !template_env.contains("fr3sh"),
+        "the password is no literal env of the pod template"
+    );
 }

@@ -908,6 +908,43 @@ fn task_env_and_secret(
     (env, secret)
 }
 
+#[derive(Clone, PartialEq, Eq)]
+pub struct ManagementPassword(String);
+
+impl ManagementPassword {
+    pub fn new(password: impl Into<String>) -> Result<Self> {
+        let password = password.into();
+        if pgpass_line(&password).is_none() {
+            return Err(ComputeError::Internal(
+                "a management password must be non-empty and hold no line break".to_string(),
+            ));
+        }
+        Ok(Self(password))
+    }
+
+    fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for ManagementPassword {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ManagementPassword(<redacted>)")
+    }
+}
+
+fn credential_values_with_management_password(
+    adopted: Option<Secret>,
+    password: &ManagementPassword,
+) -> BTreeMap<String, String> {
+    let mut values = adopted.map(decode_secret_values).unwrap_or_default();
+    values.insert(
+        POSTGRES_PASSWORD_ENV.to_string(),
+        password.expose().to_string(),
+    );
+    values
+}
+
 fn pgpass_key_is_out_of_step(secret: &Secret) -> bool {
     let entry = |key: &str| {
         secret
@@ -1681,6 +1718,29 @@ impl KubernetesCompute {
             .await
             .map_err(|e| {
                 ComputeError::Internal(format!("k8s credentials secret apply failed: {e}"))
+            })?;
+        Ok(())
+    }
+
+    pub async fn replace_management_password(
+        &self,
+        instance: &str,
+        password: &ManagementPassword,
+    ) -> Result<()> {
+        let api = self.api_secrets();
+        let name = credentials_secret_name(instance);
+        let adopted = api.get_opt(&name).await.map_err(|e| {
+            ComputeError::Internal(format!("k8s credentials secret get failed: {e}"))
+        })?;
+        let values = credential_values_with_management_password(adopted, password);
+        let manifest = credentials_secret_manifest(&self.namespace, instance, &values);
+        let pp = PatchParams::apply("gfs").force();
+        api.patch(&name, &pp, &Patch::Apply(&manifest))
+            .await
+            .map_err(|e| {
+                ComputeError::Internal(format!(
+                    "k8s credentials secret management password apply failed: {e}"
+                ))
             })?;
         Ok(())
     }
@@ -3521,6 +3581,69 @@ mod tests {
             secret_entry(&secret, "pgpass").as_deref(),
             Some("*:*:*:*:rotated\n")
         );
+    }
+
+    #[test]
+    fn a_supplied_management_password_replaces_the_adopted_one_and_its_pgpass() {
+        let adopted = credentials_secret_manifest(
+            "gfs",
+            "gfs-clone-1",
+            &BTreeMap::from([
+                ("POSTGRES_PASSWORD".to_string(), "source-pw".to_string()),
+                ("REPLICATION_PASSWORD".to_string(), "kept".to_string()),
+            ]),
+        );
+        let fresh = ManagementPassword::new(r"fresh:pw\1").unwrap();
+
+        let values = credential_values_with_management_password(Some(adopted), &fresh);
+        let secret = credentials_secret_manifest("gfs", "gfs-clone-1", &values);
+
+        assert_eq!(
+            secret_entry(&secret, "POSTGRES_PASSWORD").as_deref(),
+            Some(r"fresh:pw\1")
+        );
+        assert_eq!(
+            secret_entry(&secret, "pgpass").as_deref(),
+            Some("*:*:*:*:fresh\\:pw\\\\1\n")
+        );
+        assert_eq!(
+            secret_entry(&secret, "REPLICATION_PASSWORD").as_deref(),
+            Some("kept")
+        );
+        assert!(!pgpass_key_is_out_of_step(&secret));
+        let rendered = format!("{secret:?}");
+        assert!(!rendered.contains("source-pw"));
+    }
+
+    #[test]
+    fn a_supplied_management_password_creates_the_secret_of_a_target_that_has_none() {
+        let fresh = ManagementPassword::new("fresh-pw").unwrap();
+
+        let values = credential_values_with_management_password(None, &fresh);
+
+        assert_eq!(
+            values,
+            BTreeMap::from([("POSTGRES_PASSWORD".to_string(), "fresh-pw".to_string())])
+        );
+    }
+
+    #[test]
+    fn a_management_password_never_shows_in_debug_output() {
+        let password = ManagementPassword::new("s3cret-value").unwrap();
+
+        let rendered = format!("{password:?} {:?}", Some(&password));
+
+        assert!(!rendered.contains("s3cret-value"));
+        assert!(rendered.contains("<redacted>"));
+    }
+
+    #[test]
+    fn a_management_password_that_pgpass_cannot_hold_is_refused_without_echoing_it() {
+        for unusable in ["", "first\nsecond", "first\rsecond"] {
+            let message = ManagementPassword::new(unusable).unwrap_err().to_string();
+
+            assert!(!message.contains("first") && !message.contains("second"));
+        }
     }
 
     #[test]
