@@ -63,6 +63,36 @@ fn tar_link_target_is_safe(target: &Path) -> bool {
         })
 }
 
+const RUN_AS_ENV: &str = "GFS_RUN_AS";
+const RUN_AS_IMAGE_LABEL: &str = "run.guepard.gfs.run_as";
+const ROOT_USER: &str = "0:0";
+
+#[derive(Debug, PartialEq, Eq)]
+struct ContainerIdentity {
+    start_user: Option<String>,
+    run_as: Option<String>,
+}
+
+fn container_identity(user: Option<String>, image_drops_to_run_as: bool) -> ContainerIdentity {
+    match user {
+        Some(run_as) if image_drops_to_run_as && !is_root_user(&run_as) => ContainerIdentity {
+            start_user: Some(ROOT_USER.to_string()),
+            run_as: Some(run_as),
+        },
+        start_user => ContainerIdentity {
+            start_user,
+            run_as: None,
+        },
+    }
+}
+
+fn run_as_from_env(env: &[String]) -> Option<String> {
+    env.iter()
+        .find_map(|entry| entry.strip_prefix(RUN_AS_ENV)?.strip_prefix('='))
+        .filter(|run_as| !run_as.is_empty())
+        .map(str::to_string)
+}
+
 /// Host path string suitable for Docker bind mounts. Verbatim Windows paths
 /// (`\\?\...`) break Docker’s `host:container` parsing; map them to normal paths.
 fn host_path_for_docker_bind(path: &Path) -> String {
@@ -860,6 +890,20 @@ impl Compute for DockerCompute {
             ..Default::default()
         };
 
+        let identity = container_identity(
+            container_user(root_owned_bind_root, has_bind, definition.user.as_deref()),
+            self.image_drops_to_run_as(&definition.image).await,
+        );
+        let env: Vec<String> = env
+            .into_iter()
+            .chain(
+                identity
+                    .run_as
+                    .iter()
+                    .map(|run_as| format!("{RUN_AS_ENV}={run_as}")),
+            )
+            .collect();
+
         let config = bollard::models::ContainerCreateBody {
             image: Some(definition.image.clone()),
             env: Some(env),
@@ -871,7 +915,7 @@ impl Compute for DockerCompute {
                     .collect(),
             ),
             host_config: Some(host_config),
-            user: container_user(root_owned_bind_root, has_bind, definition.user.as_deref()),
+            user: identity.start_user,
             cmd: if args.is_empty() { None } else { Some(args) },
             labels: if definition.labels.is_empty() {
                 None
@@ -1812,6 +1856,21 @@ impl Compute for DockerCompute {
 // ---------------------------------------------------------------------------
 
 impl DockerCompute {
+    async fn image_drops_to_run_as(&self, image: &str) -> bool {
+        self.docker
+            .inspect_image(image)
+            .await
+            .ok()
+            .and_then(|inspected| inspected.config)
+            .and_then(|config| config.labels)
+            .is_some_and(|labels| labels.contains_key(RUN_AS_IMAGE_LABEL))
+    }
+
+    async fn run_as_user(&self, id: &InstanceId) -> Option<String> {
+        let inspected = self.docker.inspect_container(&id.0, None).await.ok()?;
+        run_as_from_env(&inspected.config?.env?)
+    }
+
     async fn run_exec_command(
         &self,
         id: &InstanceId,
@@ -1826,12 +1885,16 @@ impl DockerCompute {
         // buffered unbounded.
         const MAX_CAPTURE_BYTES: usize = 64 * 1024 * 1024;
 
+        let user = match user {
+            Some(explicit) => Some(explicit.to_string()),
+            None => self.run_as_user(id).await,
+        };
         let opts = bollard::exec::CreateExecOptions {
             cmd: Some(vec!["sh".into(), "-c".into(), cmd.to_string()]),
             attach_stdin: Some(stdin.is_some()),
             attach_stdout: Some(true),
             attach_stderr: Some(true),
-            user: user.map(|u| u.to_string()),
+            user,
             ..Default::default()
         };
         let exec = self
@@ -1984,6 +2047,60 @@ mod tar_safety_tests {
     fn parent_dir_component_is_unsafe() {
         assert!(!tar_link_target_is_safe(Path::new("../escape")));
         assert!(!tar_link_target_is_safe(Path::new("a/../../b")));
+    }
+}
+
+#[cfg(test)]
+mod container_identity_tests {
+    use super::{ContainerIdentity, container_identity, run_as_from_env};
+
+    #[test]
+    fn an_unprivileged_user_starts_as_root_and_is_handed_over_when_the_image_drops_to_it() {
+        assert_eq!(
+            container_identity(Some("501:20".to_string()), true),
+            ContainerIdentity {
+                start_user: Some("0:0".to_string()),
+                run_as: Some("501:20".to_string()),
+            }
+        );
+    }
+
+    #[test]
+    fn the_user_is_kept_when_the_image_does_not_drop_to_it() {
+        assert_eq!(
+            container_identity(Some("501:20".to_string()), false),
+            ContainerIdentity {
+                start_user: Some("501:20".to_string()),
+                run_as: None,
+            }
+        );
+    }
+
+    #[test]
+    fn root_and_the_image_default_user_are_kept() {
+        for user in [Some("0:0".to_string()), Some("root".to_string()), None] {
+            assert_eq!(
+                container_identity(user.clone(), true),
+                ContainerIdentity {
+                    start_user: user,
+                    run_as: None,
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn run_as_is_read_from_the_container_environment() {
+        let env = |entries: &[&str]| entries.iter().map(|e| e.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            run_as_from_env(&env(&["PGDATA=/data", "GFS_RUN_AS=501:20"])),
+            Some("501:20".to_string())
+        );
+        assert_eq!(run_as_from_env(&env(&["GFS_RUN_AS="])), None);
+        assert_eq!(
+            run_as_from_env(&env(&["GFS_RUN_AS_OTHER=1", "PGDATA=/data"])),
+            None
+        );
     }
 }
 
