@@ -66,7 +66,7 @@ SELECT 'ext ' || e.extname || ' in ' || n.nspname FROM pg_extension e JOIN pg_na
  WHERE e.extname IN ('gfs', 'dblink', 'postgres_fdw')
 UNION ALL
 SELECT 'srv ' || srvname || ' ' || coalesce(array_to_string(ARRAY(SELECT o FROM unnest(srvoptions) o ORDER BY o), ';'), '')
-       || ' acl=' || coalesce(array_to_string(srvacl, ','), '') FROM pg_foreign_server
+       || ' acl=' || array_to_string(coalesce(srvacl, acldefault('S', srvowner)), ',') FROM pg_foreign_server
 UNION ALL
 SELECT 'role ' || rolname || ' login=' || rolcanlogin || ' super=' || rolsuper || ' inherit=' || rolinherit
   FROM pg_roles WHERE rolname IN ('gfs_definer', 'gfs_shadow')
@@ -142,7 +142,7 @@ on "$RUN-clone" -c "SELECT gfs.resync_table('public.items'::regclass, true)" >/d
   && ok "a resync fires the owner's trigger as owner, and owner stays NOSUPERUSER" \
   || bad "a resync fires the owner's trigger as owner, and owner stays NOSUPERUSER"
 [[ "$(as_user "$RUN-clone" tenant -c 'SELECT count(*) FROM public.items' 2>&1)" == "200" ]] \
-  && ok "reads hydrate after the upgrade" || bad "reads hydrate after the upgrade"
+  && ok "reads hydrate after the upgrade" || bad "reads hydrate after the upgrade ($(as_user "$RUN-clone" tenant -c 'SELECT count(*) FROM public.items' 2>&1 | tail -2))"
 
 echo "== $PASS passed, $FAIL failed"
 [[ $FAIL -eq 0 ]]
