@@ -3921,6 +3921,15 @@ mod tests {
     }
 
     #[test]
+    fn the_upgrade_names_the_library_because_it_runs_outside_create_extension() {
+        assert!(
+            !GFS_UPGRADE_SQL.contains("MODULE_PATHNAME"),
+            "MODULE_PATHNAME is substituted only inside an extension script"
+        );
+        assert!(GFS_UPGRADE_SQL.contains("AS '$libdir/gfs'"));
+    }
+
+    #[test]
     fn the_upgrade_carries_every_current_gfs_and_gfs_sync_function() {
         let functions = statement_blocks(GFS_SCHEMA_SQL, "CREATE FUNCTION gfs.", "$$");
         assert!(
@@ -3929,7 +3938,9 @@ mod tests {
             functions.len()
         );
         for block in functions {
-            let replaced = block.replacen("CREATE FUNCTION", "CREATE OR REPLACE FUNCTION", 1);
+            let replaced = block
+                .replacen("CREATE FUNCTION", "CREATE OR REPLACE FUNCTION", 1)
+                .replace("AS 'MODULE_PATHNAME'", "AS '$libdir/gfs'");
             assert!(
                 GFS_UPGRADE_SQL.contains(&replaced),
                 "upgrade_0_5_4.sql is stale for {}; run crates/extensions/gfs/gen_upgrade_sql.py",

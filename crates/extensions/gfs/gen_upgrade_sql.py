@@ -120,7 +120,8 @@ def generate():
     parts += sync_functions
     parts += sync_tail
     parts.append(POSTLUDE)
-    return "\n\n".join(part.strip("\n") for part in parts) + "\n"
+    upgrade = "\n\n".join(part.strip("\n") for part in parts) + "\n"
+    return upgrade.replace("AS 'MODULE_PATHNAME'", "AS '$libdir/gfs'")
 
 
 if __name__ == "__main__":

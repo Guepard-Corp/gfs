@@ -1600,10 +1600,10 @@ END;
 $$;
 
 CREATE OR REPLACE FUNCTION gfs.exec_as_table_owner(p_relid oid, p_statement text) RETURNS bigint
-LANGUAGE c STRICT SET search_path = pg_catalog, pg_temp AS 'MODULE_PATHNAME', 'gfs_exec_as_table_owner';
+LANGUAGE c STRICT SET search_path = pg_catalog, pg_temp AS '$libdir/gfs', 'gfs_exec_as_table_owner';
 
 CREATE OR REPLACE FUNCTION gfs.count_as_table_owner(p_relid oid, p_source regclass) RETURNS bigint
-LANGUAGE c STRICT SET search_path = pg_catalog, pg_temp AS 'MODULE_PATHNAME', 'gfs_count_as_table_owner';
+LANGUAGE c STRICT SET search_path = pg_catalog, pg_temp AS '$libdir/gfs', 'gfs_count_as_table_owner';
 
 CREATE OR REPLACE FUNCTION gfs.hand_shadow_to_gfs_shadow(p_schema text) RETURNS void LANGUAGE plpgsql
 SET search_path = pg_catalog, pg_temp AS $$
@@ -1641,7 +1641,7 @@ BEGIN
 END $$;
 
 CREATE OR REPLACE FUNCTION gfs.check_predicate(p_relid oid, p_pred text) RETURNS void
-LANGUAGE c STRICT SET search_path = pg_catalog, pg_temp AS 'MODULE_PATHNAME', 'gfs_check_predicate';
+LANGUAGE c STRICT SET search_path = pg_catalog, pg_temp AS '$libdir/gfs', 'gfs_check_predicate';
 
 CREATE OR REPLACE FUNCTION gfs.enqueue_partial(p_relid regclass, p_pred text) RETURNS void LANGUAGE sql
 SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
