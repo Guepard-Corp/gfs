@@ -264,7 +264,13 @@ fn sidecar_definition(image: String, password: &str, data_dir: &str) -> ComputeD
     }
 }
 
-pub const MANAGEMENT_SEARCH_PATH_PIN: &str = r#"PGOPTIONS="-c search_path=pg_catalog,pg_temp""#;
+macro_rules! management_search_path_pin {
+    () => {
+        r#"PGOPTIONS="-c search_path=pg_catalog,pg_temp""#
+    };
+}
+
+pub const MANAGEMENT_SEARCH_PATH_PIN: &str = management_search_path_pin!();
 
 impl PostgresqlProvider {
     /// Single-line `psql -c` for k8s exec (stdin=false); heredocs hang there.
@@ -274,27 +280,41 @@ impl PostgresqlProvider {
     ) -> std::result::Result<String, ProviderError> {
         // Single-quoted, so the shell expands nothing in the SQL ($(…), `…`, ${…}).
         Ok(format!(
-            r#"PGPASSWORD="${{POSTGRES_PASSWORD:-postgres}}" psql -h 127.0.0.1 -U "${{POSTGRES_USER:-postgres}}" -d "${{POSTGRES_DB:-postgres}}" -v ON_ERROR_STOP=1 -c {}"#,
+            r#"{MANAGEMENT_SEARCH_PATH_PIN} PGPASSWORD="${{POSTGRES_PASSWORD:-postgres}}" psql -h 127.0.0.1 -U "${{POSTGRES_USER:-postgres}}" -d "${{POSTGRES_DB:-postgres}}" -v ON_ERROR_STOP=1 -c {}"#,
             shell_single_quote(sql)
         ))
     }
 
     fn management_sql_command(&self, sql: &str) -> std::result::Result<String, ProviderError> {
-        const DELIM: &str = "GFS_SQL_EOF";
-        let body = gfs_domain::utils::shell::sql_heredoc_body(DELIM, sql)?;
-        Ok(Self::pinned_instance_psql(&format!(r#"-c "{body}""#)))
+        Ok(Self::pinned_instance_psql(
+            "",
+            &Self::heredoc_sql_argument(sql)?,
+        ))
+    }
+
+    fn management_tuples_command(&self, sql: &str) -> std::result::Result<String, ProviderError> {
+        Ok(Self::pinned_instance_psql(
+            "-tA ",
+            &Self::heredoc_sql_argument(sql)?,
+        ))
     }
 
     fn management_stdin_command(sql: String) -> StdinCommand {
         StdinCommand {
-            command: Self::pinned_instance_psql("-f -"),
+            command: Self::pinned_instance_psql("", "-f -"),
             stdin: sql,
         }
     }
 
-    fn pinned_instance_psql(sql_source: &str) -> String {
+    fn heredoc_sql_argument(sql: &str) -> std::result::Result<String, ProviderError> {
+        const DELIM: &str = "GFS_SQL_EOF";
+        let body = gfs_domain::utils::shell::sql_heredoc_body(DELIM, sql)?;
+        Ok(format!(r#"-c "{body}""#))
+    }
+
+    fn pinned_instance_psql(output_flags: &str, sql_source: &str) -> String {
         format!(
-            r#"{MANAGEMENT_SEARCH_PATH_PIN} PGPASSWORD="${{POSTGRES_PASSWORD:-postgres}}" psql -h 127.0.0.1 -U "${{POSTGRES_USER:-postgres}}" -d "${{POSTGRES_DB:-postgres}}" -v ON_ERROR_STOP=1 {sql_source}"#
+            r#"{MANAGEMENT_SEARCH_PATH_PIN} PGPASSWORD="${{POSTGRES_PASSWORD:-postgres}}" psql -h 127.0.0.1 -U "${{POSTGRES_USER:-postgres}}" -d "${{POSTGRES_DB:-postgres}}" {output_flags}-v ON_ERROR_STOP=1 {sql_source}"#
         )
     }
 
@@ -597,7 +617,6 @@ impl DatabaseProvider for PostgresqlProvider {
         // `-tA` (tuples-only, unaligned) → clean JSON on stdout. `left(rolname,3)`
         // filters system `pg_*` roles without LIKE-escape fragility; the private
         // `gfs_super` management role is never listed.
-        const DELIM: &str = "GFS_SQL_EOF";
         // Exclude system `pg_*` roles, the platform's management/bootstrap supers
         // (`gfs_super`, `postgres`), and the reserved preset **group** roles
         // (`gfs_readonly`/`gfs_readwrite`/`gfs_admin`) — none is a client role.
@@ -609,25 +628,18 @@ impl DatabaseProvider for PostgresqlProvider {
         // create/apply time; NULL when the role carries no preset comment.
         let sql = "SELECT COALESCE(json_agg(json_build_object('username', rolname, 'can_login', rolcanlogin, 'is_superuser', rolsuper, 'preset', substring(shobj_description(oid, 'pg_authid') FROM '^gfs-preset:(.*)$')) ORDER BY rolname), '[]'::json) \
                    FROM pg_roles WHERE left(rolname, 3) <> 'pg_' AND rolname NOT IN ('gfs_super', 'postgres', 'gfs_readonly', 'gfs_readwrite', 'gfs_admin');";
-        let body = gfs_domain::utils::shell::sql_heredoc_body(DELIM, sql)?;
-        Ok(format!(
-            r#"PGPASSWORD="${{POSTGRES_PASSWORD:-postgres}}" psql -h 127.0.0.1 -U "${{POSTGRES_USER:-postgres}}" -d "${{POSTGRES_DB:-postgres}}" -tA -v ON_ERROR_STOP=1 -c "{body}""#
-        ))
+        self.management_tuples_command(sql)
     }
 
     fn user_verifier_command(&self, username: &str) -> std::result::Result<String, ProviderError> {
         // Superuser-only read of the stored verifier (`pg_authid.rolpassword`). The
         // management connection is the container superuser. `-tA` yields the bare
         // verifier on stdout; an absent role or a NULL password yields empty output.
-        const DELIM: &str = "GFS_SQL_EOF";
         let sql = format!(
             "SELECT COALESCE(rolpassword, '') FROM pg_authid WHERE rolname = '{}';",
             sql_lit(username)
         );
-        let body = gfs_domain::utils::shell::sql_heredoc_body(DELIM, &sql)?;
-        Ok(format!(
-            r#"PGPASSWORD="${{POSTGRES_PASSWORD:-postgres}}" psql -h 127.0.0.1 -U "${{POSTGRES_USER:-postgres}}" -d "${{POSTGRES_DB:-postgres}}" -tA -v ON_ERROR_STOP=1 -c "{body}""#
-        ))
+        self.management_tuples_command(&sql)
     }
 
     fn terminate_user_sessions_command(
@@ -637,15 +649,11 @@ impl DatabaseProvider for PostgresqlProvider {
         // Superuser terminates the role's backends, never its own (`pid <>
         // pg_backend_pid()` keeps the management session alive). `-tA` prints the
         // count of backends signalled (death is asynchronous).
-        const DELIM: &str = "GFS_SQL_EOF";
         let sql = format!(
             "SELECT count(*)::text FROM (SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = '{}' AND pid <> pg_backend_pid()) AS terminated;",
             sql_lit(username)
         );
-        let body = gfs_domain::utils::shell::sql_heredoc_body(DELIM, &sql)?;
-        Ok(format!(
-            r#"PGPASSWORD="${{POSTGRES_PASSWORD:-postgres}}" psql -h 127.0.0.1 -U "${{POSTGRES_USER:-postgres}}" -d "${{POSTGRES_DB:-postgres}}" -tA -v ON_ERROR_STOP=1 -c "{body}""#
-        ))
+        self.management_tuples_command(&sql)
     }
 
     fn disable_login_command(&self, username: &str) -> std::result::Result<String, ProviderError> {
@@ -714,7 +722,7 @@ impl DatabaseProvider for PostgresqlProvider {
         // in-place truncate, then reload. Client roles (the owner + created users)
         // fall through to the catch-all and keep authenticating over the endpoint.
         // Idempotent (guarded by a marker) and fail-closed (`set -e`).
-        let reload = self.query_in_instance_command("SELECT pg_reload_conf();", None)?;
+        let reload = self.management_sql_command("SELECT pg_reload_conf();")?;
         Ok(StdinCommand {
             command: format!(
                 "set -e\n{}\n{RESTRICT_MGMT_ROLE_TO_LOOPBACK}\n{reload}\n",
@@ -756,7 +764,6 @@ impl DatabaseProvider for PostgresqlProvider {
         // Validate the identifier even though the query filters by a quoted
         // literal — defence-in-depth (rejects anything outside the ident set).
         pg_quote_ident(role)?;
-        const DELIM: &str = "GFS_SQL_EOF";
         // Live read from the engine catalog (authoritative; no cached mirror). Table
         // + sequence grants come from `information_schema.role_*_grants`; schema
         // + database grants are expanded from their ACLs via `aclexplode`. `-tA`
@@ -780,10 +787,7 @@ impl DatabaseProvider for PostgresqlProvider {
                  WHERE r.rolname = '{grantee}' AND d.datname = current_database()\n\
              ) p;"
         );
-        let body = gfs_domain::utils::shell::sql_heredoc_body(DELIM, &sql)?;
-        Ok(format!(
-            r#"PGPASSWORD="${{POSTGRES_PASSWORD:-postgres}}" psql -h 127.0.0.1 -U "${{POSTGRES_USER:-postgres}}" -d "${{POSTGRES_DB:-postgres}}" -tA -v ON_ERROR_STOP=1 -c "{body}""#
-        ))
+        self.management_tuples_command(&sql)
     }
 
     // -----------------------------------------------------------------------
@@ -928,10 +932,9 @@ impl ContainerProvider for PostgresqlProvider {
     fn prepare_for_snapshot(&self, _params: &ConnectionParams) -> Result<Vec<String>> {
         // Use TCP (127.0.0.1) + env vars so the command works when run via docker exec as root.
         // Peer auth would fail for root; password auth over TCP works.
-        Ok(vec![
-            "PGPASSWORD=\"$POSTGRES_PASSWORD\" psql -h 127.0.0.1 -U \"$POSTGRES_USER\" -d \"$POSTGRES_DB\" -c \"CHECKPOINT;\""
-                .to_string(),
-        ])
+        Ok(vec![format!(
+            r#"{MANAGEMENT_SEARCH_PATH_PIN} PGPASSWORD="$POSTGRES_PASSWORD" psql -h 127.0.0.1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "CHECKPOINT;""#
+        )])
     }
 
     fn data_dir_owner(&self) -> Option<&'static str> {
@@ -941,7 +944,10 @@ impl ContainerProvider for PostgresqlProvider {
     fn container_startup_probes(&self) -> &'static [&'static str] {
         &[
             "pg_isready -h 127.0.0.1 -U \"$POSTGRES_USER\" -d \"$POSTGRES_DB\" >/dev/null",
-            "PGPASSWORD=\"$POSTGRES_PASSWORD\" psql -h 127.0.0.1 -U \"$POSTGRES_USER\" -d \"$POSTGRES_DB\" -v ON_ERROR_STOP=1 -c \"SELECT 1;\" >/dev/null",
+            concat!(
+                management_search_path_pin!(),
+                r#" PGPASSWORD="$POSTGRES_PASSWORD" psql -h 127.0.0.1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -v ON_ERROR_STOP=1 -c "SELECT 1;" >/dev/null"#
+            ),
         ]
     }
 
@@ -1080,7 +1086,7 @@ impl ContainerProvider for PostgresqlProvider {
         // missing extension) is skipped, and its table is later skipped during
         // copy-on-read registration, rather than aborting the whole clone.
         let replay = format!(
-            "psql -h {host} -p {port} -U {user} -d {db} -f {DUMP_PATH} || true",
+            "{MANAGEMENT_SEARCH_PATH_PIN} psql -h {host} -p {port} -U {user} -d {db} -f {DUMP_PATH} || true",
             host = local.host,
             port = local.port,
             user = user,
@@ -1091,7 +1097,7 @@ impl ContainerProvider for PostgresqlProvider {
         // `gfs` planner-hook extension (fed via a quoted heredoc; no shell expansion
         // inside). ON_ERROR_STOP=1 so a real failure fails the clone.
         let bootstrap = format!(
-            "psql -h {host} -p {port} -U {user} -d {db} -v ON_ERROR_STOP=1 <<'GFS_CLONE_BOOTSTRAP'\n{sql}\nGFS_CLONE_BOOTSTRAP\n",
+            "{MANAGEMENT_SEARCH_PATH_PIN} psql -h {host} -p {port} -U {user} -d {db} -v ON_ERROR_STOP=1 <<'GFS_CLONE_BOOTSTRAP'\n{sql}\nGFS_CLONE_BOOTSTRAP\n",
             host = local.host,
             port = local.port,
             user = user,
@@ -1105,7 +1111,7 @@ impl ContainerProvider for PostgresqlProvider {
         // host load -- replaying then fails with "connection refused". Poll a real
         // SELECT 1 (same creds as the replay, via the sidecar's PGPASSWORD).
         let wait_clone = format!(
-            "for i in $(seq 1 120); do if PGCONNECT_TIMEOUT=5 psql -h {host} -p {port} -U {user} -d {db} -c 'SELECT 1' >/dev/null 2>&1; then break; fi; sleep 1; done",
+            "for i in $(seq 1 120); do if {MANAGEMENT_SEARCH_PATH_PIN} PGCONNECT_TIMEOUT=5 psql -h {host} -p {port} -U {user} -d {db} -c 'SELECT 1' >/dev/null 2>&1; then break; fi; sleep 1; done",
             host = local.host,
             port = local.port,
             user = user,
@@ -1210,24 +1216,25 @@ impl ContainerProvider for PostgresqlProvider {
         // while keeping metadata-driven `schema show`/`schema diff` working.
         let command = format!(
             r#"echo "GFS_SCHEMA_VERSION"
-PGPASSWORD="${{POSTGRES_PASSWORD:-postgres}}" psql -h {host} -p {port} -U {user} -d {db} -t -A -c "SELECT version();"
+{pin} PGPASSWORD="${{POSTGRES_PASSWORD:-postgres}}" psql -h {host} -p {port} -U {user} -d {db} -t -A -c "SELECT version();"
 echo "GFS_SCHEMA_SCHEMAS"
-PGPASSWORD="${{POSTGRES_PASSWORD:-postgres}}" psql -h {host} -p {port} -U {user} -d {db} -t -A -c "$(cat <<'SCHEMAS_EOF'
+{pin} PGPASSWORD="${{POSTGRES_PASSWORD:-postgres}}" psql -h {host} -p {port} -U {user} -d {db} -t -A -c "$(cat <<'SCHEMAS_EOF'
 {schemas_query}
 SCHEMAS_EOF
 )"
 echo "GFS_SCHEMA_TABLES"
-PGPASSWORD="${{POSTGRES_PASSWORD:-postgres}}" psql -h {host} -p {port} -U {user} -d {db} -t -A -c "$(cat <<'TABLES_EOF'
+{pin} PGPASSWORD="${{POSTGRES_PASSWORD:-postgres}}" psql -h {host} -p {port} -U {user} -d {db} -t -A -c "$(cat <<'TABLES_EOF'
 {tables_query}
 TABLES_EOF
 )"
 echo "GFS_SCHEMA_COLUMNS"
-PGPASSWORD="${{POSTGRES_PASSWORD:-postgres}}" psql -h {host} -p {port} -U {user} -d {db} -t -A -c "$(cat <<'COLUMNS_EOF'
+{pin} PGPASSWORD="${{POSTGRES_PASSWORD:-postgres}}" psql -h {host} -p {port} -U {user} -d {db} -t -A -c "$(cat <<'COLUMNS_EOF'
 {columns_query}
 COLUMNS_EOF
 )"
 echo "GFS_SCHEMA_DDL"
 PGPASSWORD="${{POSTGRES_PASSWORD:-postgres}}" pg_dump -h {host} -p {port} -U {user} -d {db} --schema-only --no-owner --no-privileges || true"#,
+            pin = MANAGEMENT_SEARCH_PATH_PIN,
             host = params.host,
             port = params.port,
             user = user,
