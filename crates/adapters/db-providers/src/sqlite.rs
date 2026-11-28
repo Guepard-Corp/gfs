@@ -1240,6 +1240,9 @@ impl LocalEngine for SqliteProvider {
             // virtual table has hidden ones, so positional values would
             // misalign.
             let column_list = cols.iter().map(|c| ident(c)).collect::<Vec<_>>().join(",");
+            // The whole `INSERT INTO "t" VALUES(` prefix is one SQL string
+            // literal; embedding the quoted identifier on its own would end the
+            // literal early and produce a syntax error.
             let prefix = sql_string_literal(&format!(
                 "INSERT INTO {}({}) VALUES(",
                 ident(&table),
@@ -1247,7 +1250,7 @@ impl LocalEngine for SqliteProvider {
             ));
             // Bound expression depth even at SQLite's maximum table width,
             // while keeping narrow rows in a single result column.
-            const COLUMNS_PER_CHUNK: usize = 100;
+            const COLUMNS_PER_CHUNK: usize = 16;
             let mut sql = format!("SELECT {prefix} || ");
             for (i, col) in cols.iter().enumerate() {
                 if i > 0 {
