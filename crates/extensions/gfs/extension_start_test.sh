@@ -14,11 +14,12 @@ cleanup(){ docker rm -f "$RUN-build" "$RUN-db" >/dev/null 2>&1; docker volume rm
 trap cleanup EXIT
 
 super(){ docker exec -i "$RUN-db" psql -X -q -At -v ON_ERROR_STOP=1 -U postgres -d postgres "$@"; }
-ready(){ for _ in $(seq 1 90); do docker exec "$RUN-db" pg_isready -h 127.0.0.1 >/dev/null 2>&1 && return 0; sleep 1; done; return 1; }
+ready(){ for _ in $(seq 1 90); do docker exec "$RUN-db" pg_isready -U postgres -h 127.0.0.1 >/dev/null 2>&1 && return 0; sleep 1; done; return 1; }
 start_db(){
   docker rm -f "$RUN-db" >/dev/null 2>&1
-  docker run -d --name "$RUN-db" -e POSTGRES_PASSWORD=pw -e PGDATA="$MOUNT" -v "$VOL:$MOUNT" "$GFS_IMAGE" >/dev/null
+  docker run -d --name "$RUN-db" "$@" -e POSTGRES_PASSWORD=pw -e PGDATA="$MOUNT" -v "$VOL:$MOUNT" "$GFS_IMAGE" >/dev/null
 }
+postgres_uid(){ docker exec "$RUN-db" sh -c 'stat -c %u "/proc/$(head -1 "$PGDATA/postmaster.pid")"'; }
 exited(){ for _ in $(seq 1 30); do [ "$(docker inspect -f '{{.State.Status}}' "$RUN-db" 2>/dev/null)" = exited ] && return 0; sleep 1; done; return 1; }
 on_volume(){ docker run --rm -i -v "$VOL:$MOUNT" --entrypoint sh "$GFS_IMAGE" -c "$1"; }
 record(){
@@ -27,12 +28,13 @@ record(){
 JSON
 }
 refuses_to_start(){
-  start_db
+  local name="$1" message="$2"; shift 2
+  start_db "$@"
   if exited && [ "$(docker inspect -f '{{.State.ExitCode}}' "$RUN-db")" != 0 ] \
-     && docker logs "$RUN-db" 2>&1 | grep -q "gfs-unpack-extensions: .*$2"; then
-    ok "$1"
+     && docker logs "$RUN-db" 2>&1 | grep -q "gfs-unpack-extensions: .*$message"; then
+    ok "$name"
   else
-    bad "$1"; docker logs "$RUN-db" 2>&1 | tail -5
+    bad "$name"; docker logs "$RUN-db" 2>&1 | tail -5
   fi
 }
 
@@ -66,6 +68,22 @@ super -c "CREATE EXTENSION vector" >/dev/null 2>"$WORK/err" || tail -2 "$WORK/er
 start_db
 ready || { bad "restarts on the same volume"; docker logs "$RUN-db" 2>&1 | tail -5; exit 1; }
 [ "$(super -c "SELECT '[1,2,3]'::vector")" = "[1,2,3]" ] && ok "vector answers in a re-created container" || bad "vector answers in a re-created container"
+
+echo "== a container handed GFS_RUN_AS unpacks as root, then runs postgres as that user"
+on_volume "chown -R 1234:1234 $MOUNT"
+start_db -e GFS_RUN_AS=1234:1234
+ready || { bad "starts as root with GFS_RUN_AS"; docker logs "$RUN-db" 2>&1 | tail -5; exit 1; }
+[ "$(postgres_uid)" = 1234 ] && ok "postgres runs as the GFS_RUN_AS user" || bad "postgres runs as the GFS_RUN_AS user"
+[ "$(super -c "SELECT '[1,2,3]'::vector")" = "[1,2,3]" ] && ok "vector answers under GFS_RUN_AS" || bad "vector answers under GFS_RUN_AS"
+[ "$(docker run --rm -e GFS_RUN_AS=1234:1234 "$GFS_IMAGE" id -u)" = 1234 ] && ok "another command runs as the GFS_RUN_AS user" || bad "another command runs as the GFS_RUN_AS user"
+[ -z "$(on_volume "find $MOUNT -user 0 | head -1")" ] && ok "nothing on the volume belongs to root" || bad "nothing on the volume belongs to root"
+
+echo "== a container that does not start as root cannot load extensions"
+refuses_to_start "a non-root start with a recorded archive fails" "must start as root" --user 1234:1234
+on_volume "printf '{\"version\":1,\"extensions\":[]}' > $EXT_DIR/installed.json && chown 1234:1234 $EXT_DIR/installed.json"
+start_db --user 1234:1234
+ready && ok "a non-root start without a recorded archive works" || { bad "a non-root start without a recorded archive works"; docker logs "$RUN-db" 2>&1 | tail -5; }
+record "$ARCHIVE"
 
 echo "== a broken record stops the start"
 docker rm -f "$RUN-db" >/dev/null 2>&1

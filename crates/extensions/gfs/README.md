@@ -109,6 +109,13 @@ root in `lib.rs`, the rest by concern):
   every recorded `<name>-<version>.tar.zst` is checked against its SHA-256 and
   unpacked at `/` before `postgres` starts, then `ldconfig` runs. A missing or
   corrupt archive stops the start. Proven by `extension_start_test.sh <major>`.
+  Unpacking needs root. A container that must run PostgreSQL as another user
+  starts as root with `GFS_RUN_AS=<uid>:<gid>`: the entrypoint unpacks, then
+  re-executes itself through `gosu` so TLS material, the stock entrypoint and
+  `postgres` run as that user. The Docker compute adapter does this for images
+  labelled `run.guepard.gfs.run_as` and keeps `docker exec` on that user.
+  Without root, a recorded archive stops the start with one line. Proven end to
+  end by `extension_branch_test.sh <major>` (needs `GFS_BIN` or `gfs` in `PATH`).
 - **[`BENCHMARKS.md`](BENCHMARKS.md)** — how to run the benchmark
   (`examples/benchmark-explorer`, UI or headless) and the validation suite
   (`tpch_validate.sh` / `chaos_test.sh` / `write_safety_test.sh`).

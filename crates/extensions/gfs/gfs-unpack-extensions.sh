@@ -28,6 +28,8 @@ entries=$(perl -MJSON::PP -e '
 ' "$manifest" 2>&1) || fail "invalid $manifest: $entries"
 
 [ -n "$entries" ] || exit 0
+[ "$(id -u)" = 0 ] \
+  || fail "the container must start as root to load the extensions recorded in $manifest"
 
 while read -r sha256 archive; do
   path="$dir/$archive"

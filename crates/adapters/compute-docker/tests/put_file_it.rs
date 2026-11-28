@@ -19,9 +19,15 @@ struct Container(&'static str);
 
 impl Container {
     fn start(name: &'static str) -> Self {
+        Self::start_with(name, &[])
+    }
+
+    fn start_with(name: &'static str, options: &[&str]) -> Self {
         let _ = Command::new("docker").args(["rm", "-f", name]).output();
         let started = Command::new("docker")
-            .args(["run", "-d", "--name", name, IMAGE, "sleep", "600"])
+            .args(["run", "-d", "--name", name])
+            .args(options)
+            .args([IMAGE, "sleep", "600"])
             .output()
             .expect("docker run");
         assert!(started.status.success(), "container {name} did not start");
@@ -156,5 +162,46 @@ async fn put_file_reports_an_instance_that_does_not_exist() {
     assert!(
         matches!(missing, Err(ComputeError::NotFound(_))),
         "{missing:?}"
+    );
+}
+
+#[tokio::test]
+async fn an_instance_handed_a_run_as_user_execs_and_receives_files_as_that_user() {
+    if !docker_ok() {
+        eprintln!("skip: set GFS_DOCKER_IT=1 and ensure Docker is running");
+        return;
+    }
+    let container = Container::start_with(
+        "gfs-it-put-file-run-as",
+        &["--user", "0:0", "-e", "GFS_RUN_AS=1000:1000"],
+    );
+    container.sh("mkdir -p /data && chown 1000:1000 /data");
+    let compute = DockerCompute::new().expect("docker client");
+    let exec_uid = |user: Option<&'static str>| {
+        let compute = &compute;
+        let id = container.id();
+        async move {
+            let output = compute.exec(&id, "id -u", user).await.expect("exec");
+            output.stdout.trim().to_string()
+        }
+    };
+
+    assert_eq!(exec_uid(None).await, "1000");
+    assert_eq!(exec_uid(Some("root")).await, "0");
+    assert_eq!(exec_uid(Some("0")).await, "0");
+
+    compute
+        .put_file(
+            &container.id(),
+            Path::new("/data/.guepard_extensions"),
+            "installed.json",
+            b"{}",
+        )
+        .await
+        .expect("put");
+
+    assert_eq!(
+        container.sh("stat -c %u:%g /data/.guepard_extensions /data/.guepard_extensions/*"),
+        "1000:1000\n1000:1000"
     );
 }
