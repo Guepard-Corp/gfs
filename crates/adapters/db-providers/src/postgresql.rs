@@ -264,6 +264,8 @@ fn sidecar_definition(image: String, password: &str, data_dir: &str) -> ComputeD
     }
 }
 
+pub const MANAGEMENT_SEARCH_PATH_PIN: &str = r#"PGOPTIONS="-c search_path=pg_catalog,pg_temp""#;
+
 impl PostgresqlProvider {
     /// Single-line `psql -c` for k8s exec (stdin=false); heredocs hang there.
     fn psql_inline_instance_command(
@@ -277,13 +279,23 @@ impl PostgresqlProvider {
         ))
     }
 
-    /// Wrap a built management command so its `psql` session runs with `search_path`
-    /// pinned to `pg_catalog, pg_temp`. A client role holds `CREATE` on `public`, so
-    /// an unqualified name a privileged statement resolves could otherwise be
-    /// shadowed by a client-created object in `public` (CVE-2018-1058). Customer
-    /// `/query` never goes through this — it keeps the default `search_path`.
-    fn pin_mgmt_search_path(command: String) -> String {
-        format!(r#"PGOPTIONS="-c search_path=pg_catalog,pg_temp" {command}"#)
+    fn management_sql_command(&self, sql: &str) -> std::result::Result<String, ProviderError> {
+        const DELIM: &str = "GFS_SQL_EOF";
+        let body = gfs_domain::utils::shell::sql_heredoc_body(DELIM, sql)?;
+        Ok(Self::pinned_instance_psql(&format!(r#"-c "{body}""#)))
+    }
+
+    fn management_stdin_command(sql: String) -> StdinCommand {
+        StdinCommand {
+            command: Self::pinned_instance_psql("-f -"),
+            stdin: sql,
+        }
+    }
+
+    fn pinned_instance_psql(sql_source: &str) -> String {
+        format!(
+            r#"{MANAGEMENT_SEARCH_PATH_PIN} PGPASSWORD="${{POSTGRES_PASSWORD:-postgres}}" psql -h 127.0.0.1 -U "${{POSTGRES_USER:-postgres}}" -d "${{POSTGRES_DB:-postgres}}" -v ON_ERROR_STOP=1 {sql_source}"#
+        )
     }
 
     fn psql_stdin_instance_command(database: Option<&str>) -> String {
@@ -294,13 +306,6 @@ impl PostgresqlProvider {
         format!(
             r#"PGPASSWORD="${{POSTGRES_PASSWORD:-postgres}}" psql -h 127.0.0.1 -U "${{POSTGRES_USER:-postgres}}" -d {db} -v ON_ERROR_STOP=1 -f -"#
         )
-    }
-
-    fn managed_sql_on_stdin(sql: String) -> StdinCommand {
-        StdinCommand {
-            command: Self::pin_mgmt_search_path(Self::psql_stdin_instance_command(None)),
-            stdin: sql,
-        }
     }
 }
 
@@ -522,7 +527,7 @@ impl DatabaseProvider for PostgresqlProvider {
             ));
         }
         // Wrap in a transaction so create+grants are atomic (fixes v2 partial-state).
-        Ok(Self::managed_sql_on_stdin(format!(
+        Ok(Self::management_stdin_command(format!(
             "BEGIN;\n{sql}\nCOMMIT;"
         )))
     }
@@ -533,7 +538,7 @@ impl DatabaseProvider for PostgresqlProvider {
         password: &str,
     ) -> std::result::Result<StdinCommand, ProviderError> {
         let ident = pg_quote_ident(username)?;
-        Ok(Self::managed_sql_on_stdin(format!(
+        Ok(Self::management_stdin_command(format!(
             "ALTER ROLE {ident} WITH PASSWORD '{}';",
             sql_lit(&password_verifier(password))
         )))
@@ -559,12 +564,11 @@ impl DatabaseProvider for PostgresqlProvider {
             Some(role) => pg_quote_ident(role)?,
             None => "CURRENT_USER".to_string(),
         };
-        Ok(Self::pin_mgmt_search_path(self.query_in_instance_command(
+        self.management_sql_command(
             &format!(
                 "BEGIN;\nREASSIGN OWNED BY {ident} TO {reassign_target};\nDROP OWNED BY {ident};\nDROP ROLE {ident};\nCOMMIT;"
             ),
-            None,
-        )?))
+        )
     }
 
     fn quarantine_role_command(
@@ -583,7 +587,7 @@ impl DatabaseProvider for PostgresqlProvider {
         // we do not enumerate databases. Transactional so a half-applied
         // neutralization can never leave the role able to log in with its snapshot
         // password.
-        Ok(Self::managed_sql_on_stdin(format!(
+        Ok(Self::management_stdin_command(format!(
             "BEGIN;\nALTER ROLE {ident} NOLOGIN;\nALTER ROLE {ident} WITH PASSWORD '{}';\nCOMMIT;",
             sql_lit(&password_verifier(new_password))
         )))
@@ -646,10 +650,7 @@ impl DatabaseProvider for PostgresqlProvider {
 
     fn disable_login_command(&self, username: &str) -> std::result::Result<String, ProviderError> {
         let ident = pg_quote_ident(username)?;
-        Ok(Self::pin_mgmt_search_path(self.query_in_instance_command(
-            &format!("ALTER ROLE {ident} WITH NOLOGIN;"),
-            None,
-        )?))
+        self.management_sql_command(&format!("ALTER ROLE {ident} WITH NOLOGIN;"))
     }
 
     fn apply_preset_command(
@@ -669,13 +670,10 @@ impl DatabaseProvider for PostgresqlProvider {
         // membership. All in one transaction.
         let ensure = pg_preset_groups_ensure_sql(owner.as_deref())?;
         let membership = pg_preset_membership_sql(&ident, preset)?;
-        Ok(Self::pin_mgmt_search_path(self.query_in_instance_command(
-            &format!(
-                "BEGIN;\n{ensure}{membership}\nCOMMENT ON ROLE {ident} IS 'gfs-preset:{}';\nCOMMIT;",
-                preset.as_str()
-            ),
-            None,
-        )?))
+        self.management_sql_command(&format!(
+            "BEGIN;\n{ensure}{membership}\nCOMMENT ON ROLE {ident} IS 'gfs-preset:{}';\nCOMMIT;",
+            preset.as_str()
+        ))
     }
 
     fn bootstrap_deploy_env_command(
@@ -705,7 +703,7 @@ impl DatabaseProvider for PostgresqlProvider {
              COMMIT;",
             pw = sql_lit(&password_verifier(&spec.owner_password)),
         );
-        let bootstrap = Self::managed_sql_on_stdin(sql);
+        let bootstrap = Self::management_stdin_command(sql);
         // Confine the management superuser (`${POSTGRES_USER}`) to the container's
         // loopback exec seam. It is the platform's management root and is never
         // handed to a client, so even a leaked credential must not reach the
@@ -738,10 +736,7 @@ impl DatabaseProvider for PostgresqlProvider {
         )?;
         // Transactional so a multi-statement grant (+ optional default-privileges
         // line) is atomic — no partial grant on failure (fixes v2 gap).
-        Ok(Self::pin_mgmt_search_path(self.query_in_instance_command(
-            &format!("BEGIN;\n{stmts}\nCOMMIT;"),
-            None,
-        )?))
+        self.management_sql_command(&format!("BEGIN;\n{stmts}\nCOMMIT;"))
     }
 
     fn revoke_command(&self, spec: &RevokeSpec) -> std::result::Result<String, ProviderError> {
@@ -754,10 +749,7 @@ impl DatabaseProvider for PostgresqlProvider {
             spec.cascade,
             None,
         )?;
-        Ok(Self::pin_mgmt_search_path(self.query_in_instance_command(
-            &format!("BEGIN;\n{stmts}\nCOMMIT;"),
-            None,
-        )?))
+        self.management_sql_command(&format!("BEGIN;\n{stmts}\nCOMMIT;"))
     }
 
     fn list_privileges_command(&self, role: &str) -> std::result::Result<String, ProviderError> {
@@ -3735,19 +3727,15 @@ mod tests {
         );
 
         // A management-pinned session reports its locked-down search_path.
-        let show_pinned = PostgresqlProvider::pin_mgmt_search_path(
-            provider
-                .query_in_instance_command("SHOW search_path;", None)
-                .unwrap(),
-        );
+        let show_pinned = provider
+            .management_sql_command("SHOW search_path;")
+            .unwrap();
         let show_pinned_out = exec_shell(&cn, &show_pinned);
 
         // Unqualified resolution of the planted object across both paths.
         let sel = "SELECT evil();";
         let customer = provider.query_in_instance_command(sel, None).unwrap();
-        let mgmt = PostgresqlProvider::pin_mgmt_search_path(
-            provider.query_in_instance_command(sel, None).unwrap(),
-        );
+        let mgmt = provider.management_sql_command(sel).unwrap();
         let customer_out = exec_shell(&cn, &customer);
         let mgmt_out = exec_shell(&cn, &mgmt);
 
