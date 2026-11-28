@@ -33,13 +33,22 @@ def inside(spans, offset):
     return any(start <= offset < end for start, end in spans)
 
 
+def unquoted_semicolon(text, start):
+    quoted = False
+    for offset in range(start, len(text)):
+        if text[offset] == "'":
+            quoted = not quoted
+        elif text[offset] == ";" and not quoted:
+            return offset
+    raise ValueError(f"unterminated statement at {start}")
+
+
 def top_level_statements(text, spans, prefixes):
     statements = []
     for match in re.finditer(r"^(" + "|".join(re.escape(p) for p in prefixes) + r")", text, re.MULTILINE):
         if inside(spans, match.start()):
             continue
-        end = text.index(";", match.start()) + 1
-        statements.append(text[match.start():end])
+        statements.append(text[match.start():unquoted_semicolon(text, match.start()) + 1])
     return statements
 
 

@@ -1665,7 +1665,7 @@ SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
                                             overflowed = gfs.cached_predicate.overflowed OR p_overflowed;
 $$;
 
-COMMENT ON FUNCTION gfs.take_token() IS 'Token-bucket gate for source contact;
+COMMENT ON FUNCTION gfs.take_token() IS 'Token-bucket gate for source contact; returns seconds to wait';
 
 COMMENT ON FUNCTION gfs.calibrate(int) IS
   'Probe the source (network throughput, scan rate, latency) and set the cost weights accordingly';
@@ -1676,7 +1676,7 @@ COMMENT ON FUNCTION gfs.source_mark() IS
   'One light round trip: source WAL position + row-activity totals, from a single snapshot (#131 watermark probe)';
 
 COMMENT ON FUNCTION gfs.note_copy(regclass) IS
-  'Stamp one copy event with where the source was (best-effort;
+  'Stamp one copy event with where the source was (best-effort; frozen clones share the freeze mark)';
 
 COMMENT ON FUNCTION gfs.clone_moments() IS
   'Does this clone mix source moments? Local-only verdict over the copy watermarks (frozen = single moment by construction)';
@@ -1692,9 +1692,9 @@ COMMENT ON FUNCTION gfs.capture_source_baseline() IS 'Record the source WAL posi
 COMMENT ON FUNCTION gfs.source_changed() IS 'TRUE if the source was written to since clone time (FALSE is a guarantee it was not)';
 
 COMMENT ON FUNCTION gfs.source_drift() IS
-  'What changed on the source since clone time (empty = untouched);
+  'What changed on the source since clone time (empty = untouched); kinds: data, schema, unfederatable, unattributed';
 
-COMMENT ON FUNCTION gfs.refresh_drift_state() IS 'Recompute the per-table stale verdict the hook reads;
+COMMENT ON FUNCTION gfs.refresh_drift_state() IS 'Recompute the per-table stale verdict the hook reads; returns how many tables are stale';
 
 COMMENT ON FUNCTION gfs.adopt_source_tables() IS 'Adopt new partitions / INHERITS children of an already cloned parent, registered lazily';
 
@@ -1702,7 +1702,7 @@ COMMENT ON FUNCTION gfs.refresh_clone_matviews() IS 'Recompute local matviews fr
 
 COMMENT ON FUNCTION gfs.resync_table(regclass, boolean) IS 'Reset one table to never-fetched and re-anchor its baseline (the autopull unit of work)';
 
-COMMENT ON FUNCTION gfs.pull(boolean) IS 'Reset stale tables to "never fetched" so the lazy path refetches them;
+COMMENT ON FUNCTION gfs.pull(boolean) IS 'Reset stale tables to "never fetched" so the lazy path refetches them; skips tables with local writes';
 
 COMMENT ON FUNCTION gfs.resync_enums() IS
   'Add enum labels the source has gained since clone time (never removes), so fetched rows using them are representable';
@@ -1716,9 +1716,9 @@ COMMENT ON FUNCTION gfs.verify_source_rows(regclass) IS
 COMMENT ON FUNCTION gfs.source_columns(text, text) IS 'Current columns of a table on the source';
 
 COMMENT ON FUNCTION gfs.repair_schema(regclass) IS
-  'Re-import one table''s definition from the source;
+  'Re-import one table''s definition from the source; additive changes are applied, destructive ones reported as conflicts';
 
-COMMENT ON COLUMN gfs.cached_predicate.pred IS 'Typed predicate terms as canonical JSON (columns by attnum, pg_catalog operators, constants), never SQL;
+COMMENT ON COLUMN gfs.cached_predicate.pred IS 'Typed predicate terms as canonical JSON (columns by attnum, pg_catalog operators, constants), never SQL; rendered with quote_literal by gfs.check_predicate and the copy worker';
 
 COMMENT ON FUNCTION gfs.note_tombstone() IS 'AFTER DELETE trigger: record the deleted row PK so hydration never resurrects it';
 
@@ -1726,7 +1726,7 @@ COMMENT ON FUNCTION gfs.register_clone(regclass, text, text) IS
   'Register <local> as a copy-on-read clone of foreign relation <source_ref>';
 
 COMMENT ON FUNCTION gfs.warm(regclass, boolean, text) IS
-  'Fully materialize + own a clone table (served local thereafter, no source contact);
+  'Fully materialize + own a clone table (served local thereafter, no source contact); extra args are freeze-internal';
 
 COMMENT ON FUNCTION gfs.freeze_prepare() IS
   'Freeze phase A (own transaction): fresh verdicts, enum labels, shape repairs, copy-size estimate';
