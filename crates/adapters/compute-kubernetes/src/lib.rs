@@ -19,6 +19,10 @@ use gfs_domain::ports::compute::{
     InstanceConnectionInfo, InstanceId, InstanceState, InstanceStatus, LogEntry, LogStream,
     LogsOptions, NodeAllocation, PortMapping, Result, RuntimeDescriptor, StartOptions,
 };
+use gfs_domain::utils::pgpass::{
+    MANAGEMENT_PGPASS_DIR, MANAGEMENT_PGPASS_FILE, MANAGEMENT_PGPASS_PATH, PGPASSFILE_ENV,
+    POSTGRES_PASSWORD_ENV, pgpass_line,
+};
 use k8s_openapi::api::apps::v1::StatefulSet;
 use k8s_openapi::api::core::v1::{
     Container, EnvVarSource, Event, KeyToPath, PersistentVolumeClaim, PersistentVolumeClaimSpec,
@@ -129,6 +133,32 @@ fn tls_secret_volume(secret_name: &str) -> (Volume, VolumeMount) {
     let mount = VolumeMount {
         name: TLS_VOLUME.to_string(),
         mount_path: TLS_MOUNT_PATH.to_string(),
+        read_only: Some(true),
+        ..Default::default()
+    };
+    (volume, mount)
+}
+
+const PGPASS_VOLUME: &str = "gfs-pgpass";
+
+fn pgpass_secret_volume(instance: &str) -> (Volume, VolumeMount) {
+    let volume = Volume {
+        name: PGPASS_VOLUME.to_string(),
+        secret: Some(SecretVolumeSource {
+            secret_name: Some(credentials_secret_name(instance)),
+            items: Some(vec![KeyToPath {
+                key: MANAGEMENT_PGPASS_FILE.to_string(),
+                path: MANAGEMENT_PGPASS_FILE.to_string(),
+                mode: Some(0o400),
+            }]),
+            default_mode: Some(0o400),
+            optional: Some(true),
+        }),
+        ..Default::default()
+    };
+    let mount = VolumeMount {
+        name: PGPASS_VOLUME.to_string(),
+        mount_path: MANAGEMENT_PGPASS_DIR.to_string(),
         read_only: Some(true),
         ..Default::default()
     };
@@ -793,10 +823,20 @@ fn credentials_secret_manifest(
     // Populate `data` directly (not the write-only `stringData`): server-side
     // apply then owns the exact field the read path consumes, with no
     // server-side conversion in between.
-    let data: BTreeMap<String, k8s_openapi::ByteString> = values
+    let mut data: BTreeMap<String, k8s_openapi::ByteString> = values
         .iter()
+        .filter(|(k, _)| k.as_str() != MANAGEMENT_PGPASS_FILE)
         .map(|(k, v)| (k.clone(), k8s_openapi::ByteString(v.clone().into_bytes())))
         .collect();
+    if let Some(line) = values
+        .get(POSTGRES_PASSWORD_ENV)
+        .and_then(|password| pgpass_line(password))
+    {
+        data.insert(
+            MANAGEMENT_PGPASS_FILE.to_string(),
+            k8s_openapi::ByteString(line.into_bytes()),
+        );
+    }
     Secret {
         metadata: ObjectMeta {
             name: Some(credentials_secret_name(instance)),
@@ -859,12 +899,13 @@ fn task_env_and_secret(
     (env, secret)
 }
 
-/// Decode the UTF-8 entries of a credentials Secret.
+/// Decode the UTF-8 credential entries of a credentials Secret.
 fn decode_secret_values(secret: Secret) -> BTreeMap<String, String> {
     secret
         .data
         .unwrap_or_default()
         .into_iter()
+        .filter(|(k, _)| k != MANAGEMENT_PGPASS_FILE)
         .filter_map(|(k, v)| String::from_utf8(v.0).ok().map(|s| (k, s)))
         .collect()
 }
@@ -999,7 +1040,7 @@ impl KubernetesCompute {
         let svc_name = Self::svc_name(instance);
         let pvc_name = Self::pvc_name_for(instance, def);
 
-        let env = container_env_for(instance, def);
+        let mut env = container_env_for(instance, def);
 
         let container_ports: Vec<k8s_openapi::api::core::v1::ContainerPort> = def
             .ports
@@ -1074,6 +1115,14 @@ impl KubernetesCompute {
             });
             args.push("-c".to_string());
             args.push("hba_file=/gfs-hba/pg_hba.conf".to_string());
+            let (volume, mount) = pgpass_secret_volume(instance);
+            volumes.push(volume);
+            mounts.push(mount);
+            env.push(k8s_openapi::api::core::v1::EnvVar {
+                name: PGPASSFILE_ENV.to_string(),
+                value: Some(MANAGEMENT_PGPASS_PATH.to_string()),
+                ..Default::default()
+            });
             if let Some(secret_name) = tls_secret {
                 let (volume, mount) = tls_secret_volume(secret_name);
                 volumes.push(volume);
@@ -3242,6 +3291,157 @@ mod tests {
             .unwrap_or_default()
             .iter()
             .find(|m| m.name == TLS_VOLUME)
+    }
+
+    fn pgpass_mount_of(container: &Container) -> Option<&VolumeMount> {
+        container
+            .volume_mounts
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .find(|m| m.name == PGPASS_VOLUME)
+    }
+
+    #[test]
+    fn the_management_password_file_is_mounted_read_only_from_the_credentials_secret() {
+        let pod = pod_spec_with_tls("guepard/gfs-postgres:17", None);
+
+        let mount = pgpass_mount_of(&pod.containers[0]).expect("pgpass mount");
+        assert_eq!(mount.mount_path, "/run/guepard/pg");
+        assert_eq!(mount.read_only, Some(true));
+        assert_eq!(
+            mount.sub_path, None,
+            "a subPath mount never sees a rotation"
+        );
+
+        let volume = pod
+            .volumes
+            .unwrap()
+            .into_iter()
+            .find(|v| v.name == PGPASS_VOLUME)
+            .expect("pgpass volume");
+        let secret = volume.secret.expect("secret volume");
+        assert_eq!(secret.secret_name.as_deref(), Some("gfs-pg-1-credentials"));
+        assert_eq!(secret.default_mode, Some(0o400));
+        assert_eq!(
+            secret.optional,
+            Some(true),
+            "an instance deployed before the key existed must still schedule"
+        );
+        let items: Vec<(String, String, Option<i32>)> = secret
+            .items
+            .unwrap()
+            .into_iter()
+            .map(|i| (i.key, i.path, i.mode))
+            .collect();
+        assert_eq!(
+            items,
+            vec![("pgpass".into(), "pgpass".into(), Some(0o400))],
+            "only the pgpass key is projected, at /run/guepard/pg/pgpass, owner-read only"
+        );
+    }
+
+    #[test]
+    fn the_database_container_reads_the_password_file_through_pgpassfile() {
+        let pod = pod_spec_with_tls("guepard/gfs-postgres:17", None);
+
+        let env = pod.containers[0].env.clone().unwrap();
+        let pgpassfile = env
+            .iter()
+            .find(|e| e.name == "PGPASSFILE")
+            .expect("PGPASSFILE");
+        assert_eq!(pgpassfile.value.as_deref(), Some("/run/guepard/pg/pgpass"));
+        assert!(
+            env.iter()
+                .filter(|e| e.name.contains("PASSWORD"))
+                .all(|e| e.value.is_none()),
+            "the password itself is never a literal env value"
+        );
+    }
+
+    #[test]
+    fn the_password_file_reaches_only_the_server_not_the_hba_seal_init_container() {
+        let pod = pod_spec_with_tls("guepard/gfs-postgres:17", None);
+
+        let init_containers = pod.init_containers.unwrap();
+        assert!(!init_containers.is_empty());
+        assert!(
+            init_containers.iter().all(|c| pgpass_mount_of(c).is_none()),
+            "the init container only writes pg_hba.conf"
+        );
+        assert!(
+            init_containers.iter().all(|c| c.env.is_none()),
+            "the init container gets no credential env"
+        );
+    }
+
+    #[test]
+    fn a_non_postgres_image_mounts_no_password_file() {
+        let pod = pod_spec_with_tls("mysql:8", None);
+
+        assert!(pgpass_mount_of(&pod.containers[0]).is_none());
+        assert!(pod.volumes.unwrap().iter().all(|v| v.name != PGPASS_VOLUME));
+        assert!(
+            pod.containers[0]
+                .env
+                .clone()
+                .unwrap_or_default()
+                .iter()
+                .all(|e| e.name != "PGPASSFILE")
+        );
+    }
+
+    fn secret_entry(secret: &Secret, key: &str) -> Option<String> {
+        secret
+            .data
+            .as_ref()
+            .and_then(|data| data.get(key))
+            .map(|value| String::from_utf8(value.0.clone()).unwrap())
+    }
+
+    #[test]
+    fn the_credentials_secret_carries_a_pgpass_key_escaped_for_libpq() {
+        let values = BTreeMap::from([("POSTGRES_PASSWORD".to_string(), r"a:b\c".to_string())]);
+        let secret = credentials_secret_manifest("gfs", "gfs-pg-1", &values);
+
+        assert_eq!(
+            secret_entry(&secret, "pgpass").as_deref(),
+            Some("*:*:*:*:a\\:b\\\\c\n")
+        );
+        assert_eq!(
+            secret_entry(&secret, "POSTGRES_PASSWORD").as_deref(),
+            Some(r"a:b\c")
+        );
+    }
+
+    #[test]
+    fn adopting_a_secret_rewrites_pgpass_from_the_password_not_from_a_stale_copy() {
+        let adopted = BTreeMap::from([
+            ("POSTGRES_PASSWORD".to_string(), "rotated".to_string()),
+            ("pgpass".to_string(), "*:*:*:*:stale\n".to_string()),
+        ]);
+        let secret = credentials_secret_manifest("gfs", "gfs-pg-2", &adopted);
+
+        assert_eq!(
+            secret_entry(&secret, "pgpass").as_deref(),
+            Some("*:*:*:*:rotated\n")
+        );
+    }
+
+    #[test]
+    fn a_secret_without_a_postgres_password_has_no_pgpass_key() {
+        let values = BTreeMap::from([("MYSQL_ROOT_PASSWORD".to_string(), "pw".to_string())]);
+        let secret = credentials_secret_manifest("gfs", "gfs-my-1", &values);
+
+        assert_eq!(secret_entry(&secret, "pgpass"), None);
+    }
+
+    #[test]
+    fn the_pgpass_key_is_not_read_back_as_a_deploy_credential() {
+        let values = BTreeMap::from([("POSTGRES_PASSWORD".to_string(), "pw".to_string())]);
+        let secret = credentials_secret_manifest("gfs", "gfs-pg-1", &values);
+
+        assert_eq!(decode_secret_values(secret), values);
     }
 
     #[test]

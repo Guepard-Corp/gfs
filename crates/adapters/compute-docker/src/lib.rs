@@ -24,6 +24,10 @@ use gfs_domain::ports::compute::{
     InstanceConnectionInfo, InstanceId, InstanceState, InstanceStatus, LogEntry, LogStream,
     LogsOptions, Result, RuntimeDescriptor, StartOptions,
 };
+use gfs_domain::utils::pgpass::{
+    MANAGEMENT_PGPASS_DIR, MANAGEMENT_PGPASS_FILE, MANAGEMENT_PGPASS_PATH, PGPASSFILE_ENV,
+    POSTGRES_PASSWORD_ENV, pgpass_line,
+};
 use tracing::instrument;
 
 use crate::error::{classify, classify_with_mount_path};
@@ -159,6 +163,78 @@ fn container_user(
 fn is_root_user(user: &str) -> bool {
     let uid = user.split(':').next().unwrap_or(user).trim();
     uid == "0" || uid.eq_ignore_ascii_case("root")
+}
+
+const INSTANCE_RUN_DIR: &str = "gfs-run";
+const PGPASS_HOST_DIR: &str = "pg";
+
+fn is_postgres_image(image: &str) -> bool {
+    image.to_ascii_lowercase().contains("postgres")
+}
+
+fn management_password(env: &[gfs_domain::ports::compute::EnvVar]) -> Option<&str> {
+    env.iter()
+        .find(|var| var.name == POSTGRES_PASSWORD_ENV)
+        .and_then(|var| var.default.as_deref())
+}
+
+fn instance_run_dir(host_data_dir: Option<&Path>) -> Result<PathBuf> {
+    let host_data_dir = host_data_dir.ok_or_else(|| {
+        ComputeError::Internal(
+            "a PostgreSQL database needs a host data directory: its management password file \
+             is kept beside it"
+                .to_string(),
+        )
+    })?;
+    let data_dir = resolve_host_bind_path(host_data_dir)?;
+    data_dir
+        .parent()
+        .map(|workspace| workspace.join(INSTANCE_RUN_DIR))
+        .ok_or_else(|| {
+            ComputeError::Internal(
+                "the host data directory has no parent to hold the management password file"
+                    .to_string(),
+            )
+        })
+}
+
+fn create_private_dir(dir: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+fn replace_owner_read_only_file(path: &Path, content: &[u8]) -> std::io::Result<()> {
+    let staging = path.with_extension("staging");
+    match std::fs::remove_file(&staging) {
+        Ok(()) => {}
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o400);
+    }
+    let mut file = options.open(&staging)?;
+    file.write_all(content)?;
+    file.sync_all()?;
+    std::fs::rename(&staging, path)
+}
+
+fn write_management_password_file(run_dir: &Path, password: Option<&str>) -> Result<PathBuf> {
+    let password_dir = run_dir.join(PGPASS_HOST_DIR);
+    create_private_dir(&password_dir).map_err(ComputeError::Io)?;
+    let line = password.and_then(pgpass_line).unwrap_or_default();
+    replace_owner_read_only_file(&password_dir.join(MANAGEMENT_PGPASS_FILE), line.as_bytes())
+        .map_err(ComputeError::Io)?;
+    Ok(password_dir)
 }
 
 fn pgdata_redirect(
@@ -359,6 +435,18 @@ impl DockerCompute {
             format!("{}:{}:Z,U", host_path, container_path)
         } else {
             format!("{}:{}", host_path, container_path)
+        }
+    }
+
+    fn format_read_only_bind_spec(
+        is_podman: bool,
+        host_path: &str,
+        container_path: &str,
+    ) -> String {
+        if is_podman {
+            format!("{}:{}:ro,Z,U", host_path, container_path)
+        } else {
+            format!("{}:{}:ro", host_path, container_path)
         }
     }
 
@@ -661,7 +749,7 @@ impl Compute for DockerCompute {
         let has_bind = definition.host_data_dir.is_some();
         let container_data_dir = definition.data_dir.to_string_lossy().into_owned();
 
-        let env: Vec<String> = definition
+        let mut env: Vec<String> = definition
             .env
             .iter()
             .map(|e| {
@@ -704,6 +792,17 @@ impl Compute for DockerCompute {
                 &host_path,
                 &container_data_dir,
             ));
+        }
+        if is_postgres_image(&definition.image) {
+            let run_dir = instance_run_dir(definition.host_data_dir.as_deref())?;
+            let password_dir =
+                write_management_password_file(&run_dir, management_password(&definition.env))?;
+            binds.push(Self::format_read_only_bind_spec(
+                is_podman,
+                &host_path_for_docker_bind(&password_dir),
+                MANAGEMENT_PGPASS_DIR,
+            ));
+            env.push(format!("{PGPASSFILE_ENV}={MANAGEMENT_PGPASS_PATH}"));
         }
 
         let host_config = bollard::service::HostConfig {
@@ -2121,5 +2220,130 @@ mod host_path_tests {
         let formatted = DockerCompute::format_connection_error(&err);
         assert!(formatted.contains("Original error"));
         assert!(formatted.contains("connection refused"));
+    }
+}
+
+#[cfg(test)]
+mod management_password_file_tests {
+    use std::path::Path;
+
+    use gfs_domain::ports::compute::{ComputeError, EnvVar};
+
+    use super::{
+        DockerCompute, instance_run_dir, is_postgres_image, management_password,
+        write_management_password_file,
+    };
+
+    fn env_var(name: &str, value: Option<&str>) -> EnvVar {
+        EnvVar {
+            name: name.to_string(),
+            default: value.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn the_run_directory_sits_beside_the_data_directory_not_inside_it() {
+        let workspace = tempfile::tempdir().unwrap();
+        let data_dir = workspace.path().join("data");
+        std::fs::create_dir(&data_dir).unwrap();
+
+        let run_dir = instance_run_dir(Some(&data_dir)).unwrap();
+
+        assert_eq!(
+            run_dir,
+            workspace.path().canonicalize().unwrap().join("gfs-run")
+        );
+        assert!(!run_dir.starts_with(data_dir.canonicalize().unwrap()));
+    }
+
+    #[test]
+    fn a_postgres_database_without_a_host_data_directory_is_refused() {
+        let error = instance_run_dir(None).unwrap_err();
+
+        assert!(matches!(error, ComputeError::Internal(_)));
+    }
+
+    #[test]
+    fn the_password_file_holds_the_escaped_password() {
+        let run_dir = tempfile::tempdir().unwrap();
+
+        let password_dir = write_management_password_file(run_dir.path(), Some(r"a:b\c")).unwrap();
+
+        assert_eq!(password_dir, run_dir.path().join("pg"));
+        assert_eq!(
+            std::fs::read_to_string(password_dir.join("pgpass")).unwrap(),
+            "*:*:*:*:a\\:b\\\\c\n"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_password_file_is_readable_by_its_owner_only() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let run_dir = tempfile::tempdir().unwrap();
+
+        let password_dir = write_management_password_file(run_dir.path(), Some("pw")).unwrap();
+
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&password_dir.join("pgpass")), 0o400);
+        assert_eq!(mode(&password_dir), 0o700);
+    }
+
+    #[test]
+    fn a_new_password_replaces_the_read_only_file() {
+        let run_dir = tempfile::tempdir().unwrap();
+        write_management_password_file(run_dir.path(), Some("first")).unwrap();
+
+        let password_dir = write_management_password_file(run_dir.path(), Some("second")).unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(password_dir.join("pgpass")).unwrap(),
+            "*:*:*:*:second\n"
+        );
+        assert_eq!(std::fs::read_dir(&password_dir).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn a_database_without_a_password_gets_an_empty_file() {
+        let run_dir = tempfile::tempdir().unwrap();
+
+        let password_dir = write_management_password_file(run_dir.path(), None).unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(password_dir.join("pgpass")).unwrap(),
+            ""
+        );
+    }
+
+    #[test]
+    fn the_management_password_is_the_postgres_password_of_the_definition() {
+        let env = [
+            env_var("POSTGRES_USER", Some("gfs_super")),
+            env_var("POSTGRES_PASSWORD", Some("pw")),
+        ];
+
+        assert_eq!(management_password(&env), Some("pw"));
+        assert_eq!(management_password(&env[..1]), None);
+    }
+
+    #[test]
+    fn only_postgres_images_get_the_password_file() {
+        assert!(is_postgres_image("gfs-postgres:17"));
+        assert!(is_postgres_image("ghcr.io/guepard/GFS-Postgres:16"));
+        assert!(!is_postgres_image("mysql:8"));
+        assert!(!is_postgres_image("clickhouse/clickhouse-server:24"));
+    }
+
+    #[test]
+    fn the_password_directory_is_bound_read_only() {
+        assert_eq!(
+            DockerCompute::format_read_only_bind_spec(false, "/host/pg", "/run/guepard/pg"),
+            "/host/pg:/run/guepard/pg:ro"
+        );
+        assert_eq!(
+            DockerCompute::format_read_only_bind_spec(true, "/host/pg", "/run/guepard/pg"),
+            "/host/pg:/run/guepard/pg:ro,Z,U"
+        );
     }
 }
