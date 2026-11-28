@@ -78,23 +78,23 @@ pub(crate) unsafe fn gfs_lookup_clone(relid: pg_sys::Oid) -> Option<CloneInfo> {
         "SELECT (SELECT pg_catalog.format('%I.%I', n.nspname, c.relname) FROM pg_catalog.pg_class c \
                   JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE c.oid = s.relid), \
                 s.source_ref, \
-                COALESCE((SELECT string_agg(quote_ident(attname), ', ' ORDER BY attnum) \
-                            FROM pg_attribute WHERE attrelid = s.relid AND attnum > 0 \
+                COALESCE((SELECT pg_catalog.string_agg(pg_catalog.quote_ident(attname), ', ' ORDER BY attnum) \
+                            FROM pg_catalog.pg_attribute WHERE attrelid = s.relid AND attnum > 0 \
                               AND NOT attisdropped AND attgenerated = ''), ''), \
                 s.chunk_kind, s.whole_cached::int::text, s.key_col, \
-                COALESCE((SELECT attnum FROM pg_attribute WHERE attrelid = s.relid \
+                COALESCE((SELECT attnum FROM pg_catalog.pg_attribute WHERE attrelid = s.relid \
                             AND attname = s.key_col), 0)::text, \
                 s.source_rows::text, s.row_bytes::text, s.access_count::text, \
                 x.net::text, x.source::text, x.negligible::text, x.ceiling::text, x.horizon::text, \
                 s.partial_rows::text, s.no_partial::int::text, \
                 x.partial_max_frac::text, x.promote_frac::text, x.max_partial_preds::text, \
-                COALESCE((SELECT t.typname FROM pg_attribute a JOIN pg_type t ON t.oid = a.atttypid \
+                COALESCE((SELECT t.typname FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_type t ON t.oid = a.atttypid \
                             WHERE a.attrelid = s.relid AND a.attname = s.key_col), ''), \
                 COALESCE((SELECT d.drifted FROM gfs.drift_state d WHERE d.relid = s.relid), false)::int::text, \
                 COALESCE((SELECT d.schema_drifted FROM gfs.drift_state d WHERE d.relid = s.relid), false)::int::text, \
                 COALESCE((SELECT m.frozen FROM gfs.clone_mode m LIMIT 1), false)::int::text \
            FROM gfs.clone_source s, gfs.cost x \
-          WHERE s.relid::oid = {} AND to_regclass(s.source_ref) IS NOT NULL",
+          WHERE s.relid::oid = {} AND pg_catalog.to_regclass(s.source_ref) IS NOT NULL",
         u32::from(relid)
     ))
     .unwrap();

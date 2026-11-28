@@ -88,7 +88,8 @@ COMMENT ON FUNCTION gfs.take_token() IS 'Token-bucket gate for source contact; r
 -- The hydrate-vs-federate flip then self-tunes to the real link + source speed.
 -- Run at clone time and periodically (load/throughput drift).
 CREATE FUNCTION gfs.calibrate(sample int DEFAULT 5000) RETURNS gfs.cost
-LANGUAGE plpgsql AS $$
+LANGUAGE plpgsql
+SET search_path = pg_catalog, pg_temp AS $$
 DECLARE fref text; tr bigint; b int; t0 timestamptz; t1 timestamptz;
         lat float8; net_s float8; src_s float8; pl float8; scanned bigint; r gfs.cost;
 BEGIN
@@ -174,7 +175,8 @@ CREATE TABLE gfs.clone_mode (
 INSERT INTO gfs.clone_mode DEFAULT VALUES;
 COMMENT ON TABLE gfs.clone_mode IS 'Frozen/detached switch (#132): true = sealed snapshot, the source is never contacted again';
 
-CREATE FUNCTION gfs.is_frozen() RETURNS boolean LANGUAGE sql STABLE AS $$
+CREATE FUNCTION gfs.is_frozen() RETURNS boolean LANGUAGE sql STABLE
+SET search_path = pg_catalog, pg_temp AS $$
     SELECT COALESCE((SELECT frozen FROM gfs.clone_mode LIMIT 1), false);
 $$;
 COMMENT ON FUNCTION gfs.is_frozen() IS 'TRUE when this clone is a frozen (detached) snapshot';
@@ -221,9 +223,10 @@ COMMENT ON TABLE gfs.copy_watermark IS
 -- ONE statement = one source snapshot (same discipline as gfs.source_probe, minus
 -- its expensive schema-digest aggregation -- this runs once per COPY EVENT).
 CREATE FUNCTION gfs.source_mark() RETURNS TABLE(lsn pg_lsn, w bigint, l bigint)
-LANGUAGE plpgsql AS $$
+LANGUAGE plpgsql
+SET search_path = pg_catalog, pg_temp AS $$
 BEGIN
-    RETURN QUERY SELECT t.lsn::pg_lsn, t.w, t.l FROM dblink('gfs_remote_srv', $q$
+    RETURN QUERY SELECT t.lsn::pg_lsn, t.w, t.l FROM gfs_ext.dblink('gfs_remote_srv', $q$
         SELECT (CASE WHEN pg_is_in_recovery() THEN pg_last_wal_replay_lsn()
                      ELSE pg_current_wal_lsn() END)::text,
                COALESCE(sum(n_tup_ins + n_tup_upd + n_tup_del), 0)::bigint,
@@ -244,7 +247,8 @@ COMMENT ON FUNCTION gfs.source_mark() IS
 -- Best-effort BY DESIGN: this is observation, and it must never fail a copy
 -- that already landed -- any error degrades to "no mark" (surfaced by
 -- clone_moments as an unknown-moment table, never as a false verdict).
-CREATE FUNCTION gfs.note_copy(p_relid regclass) RETURNS void LANGUAGE plpgsql AS $$
+CREATE FUNCTION gfs.note_copy(p_relid regclass) RETURNS void LANGUAGE plpgsql
+SET search_path = pg_catalog, pg_temp AS $$
 DECLARE mlsn pg_lsn; mw bigint; ml bigint; usable boolean; cw record; same boolean;
 BEGIN
     IF NOT COALESCE((SELECT watermarks FROM gfs.sync_policy LIMIT 1), true) THEN
@@ -319,7 +323,8 @@ CREATE FUNCTION gfs.clone_moments()
 RETURNS TABLE(state text, span_min pg_lsn, span_max pg_lsn, copied_tables int,
               torn_tables int, moment_count int, torn boolean,
               unmarked_tables int, diverged_stale int)
-LANGUAGE plpgsql STABLE AS $$
+LANGUAGE plpgsql STABLE
+SET search_path = pg_catalog, pg_temp AS $$
 DECLARE fl pg_lsn; marked int;
 BEGIN
     IF gfs.is_frozen() THEN
@@ -408,7 +413,8 @@ COMMENT ON VIEW gfs.source_map IS 'clone table -> its schema/table name on the s
 -- Column digest of ANY local relation (local table or foreign table). The SAME
 -- formula is evaluated on the source inside gfs.source_probe(), so the three
 -- digests are directly comparable.
-CREATE FUNCTION gfs.relation_fp(p_rel regclass) RETURNS text LANGUAGE sql STABLE AS $$
+CREATE FUNCTION gfs.relation_fp(p_rel regclass) RETURNS text LANGUAGE sql STABLE
+SET search_path = pg_catalog, pg_temp AS $$
     SELECT md5(string_agg(a.attname || ':' || format_type(a.atttypid, a.atttypmod)
                           || ':' || a.attnotnull::text, ',' ORDER BY a.attnum))
       FROM pg_attribute a
@@ -420,7 +426,8 @@ $$;
 -- table never carries constraints, so folding them in made every table look
 -- permanently mismatched. FOREIGN KEYS are excluded because the clone bootstrap
 -- drops them so lazy per-table fetching never trips referential integrity.
-CREATE FUNCTION gfs.relation_cons_fp(p_rel regclass) RETURNS text LANGUAGE sql STABLE AS $$
+CREATE FUNCTION gfs.relation_cons_fp(p_rel regclass) RETURNS text LANGUAGE sql STABLE
+SET search_path = pg_catalog, pg_temp AS $$
     SELECT md5(COALESCE((SELECT string_agg(pg_get_constraintdef(c.oid), ',' ORDER BY pg_get_constraintdef(c.oid))
                            FROM pg_constraint c
                           WHERE c.conrelid = p_rel AND c.contype IN ('c','u','p','x')), ''));
@@ -433,10 +440,11 @@ COMMENT ON FUNCTION gfs.relation_fp(regclass) IS 'Column digest of a relation (c
 -- (the source can move between them). dblink connects by FOREIGN SERVER NAME,
 -- reusing gfs_remote_srv + the PUBLIC mapping, so no credentials are duplicated
 -- and no superuser rights on the source are needed.
-CREATE FUNCTION gfs.source_probe() RETURNS jsonb LANGUAGE plpgsql AS $$
+CREATE FUNCTION gfs.source_probe() RETURNS jsonb LANGUAGE plpgsql
+SET search_path = pg_catalog, pg_temp AS $$
 DECLARE t text;
 BEGIN
-    SELECT probe INTO t FROM dblink('gfs_remote_srv', $q$
+    SELECT probe INTO t FROM gfs_ext.dblink('gfs_remote_srv', $q$
       SELECT json_build_object(
         'lsn', (CASE WHEN pg_is_in_recovery() THEN pg_last_wal_replay_lsn()
                      ELSE pg_current_wal_lsn() END)::text,
@@ -479,10 +487,11 @@ $$;
 COMMENT ON FUNCTION gfs.source_probe() IS 'One round trip: source WAL position, per-table counters and schema digests, from a single snapshot';
 
 -- Current source WAL position. The cheap signal, used by gfs.source_changed().
-CREATE FUNCTION gfs.source_lsn() RETURNS text LANGUAGE plpgsql AS $$
+CREATE FUNCTION gfs.source_lsn() RETURNS text LANGUAGE plpgsql
+SET search_path = pg_catalog, pg_temp AS $$
 DECLARE l text;
 BEGIN
-    SELECT lsn INTO l FROM dblink('gfs_remote_srv',
+    SELECT lsn INTO l FROM gfs_ext.dblink('gfs_remote_srv',
         'SELECT (CASE WHEN pg_is_in_recovery() THEN pg_last_wal_replay_lsn()
                       ELSE pg_current_wal_lsn() END)::text') AS t(lsn text);
     RETURN l;
@@ -491,7 +500,8 @@ $$;
 COMMENT ON FUNCTION gfs.source_lsn() IS 'Current WAL position of the source (cheap change signal)';
 
 -- Record where the source is now. Called once at clone time by the bootstrap.
-CREATE FUNCTION gfs.capture_source_baseline() RETURNS void LANGUAGE plpgsql AS $$
+CREATE FUNCTION gfs.capture_source_baseline() RETURNS void LANGUAGE plpgsql
+SET search_path = pg_catalog, pg_temp AS $$
 DECLARE p jsonb;
 BEGIN
     p := gfs.source_probe();
@@ -523,7 +533,8 @@ COMMENT ON FUNCTION gfs.capture_source_baseline() IS 'Record the source WAL posi
 -- Cheap yes/no: has the source moved at all? One tiny round trip. FALSE is a
 -- hard guarantee (the WAL position is unchanged, so nothing was written); NULL
 -- means we have no baseline to compare against.
-CREATE FUNCTION gfs.source_changed() RETURNS boolean LANGUAGE plpgsql AS $$
+CREATE FUNCTION gfs.source_changed() RETURNS boolean LANGUAGE plpgsql
+SET search_path = pg_catalog, pg_temp AS $$
 DECLARE base text;
 BEGIN
     SELECT lsn INTO base FROM gfs.source_baseline LIMIT 1;
@@ -545,7 +556,8 @@ COMMENT ON FUNCTION gfs.source_changed() IS 'TRUE if the source was written to s
 -- Returns no rows when the source is provably untouched.
 CREATE FUNCTION gfs.source_drift()
 RETURNS TABLE(kind text, src_table text, detail text)
-LANGUAGE plpgsql AS $$
+LANGUAGE plpgsql
+SET search_path = pg_catalog, pg_temp AS $$
 DECLARE base text; p jsonb; cur text; attributed int := 0; row_activity boolean;
 BEGIN
     -- #132: a frozen clone is detached; there is no source relationship to drift
@@ -779,7 +791,8 @@ COMMENT ON TABLE gfs.drift_notes IS 'Drift findings not attached to a registered
 -- Recompute the verdict from the source. One round trip (gfs.source_drift).
 -- 'unattributed' means the source moved but no table accounts for it, so EVERY
 -- materialized table is marked suspect: failing safe is the entire point.
-CREATE FUNCTION gfs.refresh_drift_state() RETURNS int LANGUAGE plpgsql AS $$
+CREATE FUNCTION gfs.refresh_drift_state() RETURNS int LANGUAGE plpgsql
+SET search_path = pg_catalog, pg_temp AS $$
 DECLARE n int; blanket boolean; r record;
 BEGIN
     -- #132: frozen = detached; the verdict is permanently "not stale" and no
@@ -877,7 +890,8 @@ COMMENT ON FUNCTION gfs.refresh_drift_state() IS 'Recompute the per-table stale 
 -- next read hydrates it from the source through the ordinary lazy path. Nothing
 -- is ever written to the source.
 CREATE FUNCTION gfs.adopt_source_tables()
-RETURNS TABLE(tbl text, detail text) LANGUAGE plpgsql AS $$
+RETURNS TABLE(tbl text, detail text) LANGUAGE plpgsql
+SET search_path = pg_catalog, pg_temp AS $$
 DECLARE
     r        record;
     col      record;
@@ -890,7 +904,7 @@ BEGIN
     p := gfs.source_probe();
 
     FOR r IN
-        SELECT * FROM dblink('gfs_remote_srv', $q$
+        SELECT * FROM gfs_ext.dblink('gfs_remote_srv', $q$
             SELECT n.nspname::text, c.relname::text, c.relispartition,
                    pn.nspname::text, pc.relname::text,
                    CASE WHEN c.relispartition
@@ -1002,7 +1016,8 @@ COMMENT ON FUNCTION gfs.adopt_source_tables() IS 'Adopt new partitions / INHERIT
 -- otherwise a nested matview would be recomputed from its parent's stale contents
 -- and stay one pull behind.
 CREATE FUNCTION gfs.refresh_clone_matviews()
-RETURNS TABLE(mv text, detail text) LANGUAGE plpgsql AS $$
+RETURNS TABLE(mv text, detail text) LANGUAGE plpgsql
+SET search_path = pg_catalog, pg_temp AS $$
 DECLARE r record;
 BEGIN
     FOR r IN
@@ -1054,7 +1069,8 @@ COMMENT ON FUNCTION gfs.refresh_clone_matviews() IS 'Recompute local matviews fr
 -- it is reported as a conflict for a human to resolve, like git refusing to
 -- clobber local changes.
 CREATE FUNCTION gfs.pull(force boolean DEFAULT false)
-RETURNS TABLE(action text, tbl text, detail text) LANGUAGE plpgsql AS $$
+RETURNS TABLE(action text, tbl text, detail text) LANGUAGE plpgsql
+SET search_path = pg_catalog, pg_temp AS $$
 DECLARE r record; seen text; skipped int := 0; res text; snap jsonb;
 BEGIN
     -- #132: a frozen clone has no source to sync; say so instead of probing.
@@ -1192,7 +1208,8 @@ $$;
 -- ACCESS EXCLUSIVE lock, which cannot be taken on a table the current query is
 -- already reading.
 CREATE FUNCTION gfs.resync_table(p_relid regclass, p_force boolean DEFAULT false)
-RETURNS boolean LANGUAGE plpgsql AS $$
+RETURNS boolean LANGUAGE plpgsql
+SET search_path = pg_catalog, pg_temp AS $$
 DECLARE p jsonb; m record;
 BEGIN
     IF gfs.is_frozen() THEN RETURN false; END IF;   -- #132: detached, never reset
@@ -1244,7 +1261,8 @@ COMMENT ON FUNCTION gfs.pull(boolean) IS 'Reset stale tables to "never fetched" 
 
 -- Does this table have local writes or tombstones? (mirrors relation_diverged in
 -- catalog.rs, which the hook uses; kept in SQL so gfs.pull can consult it too.)
-CREATE FUNCTION gfs.relation_diverged_sql(p_relid regclass) RETURNS boolean LANGUAGE sql STABLE AS $$
+CREATE FUNCTION gfs.relation_diverged_sql(p_relid regclass) RETURNS boolean LANGUAGE sql STABLE
+SET search_path = pg_catalog, pg_temp AS $$
     SELECT COALESCE((SELECT has_local_writes FROM gfs.clone_source WHERE relid = p_relid), false)
         OR EXISTS (SELECT 1 FROM gfs.tombstone WHERE relid = p_relid);
 $$;
@@ -1269,7 +1287,8 @@ $$;
 -- gfs.pull(), which only resets catalog state and never fetches rows, so the
 -- label is committed and usable well before the next read needs it.
 CREATE FUNCTION gfs.resync_enums()
-RETURNS TABLE(typ text, added text) LANGUAGE plpgsql AS $$
+RETURNS TABLE(typ text, added text) LANGUAGE plpgsql
+SET search_path = pg_catalog, pg_temp AS $$
 DECLARE r record; lbl record; prev text; have boolean;
 BEGIN
     FOR r IN
@@ -1281,7 +1300,7 @@ BEGIN
     LOOP
         prev := NULL;
         FOR lbl IN
-            SELECT * FROM dblink('gfs_remote_srv', format($q$
+            SELECT * FROM gfs_ext.dblink('gfs_remote_srv', format($q$
                 SELECT e.enumlabel::text
                   FROM pg_enum e
                   JOIN pg_type t ON t.oid = e.enumtypid
@@ -1341,7 +1360,8 @@ COMMENT ON FUNCTION gfs.resync_enums() IS
 --
 -- Returns one row per sequence it moved.
 CREATE FUNCTION gfs.resync_sequences()
-RETURNS TABLE(seq text, was bigint, now_at bigint) LANGUAGE plpgsql AS $$
+RETURNS TABLE(seq text, was bigint, now_at bigint) LANGUAGE plpgsql
+SET search_path = pg_catalog, pg_temp AS $$
 DECLARE r record; src record; local_last bigint; local_called boolean;
 BEGIN
     FOR r IN
@@ -1351,7 +1371,7 @@ BEGIN
          ORDER BY 1, 2
     LOOP
         BEGIN
-            SELECT * INTO src FROM dblink('gfs_remote_srv',
+            SELECT * INTO src FROM gfs_ext.dblink('gfs_remote_srv',
                 format('SELECT last_value, is_called FROM %s', r.fq))
               AS t(last_value bigint, is_called boolean);
         EXCEPTION WHEN others THEN
@@ -1384,7 +1404,8 @@ COMMENT ON FUNCTION gfs.resync_sequences() IS
 -- uses the fresh number instead of measuring again. Bounded by a timeout; on
 -- failure return -1 and let the caller keep its existing estimate.
 CREATE FUNCTION gfs.verify_source_rows(p_relid regclass) RETURNS bigint
-LANGUAGE plpgsql AS $$
+LANGUAGE plpgsql
+SET search_path = pg_catalog, pg_temp AS $$
 DECLARE src text; n bigint;
 BEGIN
     SELECT source_ref INTO src FROM gfs.clone_source WHERE relid = p_relid;
@@ -1414,9 +1435,10 @@ COMMENT ON FUNCTION gfs.verify_source_rows(regclass) IS
 
 -- The source table's current columns, straight from its catalog. One round trip.
 CREATE FUNCTION gfs.source_columns(p_schema text, p_table text)
-RETURNS TABLE(colname text, coltype text) LANGUAGE plpgsql AS $$
+RETURNS TABLE(colname text, coltype text) LANGUAGE plpgsql
+SET search_path = pg_catalog, pg_temp AS $$
 BEGIN
-    RETURN QUERY SELECT * FROM dblink('gfs_remote_srv', format($q$
+    RETURN QUERY SELECT * FROM gfs_ext.dblink('gfs_remote_srv', format($q$
         SELECT a.attname::text, format_type(a.atttypid, a.atttypmod)::text
           FROM pg_attribute a
           JOIN pg_class c ON c.oid = a.attrelid
@@ -1439,7 +1461,8 @@ COMMENT ON FUNCTION gfs.source_columns(text, text) IS 'Current columns of a tabl
 -- silently discard the user's work.
 --
 -- Returns 'repaired: ...' or 'conflict: ...'.
-CREATE FUNCTION gfs.repair_schema(p_relid regclass) RETURNS text LANGUAGE plpgsql AS $$
+CREATE FUNCTION gfs.repair_schema(p_relid regclass) RETURNS text LANGUAGE plpgsql
+SET search_path = pg_catalog, pg_temp AS $$
 DECLARE m record; added text[]; removed text[]; c record; ftname text;
 BEGIN
     SELECT * INTO m FROM gfs.source_map WHERE relid = p_relid;
@@ -1503,7 +1526,7 @@ BEGIN
     -- this clone diverged), which is a conflict for the user to resolve, not
     -- something to force -- so report it rather than dropping their rows.
     FOR c IN
-        SELECT d.def FROM dblink('gfs_remote_srv', format($q$
+        SELECT d.def FROM gfs_ext.dblink('gfs_remote_srv', format($q$
             SELECT pg_get_constraintdef(con.oid)
               FROM pg_constraint con
               JOIN pg_class cl ON cl.oid = con.conrelid
@@ -1617,7 +1640,8 @@ COMMENT ON TABLE gfs.clone_stats IS 'Copy-on-read observability per clone table'
 -- table into a minimal disjoint set (so coverage checks stay O(1) per query and
 -- elision works across spans). Integer key ranges only.
 CREATE FUNCTION gfs.claim_range(R regclass, p_lo bigint, p_hi bigint) RETURNS void
-LANGUAGE plpgsql AS $$
+LANGUAGE plpgsql
+SET search_path = pg_catalog, pg_temp AS $$
 DECLARE los bigint[]; his bigint[];
 BEGIN
     INSERT INTO gfs.cached(relid, lo, hi) VALUES (R, p_lo, p_hi);
@@ -1645,7 +1669,8 @@ END;
 $$;
 
 CREATE FUNCTION gfs.note_range(R regclass, p_lo bigint, p_hi bigint) RETURNS void
-LANGUAGE plpgsql AS $$
+LANGUAGE plpgsql
+SET search_path = pg_catalog, pg_temp AS $$
 BEGIN
     PERFORM gfs.claim_range(R, p_lo, p_hi);
     -- #131: every range/time chunk is a copy event; the min..max span over these
@@ -1655,7 +1680,8 @@ END;
 $$;
 
 CREATE FUNCTION gfs.register_clone(local regclass, source_ref text, key_col text DEFAULT 'id')
-RETURNS void LANGUAGE plpgsql AS $$
+RETURNS void LANGUAGE plpgsql
+SET search_path = pg_catalog, pg_temp AS $$
 DECLARE kind text := 'whole'; j json; srows bigint := 0; sbytes int := 100;
 BEGIN
     -- range-key strategy: integer keys hydrate key ranges; date/timestamp keys
@@ -1719,7 +1745,8 @@ COMMENT ON FUNCTION gfs.register_clone(regclass, text, text) IS
   'Register <local> as a copy-on-read clone of foreign relation <source_ref>';
 
 CREATE FUNCTION gfs.unregister_clone(local regclass)
-RETURNS void LANGUAGE sql AS $$
+RETURNS void LANGUAGE sql
+SET search_path = pg_catalog, pg_temp AS $$
     DELETE FROM gfs.clone_source WHERE relid = local;
 $$;
 
@@ -1731,7 +1758,8 @@ $$;
 -- transaction is already pinned, so an inheritance parent's FROM ONLY read
 -- comes from the freeze snapshot instead of a fresh per-call connection.
 CREATE FUNCTION gfs.warm(local regclass, p_freeze boolean DEFAULT false, p_conn text DEFAULT NULL)
-RETURNS bigint LANGUAGE plpgsql AS $$
+RETURNS bigint LANGUAGE plpgsql
+SET search_path = pg_catalog, pg_temp AS $$
 DECLARE src text; cols text; ov text; n bigint; old_srr text; srcfrom text; rqual text; cdef text; oc text; arb text;
 BEGIN
     IF gfs.is_frozen() AND NOT p_freeze THEN
@@ -1763,7 +1791,7 @@ BEGIN
           INTO cdef
           FROM pg_attribute
          WHERE attrelid = local AND attnum > 0 AND NOT attisdropped AND attgenerated = '';
-        srcfrom := format('dblink(%L, %L) AS s(%s)',
+        srcfrom := format('gfs_ext.dblink(%L, %L) AS s(%s)',
                           COALESCE(p_conn, 'gfs_remote_srv'),
                           format('SELECT %s FROM ONLY %s', cols, rqual), cdef);
     ELSE
@@ -1838,7 +1866,8 @@ COMMENT ON FUNCTION gfs.warm(regclass, boolean, text) IS
 -- is then refused or fails is exactly as harmless as a `gfs pull`.
 CREATE FUNCTION gfs.freeze_prepare()
 RETURNS TABLE(already_frozen boolean, n_copy int, n_skip int, n_conflict int, est_bytes bigint)
-LANGUAGE plpgsql AS $$
+LANGUAGE plpgsql
+SET search_path = pg_catalog, pg_temp AS $$
 DECLARE r record; res text; sized bigint := 0; matched boolean := false;
 BEGIN
     already_frozen := gfs.is_frozen();
@@ -1868,7 +1897,7 @@ BEGIN
     -- non-diverged ones -- no data transferred). Fallback when the probe fails:
     -- the clone-time row/byte estimates, which err large (see register_clone).
     BEGIN
-        FOR r IN SELECT * FROM dblink('gfs_remote_srv', $q$
+        FOR r IN SELECT * FROM gfs_ext.dblink('gfs_remote_srv', $q$
                     SELECT n.nspname::text, c.relname::text, pg_table_size(c.oid)::bigint
                       FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
                      WHERE c.relkind IN ('r','p')
@@ -1922,7 +1951,8 @@ COMMENT ON FUNCTION gfs.freeze_prepare() IS
 -- definition of a branch. The planner hook serves them locally once frozen.
 CREATE FUNCTION gfs.freeze_run()
 RETURNS TABLE(action text, tbl text, detail text)
-LANGUAGE plpgsql AS $$
+LANGUAGE plpgsql
+SET search_path = pg_catalog, pg_temp AS $$
 DECLARE r record; n bigint; src_lsn text; ftref text; copied int := 0; kept int := 0;
 BEGIN
     -- Visible in pg_stat_activity so tooling/tests can target the freeze backend.
@@ -1956,10 +1986,10 @@ BEGIN
     -- (5a) Pin the dblink snapshot and capture the freeze mark in ONE round
     -- trip: the first query of the remote REPEATABLE READ transaction both
     -- fixes its snapshot and returns the source's WAL position.
-    BEGIN PERFORM dblink_disconnect('gfs_freeze'); EXCEPTION WHEN others THEN NULL; END;
-    PERFORM dblink_connect('gfs_freeze', 'gfs_remote_srv');
-    PERFORM dblink_exec('gfs_freeze', 'BEGIN ISOLATION LEVEL REPEATABLE READ');
-    SELECT l INTO src_lsn FROM dblink('gfs_freeze', $q$
+    BEGIN PERFORM gfs_ext.dblink_disconnect('gfs_freeze'); EXCEPTION WHEN others THEN NULL; END;
+    PERFORM gfs_ext.dblink_connect('gfs_freeze', 'gfs_remote_srv');
+    PERFORM gfs_ext.dblink_exec('gfs_freeze', 'BEGIN ISOLATION LEVEL REPEATABLE READ');
+    SELECT l INTO src_lsn FROM gfs_ext.dblink('gfs_freeze', $q$
         SELECT (CASE WHEN pg_is_in_recovery() THEN pg_last_wal_replay_lsn()
                      ELSE pg_current_wal_lsn() END)::text
     $q$) AS t(l text);
@@ -2035,8 +2065,8 @@ BEGIN
 
     -- (10) Close the pinned source transaction. This is the LAST source contact
     -- this clone ever makes.
-    PERFORM dblink_exec('gfs_freeze', 'COMMIT');
-    PERFORM dblink_disconnect('gfs_freeze');
+    PERFORM gfs_ext.dblink_exec('gfs_freeze', 'COMMIT');
+    PERFORM gfs_ext.dblink_disconnect('gfs_freeze');
 
     action := 'frozen'; tbl := '(clone)';
     detail := format('%s table(s) copied from one instant, %s kept; source LSN %s',
@@ -2046,7 +2076,7 @@ EXCEPTION WHEN others THEN
     -- The transaction is aborting (everything above rolls back). Only the named
     -- dblink connection outlives a rollback; close it so the source is not left
     -- holding an idle REPEATABLE READ transaction until this session exits.
-    BEGIN PERFORM dblink_disconnect('gfs_freeze'); EXCEPTION WHEN others THEN NULL; END;
+    BEGIN PERFORM gfs_ext.dblink_disconnect('gfs_freeze'); EXCEPTION WHEN others THEN NULL; END;
     RAISE;
 END;
 $$;

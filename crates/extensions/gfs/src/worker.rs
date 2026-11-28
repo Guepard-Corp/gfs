@@ -162,6 +162,8 @@ unsafe fn try_drain_lock() -> bool {
     // with this setup transaction, persists for the worker's life).
     let to = CString::new("SET lock_timeout = '750ms'").unwrap();
     pg_sys::SPI_execute(to.as_ptr(), false, 0);
+    let path = CString::new("SET search_path = pg_catalog, pg_temp").unwrap();
+    pg_sys::SPI_execute(path.as_ptr(), false, 0);
     let q = CString::new(format!(
         "SELECT pg_try_advisory_lock({})::int::text",
         GFS_COPY_LOCK_KEY

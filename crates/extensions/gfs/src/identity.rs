@@ -76,8 +76,8 @@ pub(crate) unsafe fn as_table_owner(relid: pg_sys::Oid) -> Option<AsRole> {
            JOIN pg_catalog.pg_namespace n ON n.oid = e.extnamespace WHERE e.extname = 'dblink'",
     );
     let search_path = match dblink_schema {
-        Some(schema) => format!("pg_catalog, {schema}, pg_temp"),
-        None => PINNED_SEARCH_PATH.to_string(),
+        Some(schema) if schema != "public" => format!("pg_catalog, {schema}, public, pg_temp"),
+        _ => "pg_catalog, public, pg_temp".to_string(),
     };
     Some(AsRole::enter(owner, &search_path))
 }

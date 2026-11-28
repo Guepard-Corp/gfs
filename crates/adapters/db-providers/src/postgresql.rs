@@ -2376,7 +2376,8 @@ mod tests {
         // pushdown/batching knobs: use_remote_estimate + fetch_size).
         assert!(sql.contains(
             "OPTIONS (host 'rds.example.com', port '5432', dbname 'shop',\n           \
-             use_remote_estimate 'true', fetch_size '10000')"
+             use_remote_estimate 'true', fetch_size '10000',\n           \
+             options '-c search_path=pg_catalog,pg_temp')"
         ));
         assert!(sql.contains("OPTIONS (user 'reader', password 'p@ss')"));
         // Requested schemas become an array literal driving the per-schema import.
@@ -2734,6 +2735,83 @@ mod tests {
         assert!(
             body.contains("indisprimary"),
             "the key columns come from the primary key:\n{body}"
+        );
+    }
+
+    fn function_headers<'a>(sql: &'a str, marker: &str) -> Vec<(String, &'a str)> {
+        sql.split(marker)
+            .skip(1)
+            .map(|chunk| {
+                let name = chunk
+                    .split('(')
+                    .next()
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string();
+                let header = chunk.split(" AS $").next().unwrap_or_default();
+                (name, header)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn every_gfs_and_gfs_sync_function_pins_search_path() {
+        let headers: Vec<(String, &str)> = function_headers(GFS_SCHEMA_SQL, "CREATE FUNCTION gfs.")
+            .into_iter()
+            .chain(function_headers(
+                CLONE_BOOTSTRAP_TMPL,
+                "CREATE OR REPLACE FUNCTION gfs_sync.",
+            ))
+            .collect();
+        assert!(
+            headers.len() >= 43,
+            "expected every gfs and gfs_sync function, found {}",
+            headers.len()
+        );
+        for (name, header) in headers {
+            assert!(
+                header.contains("SET search_path = pg_catalog, pg_temp"),
+                "{name} must resolve names only in pg_catalog and pg_temp; a function without the pin runs a planted public shadow"
+            );
+        }
+    }
+
+    #[test]
+    fn dblink_is_called_schema_qualified_and_installed_in_gfs_ext() {
+        for (file, sql) in [
+            ("schema.sql", GFS_SCHEMA_SQL),
+            ("clone_bootstrap.sql", CLONE_BOOTSTRAP_TMPL),
+        ] {
+            for (offset, _) in sql.match_indices("dblink") {
+                let before = &sql[..offset];
+                let after = &sql[offset + "dblink".len()..];
+                let is_call = after.starts_with('(')
+                    || after.split('(').next().is_some_and(|rest| {
+                        rest.starts_with('_') && !rest.contains(char::is_whitespace)
+                    });
+                if is_call && !before.ends_with('_') {
+                    assert!(
+                        before.ends_with("gfs_ext."),
+                        "{file}: unqualified dblink call at byte {offset}; under the pinned path it resolves nowhere, and on public it can be shadowed"
+                    );
+                }
+            }
+        }
+        for ext in ["postgres_fdw", "dblink"] {
+            assert!(
+                CLONE_BOOTSTRAP_TMPL.contains(&format!(
+                    "CREATE EXTENSION IF NOT EXISTS {ext} SCHEMA gfs_ext;"
+                )),
+                "{ext} must be installed in gfs_ext"
+            );
+        }
+        assert!(
+            CLONE_BOOTSTRAP_TMPL.contains("CREATE EXTENSION IF NOT EXISTS %I SCHEMA %I"),
+            "mirrored extensions must name their schema: under the pinned path the default target is pg_catalog"
+        );
+        assert!(
+            CLONE_BOOTSTRAP_TMPL.contains("options '-c search_path=pg_catalog,pg_temp'"),
+            "the source session must deparse types under the same path as the clone"
         );
     }
 
