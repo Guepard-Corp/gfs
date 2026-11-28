@@ -654,13 +654,21 @@ pub(crate) fn bool_arg(value: bool) -> (pg_sys::Oid, pg_sys::Datum) {
 }
 
 pub(crate) unsafe fn execute_with_args(sql: &str, args: &[(pg_sys::Oid, pg_sys::Datum)]) {
+    execute_with_args_as(crate::identity::as_gfs_definer, sql, args);
+}
+
+unsafe fn execute_with_args_as(
+    enter: unsafe fn() -> Option<crate::identity::AsRole>,
+    sql: &str,
+    args: &[(pg_sys::Oid, pg_sys::Datum)],
+) {
     let Ok(query) = CString::new(sql) else {
         return;
     };
     if pg_sys::SPI_connect() != pg_sys::SPI_OK_CONNECT as i32 {
         return;
     }
-    let Some(as_definer) = crate::identity::as_gfs_definer() else {
+    let Some(as_role) = enter() else {
         pg_sys::SPI_finish();
         return;
     };
@@ -675,12 +683,13 @@ pub(crate) unsafe fn execute_with_args(sql: &str, args: &[(pg_sys::Oid, pg_sys::
         false,
         0,
     );
-    drop(as_definer);
+    drop(as_role);
     pg_sys::SPI_finish();
 }
 
 pub(crate) unsafe fn note_copy(relid: pg_sys::Oid) {
-    execute_with_args(
+    execute_with_args_as(
+        crate::identity::as_extension_owner,
         "SELECT gfs.note_copy($1::pg_catalog.regclass)",
         &[oid_arg(relid)],
     );

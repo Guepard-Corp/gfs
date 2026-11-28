@@ -45,7 +45,6 @@ CREATE SERVER gfs_remote_srv
 CREATE USER MAPPING FOR PUBLIC
   SERVER gfs_remote_srv
   OPTIONS (user '__RUSER__', password '__RPASS__');
-GRANT USAGE ON FOREIGN SERVER gfs_remote_srv TO gfs_definer;
 
 CREATE SCHEMA IF NOT EXISTS gfs_sync;
 
@@ -73,6 +72,9 @@ BEGIN
       SELECT e.extname, n.nspname FROM pg_extension e JOIN pg_namespace n ON n.oid = e.extnamespace
        WHERE e.extname <> 'plpgsql'
     $e$) AS r(extname text, nspname text)
+    WHERE r.extname IN ('btree_gin', 'btree_gist', 'citext', 'cube', 'dict_int', 'fuzzystrmatch', 'hstore',
+                        'intarray', 'isn', 'lo', 'ltree', 'pg_trgm', 'pgcrypto', 'seg', 'tablefunc', 'tcn',
+                        'tsm_system_rows', 'tsm_system_time', 'unaccent', 'uuid-ossp')
   LOOP
     BEGIN
       EXECUTE format('CREATE SCHEMA IF NOT EXISTS %I', ext.nspname);
@@ -213,6 +215,7 @@ BEGIN
       RAISE WARNING 'gfs: skipped table %.%: % (provision a local image that has the required extension, e.g. gfs clone --image <ref>)', p_sch, tb.relname, SQLERRM;
     END;
   END LOOP;
+  PERFORM gfs.hand_shadow_to_gfs_shadow(shadow);
 END
 $fn$;
 

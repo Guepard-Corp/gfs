@@ -90,12 +90,12 @@ COMMENT ON FUNCTION gfs.take_token() IS 'Token-bucket gate for source contact; r
 CREATE FUNCTION gfs.calibrate(sample int DEFAULT 5000) RETURNS gfs.cost
 LANGUAGE plpgsql
 SET search_path = pg_catalog, pg_temp AS $$
-DECLARE fref text; tr bigint; b int; t0 timestamptz; t1 timestamptz;
+DECLARE probed regclass; fref text; tr bigint; b int; t0 timestamptz; t1 timestamptz;
         lat float8; net_s float8; src_s float8; pl float8; scanned bigint; r gfs.cost;
 BEGIN
     -- probe the largest registered source (network + source speed are global)
-    SELECT source_ref, GREATEST(source_rows,1), GREATEST(row_bytes,1)
-      INTO fref, tr, b
+    SELECT relid, source_ref, GREATEST(source_rows,1), GREATEST(row_bytes,1)
+      INTO probed, fref, tr, b
       FROM gfs.clone_source WHERE to_regclass(source_ref) IS NOT NULL
      ORDER BY source_rows DESC LIMIT 1;
     IF fref IS NULL THEN RETURN (SELECT c FROM gfs.cost c LIMIT 1); END IF;
@@ -105,10 +105,10 @@ BEGIN
     -- connect + TLS handshake cost (often ~1s); measuring latency on it would inflate
     -- the baseline so far that the later data probe's (duration - lat) underflows to
     -- ~0 and the link looks free (issue #112). Discard this call's timing.
-    EXECUTE format('SELECT 1 FROM %s LIMIT 1', fref);
+    PERFORM gfs.exec_as_table_owner(probed::oid, format('SELECT 1 FROM %s LIMIT 1', fref));
 
     t0 := clock_timestamp();
-    EXECUTE format('SELECT 1 FROM %s LIMIT 1', fref);   -- latency: warm round-trip
+    PERFORM gfs.exec_as_table_owner(probed::oid, format('SELECT 1 FROM %s LIMIT 1', fref));   -- latency: warm round-trip
     t1 := clock_timestamp();
     lat := GREATEST(extract(epoch FROM t1 - t0), 1e-6);
 
@@ -119,7 +119,8 @@ BEGIN
     -- onto the wire; sum(octet_length(...)) is a cheap local sink the FDW cannot
     -- push down past the LIMIT, so the timing reflects an actual download.
     t0 := clock_timestamp();                                   -- pull `sample` rows (real bytes)
-    EXECUTE format('SELECT sum(octet_length(t::text)) FROM (SELECT * FROM %s LIMIT %s) t', fref, sample);
+    PERFORM gfs.exec_as_table_owner(probed::oid,
+        format('SELECT sum(octet_length(t::text)) FROM (SELECT * FROM %s LIMIT %s) t', fref, sample));
     t1 := clock_timestamp();
     net_s := GREATEST(extract(epoch FROM t1 - t0) - lat, 0) / GREATEST(sample * b, 1);
     net_s := GREATEST(net_s, 1e-10);   -- floor at a sane minimum (~10 GB/s); a degenerate
@@ -127,7 +128,7 @@ BEGIN
                                        -- stampede whole-table copies over a slow link.
 
     t0 := clock_timestamp();                                   -- source scans up to `sample` rows
-    EXECUTE format('SELECT count(*) FROM (SELECT 1 FROM %s LIMIT %s) s', fref, sample);
+    PERFORM gfs.exec_as_table_owner(probed::oid, format('SELECT count(*) FROM (SELECT 1 FROM %s LIMIT %s) s', fref, sample));
     t1 := clock_timestamp();
     scanned := LEAST(sample::bigint, tr);
     src_s := GREATEST(extract(epoch FROM t1 - t0) - lat, 0) / GREATEST(scanned, 1);
@@ -943,6 +944,7 @@ BEGIN
         BEGIN
             EXECUTE format('IMPORT FOREIGN SCHEMA %I LIMIT TO (%I) FROM SERVER gfs_remote_srv INTO %I',
                            r.nsp, r.tab, ftnsp);
+            PERFORM gfs.hand_shadow_to_gfs_shadow(ftnsp);
         EXCEPTION WHEN others THEN
             tbl := r.nsp || '.' || r.tab;
             detail := format('not adopted: could not import the foreign table (%s)', SQLERRM);
@@ -1412,7 +1414,7 @@ BEGIN
     IF src IS NULL OR to_regclass(src) IS NULL THEN RETURN -1; END IF;
     BEGIN
         SET LOCAL statement_timeout = '30s';
-        EXECUTE format('SELECT count(*) FROM %s', src) INTO n;
+        n := gfs.count_as_table_owner(p_relid::oid, src::regclass);
         SET LOCAL statement_timeout = '0';
     EXCEPTION WHEN others THEN
         RETURN -1;   -- unreachable or too slow: keep the estimate we already had
@@ -1506,6 +1508,9 @@ BEGIN
         EXECUTE format('DROP FOREIGN TABLE IF EXISTS %s', ftname);
         EXECUTE format('IMPORT FOREIGN SCHEMA %I LIMIT TO (%I) FROM SERVER gfs_remote_srv INTO %I',
                        m.src_schema, m.src_table, split_part(ftname, '.', 1));
+        PERFORM gfs.hand_shadow_to_gfs_shadow((SELECT ftns.nspname FROM pg_class ftcl
+                                                 JOIN pg_namespace ftns ON ftns.oid = ftcl.relnamespace
+                                                WHERE ftcl.oid = to_regclass(ftname)));
     EXCEPTION WHEN others THEN
         RETURN format('conflict: could not re-import %s (%s)', ftname, SQLERRM);
     END;
@@ -1721,7 +1726,7 @@ BEGIN
     IF srows <= 1 THEN
         BEGIN
             SET LOCAL statement_timeout = '30s';
-            EXECUTE format('SELECT count(*) FROM %s', source_ref) INTO srows;
+            srows := gfs.count_as_table_owner(local::oid, source_ref::regclass);
             srows := GREATEST(srows, 0);
             SET LOCAL statement_timeout = '0';
         EXCEPTION WHEN others THEN
@@ -1832,12 +1837,11 @@ BEGIN
     old_srr := current_setting('session_replication_role');
     PERFORM set_config('session_replication_role', 'replica', true);
     -- Exclude locally-deleted rows so warming never resurrects a copy-on-write DELETE.
-    EXECUTE format('INSERT INTO %s (%s) %sSELECT %s FROM %s
+    n := gfs.exec_as_table_owner(local::oid, format('INSERT INTO %s (%s) %sSELECT %s FROM %s
                     WHERE NOT EXISTS (SELECT 1 FROM gfs.tombstone tb
                                        WHERE tb.relid = %L::regclass AND to_jsonb(s) @> tb.pk)
                     %s',
-                   local::text, cols, ov, cols, srcfrom, local::text, oc);
-    GET DIAGNOSTICS n = ROW_COUNT;
+                   local::text, cols, ov, cols, srcfrom, local::text, oc));
     PERFORM set_config('session_replication_role', old_srr, true);
     EXECUTE format('ANALYZE %s', local::text);
     -- #131: stamp this copy event. Inside freeze_run the clone is already marked
@@ -2108,9 +2112,30 @@ GRANT SELECT ON gfs.clone_source, gfs.cached, gfs.cached_predicate, gfs.copy_que
 -- PUBLIC writes no gfs table and calls no bookkeeping function: a reader could
 -- otherwise enqueue upkeep or mark a predicate complete. The planner hook enters
 -- gfs_definer itself and calls the functions below with typed arguments.
-CREATE FUNCTION gfs.exec_as_table_owner(p_relid oid, p_statement text) RETURNS void
+CREATE FUNCTION gfs.exec_as_table_owner(p_relid oid, p_statement text) RETURNS bigint
 LANGUAGE c STRICT SET search_path = pg_catalog, pg_temp AS 'MODULE_PATHNAME', 'gfs_exec_as_table_owner';
 REVOKE EXECUTE ON FUNCTION gfs.exec_as_table_owner(oid, text) FROM PUBLIC;
+CREATE FUNCTION gfs.count_as_table_owner(p_relid oid, p_source regclass) RETURNS bigint
+LANGUAGE c STRICT SET search_path = pg_catalog, pg_temp AS 'MODULE_PATHNAME', 'gfs_count_as_table_owner';
+REVOKE EXECUTE ON FUNCTION gfs.count_as_table_owner(oid, regclass) FROM PUBLIC;
+
+-- A superuser-owned shadow object would let whoever could replace it run code in
+-- every superuser read; gfs_shadow owns them and owner keeps USAGE and SELECT.
+CREATE FUNCTION gfs.hand_shadow_to_gfs_shadow(p_schema text) RETURNS void LANGUAGE plpgsql
+SET search_path = pg_catalog, pg_temp AS $$
+DECLARE rel record;
+BEGIN
+    EXECUTE format('ALTER SCHEMA %I OWNER TO gfs_shadow', p_schema);
+    FOR rel IN SELECT c.oid::regclass AS name, c.relkind FROM pg_class c
+                JOIN pg_namespace n ON n.oid = c.relnamespace
+               WHERE n.nspname = p_schema AND c.relkind IN ('r', 'v', 'm', 'f', 'p')
+                 AND c.relowner <> 'gfs_shadow'::regrole LOOP
+        EXECUTE format('ALTER %s %s OWNER TO gfs_shadow',
+                       CASE rel.relkind WHEN 'f' THEN 'FOREIGN TABLE' WHEN 'v' THEN 'VIEW'
+                                        WHEN 'm' THEN 'MATERIALIZED VIEW' ELSE 'TABLE' END, rel.name);
+    END LOOP;
+END $$;
+REVOKE EXECUTE ON FUNCTION gfs.hand_shadow_to_gfs_shadow(text) FROM PUBLIC;
 
 CREATE FUNCTION gfs.bump_federate(p_relid regclass) RETURNS void LANGUAGE sql
 SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
@@ -2159,6 +2184,9 @@ BEGIN
     IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'gfs_definer') THEN
         CREATE ROLE gfs_definer NOLOGIN NOSUPERUSER NOINHERIT NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS;
     END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'gfs_shadow') THEN
+        CREATE ROLE gfs_shadow NOLOGIN NOSUPERUSER NOINHERIT NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS;
+    END IF;
 END $$;
 GRANT USAGE ON SCHEMA gfs TO gfs_definer;
 GRANT SELECT, UPDATE ON gfs.budget TO gfs_definer;
@@ -2168,14 +2196,13 @@ ALTER FUNCTION gfs.note_tombstone() OWNER TO gfs_definer;
 GRANT UPDATE ON gfs.clone_stats TO gfs_definer;
 GRANT INSERT ON gfs.copy_queue TO gfs_definer;
 GRANT INSERT, UPDATE ON gfs.cached_predicate, gfs.copy_watermark TO gfs_definer;
-ALTER FUNCTION gfs.note_copy(regclass) SECURITY DEFINER;
-ALTER FUNCTION gfs.note_copy(regclass) OWNER TO gfs_definer;
 ALTER FUNCTION gfs.bump_federate(regclass) OWNER TO gfs_definer;
 ALTER FUNCTION gfs.record_fetch(regclass, bigint) OWNER TO gfs_definer;
 ALTER FUNCTION gfs.enqueue_copy(regclass, text, bigint, bigint) OWNER TO gfs_definer;
 ALTER FUNCTION gfs.enqueue_partial(regclass, text) OWNER TO gfs_definer;
 ALTER FUNCTION gfs.note_pred_seen(regclass, text) OWNER TO gfs_definer;
 ALTER FUNCTION gfs.note_pred_result(regclass, text, boolean) OWNER TO gfs_definer;
-REVOKE EXECUTE ON FUNCTION gfs.note_copy(regclass), gfs.bump_federate(regclass), gfs.record_fetch(regclass, bigint),
+REVOKE EXECUTE ON FUNCTION gfs.note_copy(regclass) FROM PUBLIC;
+REVOKE EXECUTE ON FUNCTION gfs.bump_federate(regclass), gfs.record_fetch(regclass, bigint),
   gfs.enqueue_copy(regclass, text, bigint, bigint), gfs.enqueue_partial(regclass, text),
   gfs.note_pred_seen(regclass, text), gfs.note_pred_result(regclass, text, boolean) FROM PUBLIC;

@@ -2862,7 +2862,6 @@ mod tests {
             "gfs.enqueue_partial(regclass, text)",
             "gfs.note_pred_seen(regclass, text)",
             "gfs.note_pred_result(regclass, text, boolean)",
-            "gfs.note_copy(regclass)",
         ] {
             assert!(
                 GFS_SCHEMA_SQL
@@ -2871,14 +2870,20 @@ mod tests {
             );
         }
         assert!(
-            GFS_SCHEMA_SQL.contains("ALTER FUNCTION gfs.note_copy(regclass) SECURITY DEFINER;"),
-            "note_copy runs inside the owner's fill and must not need a PUBLIC grant"
+            GFS_SCHEMA_SQL
+                .contains("REVOKE EXECUTE ON FUNCTION gfs.note_copy(regclass) FROM PUBLIC;"),
+            "note_copy probes the source and must not be callable by a reader"
+        );
+        assert!(
+            !GFS_SCHEMA_SQL
+                .contains("ALTER FUNCTION gfs.note_copy(regclass) OWNER TO gfs_definer;"),
+            "note_copy uses the source server, which gfs_definer must not reach"
         );
         let revoke = GFS_SCHEMA_SQL
-            .split("REVOKE EXECUTE ON FUNCTION gfs.note_copy(regclass)")
+            .split("REVOKE EXECUTE ON FUNCTION gfs.bump_federate(regclass)")
             .nth(1)
             .and_then(|rest| rest.split(';').next())
-            .map(|rest| format!("gfs.note_copy(regclass){rest}"))
+            .map(|rest| format!("gfs.bump_federate(regclass){rest}"))
             .expect("the bookkeeping functions must be revoked from PUBLIC");
         assert!(revoke.trim_end().ends_with("FROM PUBLIC"), "{revoke}");
         for function in [
@@ -2902,6 +2907,181 @@ mod tests {
         assert!(
             enqueue.contains("IF p_kind NOT IN ('whole', 'time', 'resync', 'driftcheck') THEN"),
             "a query may only enqueue the kinds the router enqueues; schemafix alters the table:\n{enqueue}"
+        );
+    }
+
+    const GFS_CATALOG_RS: &str = include_str!("../../../extensions/gfs/src/catalog.rs");
+    const GFS_HYDRATE_RS: &str = include_str!("../../../extensions/gfs/src/hydrate.rs");
+
+    fn function_body<'a>(sql: &'a str, header: &str) -> &'a str {
+        let rest = sql
+            .split(header)
+            .nth(1)
+            .unwrap_or_else(|| panic!("{header} must be defined"));
+        ["\n$fn$", "END $$", "\n$$;"]
+            .iter()
+            .filter_map(|end| rest.find(end))
+            .min()
+            .map_or(rest, |end| &rest[..end])
+    }
+
+    #[test]
+    fn every_foreign_import_hands_the_shadow_schema_to_gfs_shadow() {
+        assert!(
+            GFS_SCHEMA_SQL.contains("CREATE ROLE gfs_shadow NOLOGIN NOSUPERUSER NOINHERIT"),
+            "gfs_shadow must be created by the extension"
+        );
+        assert!(
+            GFS_SCHEMA_SQL.contains(
+                "REVOKE EXECUTE ON FUNCTION gfs.hand_shadow_to_gfs_shadow(text) FROM PUBLIC;"
+            ),
+            "a reader must not reassign shadow objects"
+        );
+        let mut imports = 0;
+        for (file, sql) in [
+            ("schema.sql", GFS_SCHEMA_SQL),
+            ("clone_bootstrap.sql", CLONE_BOOTSTRAP_TMPL),
+        ] {
+            for (offset, _) in sql.match_indices("EXECUTE format('IMPORT FOREIGN SCHEMA") {
+                imports += 1;
+                let rest = &sql[offset..];
+                let body_end = ["\n$fn$", "END $$", "\n$$;"]
+                    .iter()
+                    .filter_map(|end| rest.find(end))
+                    .min()
+                    .unwrap_or(rest.len());
+                assert!(
+                    rest[..body_end].contains("gfs.hand_shadow_to_gfs_shadow("),
+                    "{file}: a foreign import at byte {offset} leaves its shadow objects owned by the superuser"
+                );
+            }
+        }
+        assert_eq!(
+            imports, 3,
+            "import_schema, adopt_source_tables and repair_schema"
+        );
+    }
+
+    #[test]
+    fn superuser_functions_read_customer_rows_only_as_the_table_owner() {
+        for direct in [
+            "EXECUTE format('SELECT count(*) FROM %s', src)",
+            "EXECUTE format('SELECT count(*) FROM %s', source_ref)",
+            "EXECUTE format('INSERT INTO %s (%s) %sSELECT",
+        ] {
+            assert!(
+                !GFS_SCHEMA_SQL.contains(direct),
+                "`{direct}` reads customer rows as the superuser"
+            );
+        }
+        for (header, helper) in [
+            (
+                "CREATE FUNCTION gfs.verify_source_rows(",
+                "gfs.count_as_table_owner(",
+            ),
+            (
+                "CREATE FUNCTION gfs.register_clone(",
+                "gfs.count_as_table_owner(",
+            ),
+            ("CREATE FUNCTION gfs.warm(", "gfs.exec_as_table_owner("),
+        ] {
+            assert!(
+                function_body(GFS_SCHEMA_SQL, header).contains(helper),
+                "{header} must read through {helper}"
+            );
+        }
+        let calibrate = function_body(GFS_SCHEMA_SQL, "CREATE FUNCTION gfs.calibrate(");
+        assert!(
+            !calibrate.contains("EXECUTE format("),
+            "calibrate probes the source rows; every probe goes through the owner:\n{calibrate}"
+        );
+        assert!(
+            GFS_SCHEMA_SQL.contains(
+                "REVOKE EXECUTE ON FUNCTION gfs.count_as_table_owner(oid, regclass) FROM PUBLIC;"
+            ),
+            "a reader must not count as the table owner"
+        );
+    }
+
+    #[test]
+    fn mirror_extensions_creates_only_trusted_contrib_extensions() {
+        let mirror = function_body(
+            CLONE_BOOTSTRAP_TMPL,
+            "CREATE OR REPLACE FUNCTION gfs_sync.mirror_extensions(",
+        );
+        let list = mirror
+            .split("WHERE r.extname IN (")
+            .nth(1)
+            .and_then(|rest| rest.split(')').next())
+            .expect("mirror_extensions must filter on a literal list");
+        for allowed in ["'pg_trgm'", "'citext'", "'hstore'", "'uuid-ossp'"] {
+            assert!(list.contains(allowed), "{allowed} is trusted: {list}");
+        }
+        for refused in [
+            "dblink",
+            "postgres_fdw",
+            "file_fdw",
+            "pageinspect",
+            "adminpack",
+            "plpython3u",
+            "plperlu",
+        ] {
+            assert!(
+                !list.contains(&format!("'{refused}'")),
+                "{refused} needs a superuser to be safe and must not be mirrored: {list}"
+            );
+        }
+    }
+
+    #[test]
+    fn gfs_definer_cannot_reach_the_source_server() {
+        for (file, sql) in [
+            ("schema.sql", GFS_SCHEMA_SQL),
+            ("clone_bootstrap.sql", CLONE_BOOTSTRAP_TMPL),
+        ] {
+            assert!(
+                !sql.lines()
+                    .any(|line| line.contains("FOREIGN SERVER") && line.contains("gfs_definer")),
+                "{file}: an owner cast runs as gfs_definer and must not reach dblink (round-6 T-A)"
+            );
+        }
+    }
+
+    #[test]
+    fn the_extension_owner_context_runs_statements_only_on_gfs_relations() {
+        let mut statements = 0;
+        for (file, source) in [
+            ("catalog.rs", GFS_CATALOG_RS),
+            ("hydrate.rs", GFS_HYDRATE_RS),
+        ] {
+            for marker in [
+                "execute_as_extension_owner(&format!(",
+                "crate::identity::as_extension_owner,",
+            ] {
+                for (offset, _) in source.match_indices(marker) {
+                    let literal = source[offset..]
+                        .split('"')
+                        .nth(1)
+                        .unwrap_or_default()
+                        .trim_start();
+                    statements += 1;
+                    assert!(
+                        [
+                            "UPDATE gfs.",
+                            "INSERT INTO gfs.",
+                            "DELETE FROM gfs.",
+                            "SELECT gfs."
+                        ]
+                        .iter()
+                        .any(|prefix| literal.starts_with(prefix)),
+                        "{file}: the superuser context must touch only gfs relations: {literal}"
+                    );
+                }
+            }
+        }
+        assert!(
+            statements >= 6,
+            "found only {statements} extension-owner statements"
         );
     }
 
