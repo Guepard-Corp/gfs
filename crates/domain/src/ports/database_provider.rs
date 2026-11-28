@@ -450,7 +450,10 @@ pub trait DatabaseProvider: Send + Sync {
     // nothing.
 
     /// In-instance command that creates a login role from `spec`.
-    fn create_role_command(&self, spec: &RoleSpec) -> std::result::Result<String, ProviderError> {
+    fn create_role_command(
+        &self,
+        spec: &RoleSpec,
+    ) -> std::result::Result<StdinCommand, ProviderError> {
         let _ = spec;
         Err(ProviderError::UnsupportedFormat("create_role".into()))
     }
@@ -460,7 +463,7 @@ pub trait DatabaseProvider: Send + Sync {
         &self,
         username: &str,
         password: &str,
-    ) -> std::result::Result<String, ProviderError> {
+    ) -> std::result::Result<StdinCommand, ProviderError> {
         let _ = (username, password);
         Err(ProviderError::UnsupportedFormat("alter_password".into()))
     }
@@ -486,7 +489,7 @@ pub trait DatabaseProvider: Send + Sync {
         &self,
         username: &str,
         new_password: &str,
-    ) -> std::result::Result<String, ProviderError> {
+    ) -> std::result::Result<StdinCommand, ProviderError> {
         let _ = (username, new_password);
         Err(ProviderError::UnsupportedFormat("quarantine_role".into()))
     }
@@ -556,7 +559,7 @@ pub trait DatabaseProvider: Send + Sync {
     fn bootstrap_deploy_env_command(
         &self,
         spec: &DeployEnvSpec,
-    ) -> std::result::Result<String, ProviderError> {
+    ) -> std::result::Result<StdinCommand, ProviderError> {
         let _ = spec;
         Err(ProviderError::UnsupportedFormat(
             "bootstrap_deploy_env".into(),
@@ -693,6 +696,15 @@ pub trait ContainerProvider: Send + Sync {
         sql: &str,
         database: Option<&str>,
     ) -> std::result::Result<String, ProviderError> {
+        let _ = (sql, database);
+        Err(ProviderError::UnsupportedFormat("query_in_instance".into()))
+    }
+
+    fn query_in_instance_stdin_command(
+        &self,
+        sql: &str,
+        database: Option<&str>,
+    ) -> std::result::Result<StdinCommand, ProviderError> {
         let _ = (sql, database);
         Err(ProviderError::UnsupportedFormat("query_in_instance".into()))
     }
@@ -862,6 +874,21 @@ pub trait ContainerProvider: Send + Sync {
         Err(ProviderError::UnsupportedFormat(
             "lazy clone not supported by this provider".into(),
         ))
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct StdinCommand {
+    pub command: String,
+    pub stdin: String,
+}
+
+impl std::fmt::Debug for StdinCommand {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StdinCommand")
+            .field("command", &self.command)
+            .field("stdin", &"<redacted>")
+            .finish()
     }
 }
 

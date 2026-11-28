@@ -11,7 +11,7 @@ use gfs_domain::ports::compute::{ComputeDefinition, EnvVar, PortMapping};
 use gfs_domain::ports::database_provider::{
     CloneSpec, ConnectionParams, ContainerProvider, DataFormat, DatabaseProvider,
     DatabaseProviderArg, DatabaseProviderRegistry, ExportSpec, ImportSpec, ProviderError,
-    RemoteSource, Result, SIGTERM, SchemaExtractionSpec, SupportedFeature,
+    RemoteSource, Result, SIGTERM, SchemaExtractionSpec, StdinCommand, SupportedFeature,
 };
 
 const NAME: &str = "postgres";
@@ -285,6 +285,23 @@ impl PostgresqlProvider {
     fn pin_mgmt_search_path(command: String) -> String {
         format!(r#"PGOPTIONS="-c search_path=pg_catalog,pg_temp" {command}"#)
     }
+
+    fn psql_stdin_instance_command(database: Option<&str>) -> String {
+        let db = match database.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(name) => gfs_domain::utils::shell::shell_single_quote(name),
+            None => r#""${POSTGRES_DB:-postgres}""#.to_string(),
+        };
+        format!(
+            r#"PGPASSWORD="${{POSTGRES_PASSWORD:-postgres}}" psql -h 127.0.0.1 -U "${{POSTGRES_USER:-postgres}}" -d {db} -v ON_ERROR_STOP=1 -f -"#
+        )
+    }
+
+    fn managed_sql_on_stdin(sql: String) -> StdinCommand {
+        StdinCommand {
+            command: Self::pin_mgmt_search_path(Self::psql_stdin_instance_command(None)),
+            stdin: sql,
+        }
+    }
 }
 
 impl DatabaseProvider for PostgresqlProvider {
@@ -473,7 +490,10 @@ impl DatabaseProvider for PostgresqlProvider {
     // User / role management (`gfs user`)
     // -----------------------------------------------------------------------
 
-    fn create_role_command(&self, spec: &RoleSpec) -> std::result::Result<String, ProviderError> {
+    fn create_role_command(
+        &self,
+        spec: &RoleSpec,
+    ) -> std::result::Result<StdinCommand, ProviderError> {
         let ident = pg_quote_ident(&spec.username)?;
         // NOSUPERUSER / NOCREATEROLE: client roles are never privileged (fixes
         // v2 escalation). Password via a quoted literal — never bare (v2 gap #3).
@@ -502,25 +522,21 @@ impl DatabaseProvider for PostgresqlProvider {
             ));
         }
         // Wrap in a transaction so create+grants are atomic (fixes v2 partial-state).
-        Ok(Self::pin_mgmt_search_path(self.query_in_instance_command(
-            &format!("BEGIN;\n{sql}\nCOMMIT;"),
-            None,
-        )?))
+        Ok(Self::managed_sql_on_stdin(format!(
+            "BEGIN;\n{sql}\nCOMMIT;"
+        )))
     }
 
     fn alter_password_command(
         &self,
         username: &str,
         password: &str,
-    ) -> std::result::Result<String, ProviderError> {
+    ) -> std::result::Result<StdinCommand, ProviderError> {
         let ident = pg_quote_ident(username)?;
-        Ok(Self::pin_mgmt_search_path(self.query_in_instance_command(
-            &format!(
-                "ALTER ROLE {ident} WITH PASSWORD '{}';",
-                sql_lit(&password_verifier(password))
-            ),
-            None,
-        )?))
+        Ok(Self::managed_sql_on_stdin(format!(
+            "ALTER ROLE {ident} WITH PASSWORD '{}';",
+            sql_lit(&password_verifier(password))
+        )))
     }
 
     fn drop_role_command(
@@ -555,7 +571,7 @@ impl DatabaseProvider for PostgresqlProvider {
         &self,
         username: &str,
         new_password: &str,
-    ) -> std::result::Result<String, ProviderError> {
+    ) -> std::result::Result<StdinCommand, ProviderError> {
         let ident = pg_quote_ident(username)?;
         // Neutralize a surplus role we could not DROP (it owns objects in the
         // restored older data). NOLOGIN denies authentication for the role
@@ -567,13 +583,10 @@ impl DatabaseProvider for PostgresqlProvider {
         // we do not enumerate databases. Transactional so a half-applied
         // neutralization can never leave the role able to log in with its snapshot
         // password.
-        Ok(Self::pin_mgmt_search_path(self.query_in_instance_command(
-            &format!(
-                "BEGIN;\nALTER ROLE {ident} NOLOGIN;\nALTER ROLE {ident} WITH PASSWORD '{}';\nCOMMIT;",
-                sql_lit(&password_verifier(new_password))
-            ),
-            None,
-        )?))
+        Ok(Self::managed_sql_on_stdin(format!(
+            "BEGIN;\nALTER ROLE {ident} NOLOGIN;\nALTER ROLE {ident} WITH PASSWORD '{}';\nCOMMIT;",
+            sql_lit(&password_verifier(new_password))
+        )))
     }
 
     fn list_roles_command(&self) -> std::result::Result<String, ProviderError> {
@@ -668,7 +681,7 @@ impl DatabaseProvider for PostgresqlProvider {
     fn bootstrap_deploy_env_command(
         &self,
         spec: &DeployEnvSpec,
-    ) -> std::result::Result<String, ProviderError> {
+    ) -> std::result::Result<StdinCommand, ProviderError> {
         let owner = pg_quote_ident(&spec.owner)?;
         let group = pg_quote_ident(&spec.group)?;
         let database = pg_quote_ident(&spec.database)?;
@@ -692,7 +705,7 @@ impl DatabaseProvider for PostgresqlProvider {
              COMMIT;",
             pw = sql_lit(&password_verifier(&spec.owner_password)),
         );
-        let bootstrap = Self::pin_mgmt_search_path(self.query_in_instance_command(&sql, None)?);
+        let bootstrap = Self::managed_sql_on_stdin(sql);
         // Confine the management superuser (`${POSTGRES_USER}`) to the container's
         // loopback exec seam. It is the platform's management root and is never
         // handed to a client, so even a leaked credential must not reach the
@@ -704,9 +717,13 @@ impl DatabaseProvider for PostgresqlProvider {
         // fall through to the catch-all and keep authenticating over the endpoint.
         // Idempotent (guarded by a marker) and fail-closed (`set -e`).
         let reload = self.query_in_instance_command("SELECT pg_reload_conf();", None)?;
-        Ok(format!(
-            "set -e\n{bootstrap}\n{RESTRICT_MGMT_ROLE_TO_LOOPBACK}\n{reload}\n"
-        ))
+        Ok(StdinCommand {
+            command: format!(
+                "set -e\n{}\n{RESTRICT_MGMT_ROLE_TO_LOOPBACK}\n{reload}\n",
+                bootstrap.command
+            ),
+            stdin: bootstrap.stdin,
+        })
     }
 
     fn grant_command(&self, spec: &GrantSpec) -> std::result::Result<String, ProviderError> {
@@ -1157,6 +1174,20 @@ impl ContainerProvider for PostgresqlProvider {
         ))
     }
 
+    fn query_in_instance_stdin_command(
+        &self,
+        sql: &str,
+        database: Option<&str>,
+    ) -> std::result::Result<StdinCommand, ProviderError> {
+        if sql.trim().is_empty() {
+            return Err(ProviderError::InvalidParams("empty SQL".into()));
+        }
+        Ok(StdinCommand {
+            command: Self::psql_stdin_instance_command(database),
+            stdin: sql.to_string(),
+        })
+    }
+
     fn schema_extraction_spec(
         &self,
         params: &ConnectionParams,
@@ -1187,25 +1218,24 @@ impl ContainerProvider for PostgresqlProvider {
         // while keeping metadata-driven `schema show`/`schema diff` working.
         let command = format!(
             r#"echo "GFS_SCHEMA_VERSION"
-PGPASSWORD="{password}" psql -h {host} -p {port} -U {user} -d {db} -t -A -c "SELECT version();"
+PGPASSWORD="${{POSTGRES_PASSWORD:-postgres}}" psql -h {host} -p {port} -U {user} -d {db} -t -A -c "SELECT version();"
 echo "GFS_SCHEMA_SCHEMAS"
-PGPASSWORD="{password}" psql -h {host} -p {port} -U {user} -d {db} -t -A -c "$(cat <<'SCHEMAS_EOF'
+PGPASSWORD="${{POSTGRES_PASSWORD:-postgres}}" psql -h {host} -p {port} -U {user} -d {db} -t -A -c "$(cat <<'SCHEMAS_EOF'
 {schemas_query}
 SCHEMAS_EOF
 )"
 echo "GFS_SCHEMA_TABLES"
-PGPASSWORD="{password}" psql -h {host} -p {port} -U {user} -d {db} -t -A -c "$(cat <<'TABLES_EOF'
+PGPASSWORD="${{POSTGRES_PASSWORD:-postgres}}" psql -h {host} -p {port} -U {user} -d {db} -t -A -c "$(cat <<'TABLES_EOF'
 {tables_query}
 TABLES_EOF
 )"
 echo "GFS_SCHEMA_COLUMNS"
-PGPASSWORD="{password}" psql -h {host} -p {port} -U {user} -d {db} -t -A -c "$(cat <<'COLUMNS_EOF'
+PGPASSWORD="${{POSTGRES_PASSWORD:-postgres}}" psql -h {host} -p {port} -U {user} -d {db} -t -A -c "$(cat <<'COLUMNS_EOF'
 {columns_query}
 COLUMNS_EOF
 )"
 echo "GFS_SCHEMA_DDL"
-PGPASSWORD="{password}" pg_dump -h {host} -p {port} -U {user} -d {db} --schema-only --no-owner --no-privileges || true"#,
-            password = password,
+PGPASSWORD="${{POSTGRES_PASSWORD:-postgres}}" pg_dump -h {host} -p {port} -U {user} -d {db} --schema-only --no-owner --no-privileges || true"#,
             host = params.host,
             port = params.port,
             user = user,
@@ -1894,12 +1924,14 @@ mod tests {
                 preset: Some(RolePreset::Readwrite),
                 default_privileges_owner: None,
             })
-            .expect("create");
+            .expect("create")
+            .command;
         assert!(create.contains(PIN), "create_role pins search_path");
 
         let alter = provider
             .alter_password_command("app_rw", "new")
-            .expect("alter");
+            .expect("alter")
+            .command;
         assert!(alter.contains(PIN), "alter_password pins search_path");
 
         let drop = provider.drop_role_command("app_rw", None).expect("drop");
@@ -1926,6 +1958,77 @@ mod tests {
     }
 
     #[test]
+    fn no_secret_or_caller_sql_reaches_an_exec_command_line() {
+        use gfs_domain::model::db_user::{DeployEnvSpec, RoleSpec};
+        const PASSWORD: &str = "pw-SECRET-7f3a";
+        const LITERAL: &str = "customer-literal-91c2";
+        let provider = PostgresqlProvider::new();
+        let role = RoleSpec {
+            username: "app_rw".into(),
+            password: PASSWORD.into(),
+            preset: None,
+            default_privileges_owner: None,
+        };
+        let deploy = DeployEnvSpec {
+            owner: "owner".into(),
+            owner_password: PASSWORD.into(),
+            group: "developers".into(),
+            database: "postgres".into(),
+        };
+        let built = [
+            ("create_role", provider.create_role_command(&role).unwrap()),
+            (
+                "alter_password",
+                provider.alter_password_command("app_rw", PASSWORD).unwrap(),
+            ),
+            (
+                "quarantine_role",
+                provider
+                    .quarantine_role_command("app_rw", PASSWORD)
+                    .unwrap(),
+            ),
+            (
+                "bootstrap_deploy_env",
+                provider.bootstrap_deploy_env_command(&deploy).unwrap(),
+            ),
+        ];
+        for (name, command) in &built {
+            for secret in [PASSWORD, "SCRAM-SHA-256$"] {
+                assert!(
+                    !command.command.contains(secret),
+                    "{name}: `{secret}` is in the exec arguments, which the cluster audit records and ships"
+                );
+            }
+            assert!(
+                command.stdin.contains("SCRAM-SHA-256$"),
+                "{name}: the verifier travels on stdin"
+            );
+            assert!(
+                command.command.contains(" -f -"),
+                "{name}: psql reads stdin"
+            );
+        }
+        let query = provider
+            .query_in_instance_stdin_command(&format!("SELECT '{LITERAL}'"), None)
+            .unwrap();
+        assert!(
+            !query.command.contains(LITERAL),
+            "customer SQL stays off the command line"
+        );
+        assert!(query.stdin.contains(LITERAL));
+        let params = ConnectionParams {
+            host: "127.0.0.1".into(),
+            port: 5432,
+            env: vec![("POSTGRES_PASSWORD".into(), PASSWORD.into())],
+        };
+        let extraction = provider.schema_extraction_spec(&params).unwrap().unwrap();
+        assert!(
+            !extraction.command.contains(PASSWORD),
+            "schema extraction reads the password inside the container"
+        );
+    }
+
+    #[test]
     fn create_role_command_is_hardened() {
         use gfs_domain::model::db_user::{RolePreset, RoleSpec};
         let provider = PostgresqlProvider::new();
@@ -1935,7 +2038,7 @@ mod tests {
             preset: Some(RolePreset::Readwrite),
             default_privileges_owner: None,
         };
-        let cmd = provider.create_role_command(&spec).expect("cmd");
+        let cmd = provider.create_role_command(&spec).expect("cmd").stdin;
         assert!(
             cmd.contains(r#"CREATE ROLE "app_rw" WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE"#)
         );
@@ -1975,7 +2078,7 @@ mod tests {
             preset: Some(RolePreset::Readonly),
             default_privileges_owner: Some("owner".into()),
         };
-        let cmd = provider.create_role_command(&spec).expect("cmd");
+        let cmd = provider.create_role_command(&spec).expect("cmd").stdin;
         assert!(
             cmd.contains(
                 r#"ALTER DEFAULT PRIVILEGES FOR ROLE "owner" IN SCHEMA public GRANT SELECT ON TABLES TO "gfs_readonly""#
@@ -1992,7 +2095,7 @@ mod tests {
             default_privileges_owner: None,
             ..spec
         };
-        let cmd_none = provider.create_role_command(&spec_none).expect("cmd");
+        let cmd_none = provider.create_role_command(&spec_none).expect("cmd").stdin;
         assert!(
             !cmd_none.contains("FOR ROLE"),
             "single-node preset must not name a deploy owner; got:\n{cmd_none}"
@@ -2108,7 +2211,10 @@ mod tests {
             "must not fall back to CURRENT_USER when the owner is known"
         );
         assert!(provider.drop_role_command("bad name", None).is_err());
-        let alter = provider.alter_password_command("app_ro", "new'pw").unwrap();
+        let alter = provider
+            .alter_password_command("app_ro", "new'pw")
+            .unwrap()
+            .stdin;
         assert_password_hashed(&alter, r#"ALTER ROLE "app_ro" WITH PASSWORD '"#, "new'pw");
     }
 
@@ -2117,7 +2223,8 @@ mod tests {
         let provider = PostgresqlProvider::new();
         let cmd = provider
             .quarantine_role_command("app_stale", "thrown'away")
-            .unwrap();
+            .unwrap()
+            .stdin;
         assert!(
             cmd.contains(r#"ALTER ROLE "app_stale" NOLOGIN;"#),
             "quarantine must disable login (the airtight, cluster-wide access denial)"
@@ -2153,11 +2260,13 @@ mod tests {
             group: "developers".into(),
             database: "appdb".into(),
         };
-        let cmd = provider.bootstrap_deploy_env_command(&spec).unwrap();
+        let built = provider.bootstrap_deploy_env_command(&spec).unwrap();
+        let cmd = &built.stdin;
+        let shell = &built.command;
         // group NOLOGIN + least-privileged owner; identifiers quoted, password escaped.
         assert!(cmd.contains(r#"CREATE ROLE "developers" NOLOGIN;"#));
         assert_password_hashed(
-            &cmd,
+            cmd,
             r#"CREATE ROLE "app_owner" WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE PASSWORD '"#,
             "s3cret'pw",
         );
@@ -2182,19 +2291,19 @@ mod tests {
         // management super confined to loopback: pg_hba rewrite (loopback allow +
         // non-loopback reject for ${POSTGRES_USER}) ahead of the catch-all, then
         // reload — fail-closed under `set -e`.
-        assert!(cmd.starts_with("set -e"), "bootstrap must be fail-closed");
-        assert!(cmd.contains("pg_hba.conf"), "must rewrite pg_hba");
+        assert!(shell.starts_with("set -e"), "bootstrap must be fail-closed");
+        assert!(shell.contains("pg_hba.conf"), "must rewrite pg_hba");
         assert!(
-            cmd.contains(r#"host all "%s" all reject"#)
-                && cmd.contains(r#""${POSTGRES_USER:-postgres}""#),
+            shell.contains(r#"host all "%s" all reject"#)
+                && shell.contains(r#""${POSTGRES_USER:-postgres}""#),
             "management role must be rejected off-loopback"
         );
         assert!(
-            cmd.contains(r#"host all "%s" 127.0.0.1/32 trust"#),
+            shell.contains(r#"host all "%s" 127.0.0.1/32 trust"#),
             "management role must stay allowed on loopback"
         );
         assert!(
-            cmd.contains("pg_reload_conf()"),
+            shell.contains("pg_reload_conf()"),
             "pg_hba change must be reloaded"
         );
     }

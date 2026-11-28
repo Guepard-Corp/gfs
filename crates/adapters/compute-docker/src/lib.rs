@@ -514,7 +514,7 @@ impl DockerCompute {
         };
 
         let inside = self
-            .run_exec_command(id, &format!("ls -A {destination} | wc -l"), None)
+            .run_exec_command(id, &format!("ls -A {destination} | wc -l"), None, None)
             .await
             .ok()
             .and_then(|out| out.stdout.trim().parse::<usize>().ok())
@@ -893,7 +893,7 @@ impl Compute for DockerCompute {
             if cmd.trim().is_empty() {
                 continue;
             }
-            let out = self.run_exec_command(id, cmd, Some("0:0")).await?;
+            let out = self.run_exec_command(id, cmd, Some("0:0"), None).await?;
             if out.exit_code != 0 {
                 return Err(ComputeError::Internal(format!(
                     "prepare_for_snapshot command failed (exit {}): {}\nstderr: {}",
@@ -911,7 +911,9 @@ impl Compute for DockerCompute {
             // on the host. Ensure they are host-readable before filesystem snapshot.
             let escaped = data_mount.replace('\'', "'\"'\"'");
             let chmod_cmd = format!("chmod -R a+rX '{}'", escaped);
-            let out = self.run_exec_command(id, &chmod_cmd, Some("0:0")).await?;
+            let out = self
+                .run_exec_command(id, &chmod_cmd, Some("0:0"), None)
+                .await?;
             if out.exit_code != 0 {
                 return Err(ComputeError::Internal(format!(
                     "prepare_for_snapshot chmod failed (exit {}): {}\nstderr: {}",
@@ -940,7 +942,18 @@ impl Compute for DockerCompute {
     }
 
     async fn exec(&self, id: &InstanceId, command: &str, user: Option<&str>) -> Result<ExecOutput> {
-        self.run_exec_command(id, command, user).await
+        self.run_exec_command(id, command, user, None).await
+    }
+
+    #[instrument(skip(self, command, stdin))]
+    async fn exec_with_stdin(
+        &self,
+        id: &InstanceId,
+        command: &str,
+        stdin: &[u8],
+        user: Option<&str>,
+    ) -> Result<ExecOutput> {
+        self.run_exec_command(id, command, user, Some(stdin)).await
     }
 
     #[instrument(skip(self))]
@@ -1661,6 +1674,7 @@ impl DockerCompute {
         id: &InstanceId,
         cmd: &str,
         user: Option<&str>,
+        stdin: Option<&[u8]>,
     ) -> Result<ExecOutput> {
         // Per-stream capture ceiling. Sized to hold large schema-extraction output
         // (metadata JSON + `pg_dump` DDL for big databases, run via `exec` during
@@ -1671,6 +1685,7 @@ impl DockerCompute {
 
         let opts = bollard::exec::CreateExecOptions {
             cmd: Some(vec!["sh".into(), "-c".into(), cmd.to_string()]),
+            attach_stdin: Some(stdin.is_some()),
             attach_stdout: Some(true),
             attach_stderr: Some(true),
             user: user.map(|u| u.to_string()),
@@ -1692,7 +1707,12 @@ impl DockerCompute {
             .await
             .map_err(|e| classify(&id.0, e))?
         {
-            bollard::exec::StartExecResults::Attached { output, .. } => {
+            bollard::exec::StartExecResults::Attached { output, mut input } => {
+                if let Some(bytes) = stdin {
+                    use tokio::io::AsyncWriteExt;
+                    input.write_all(bytes).await.map_err(ComputeError::Io)?;
+                    input.shutdown().await.map_err(ComputeError::Io)?;
+                }
                 let mut output = output;
                 while let Some(item) = output.next().await {
                     let f = item.map_err(|e| classify(&id.0, e))?;

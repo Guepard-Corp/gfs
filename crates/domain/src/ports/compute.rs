@@ -473,6 +473,18 @@ pub trait Compute: Send + Sync {
         ))
     }
 
+    async fn exec_with_stdin(
+        &self,
+        _id: &InstanceId,
+        _command: &str,
+        _stdin: &[u8],
+        _user: Option<&str>,
+    ) -> Result<ExecOutput> {
+        Err(ComputeError::Internal(
+            "exec with stdin not supported by this compute runtime".into(),
+        ))
+    }
+
     /// Node-local deploy-time credential env vars (`name → value`) for an
     /// instance — e.g. the admin password the database was provisioned with.
     ///
