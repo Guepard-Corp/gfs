@@ -3896,6 +3896,70 @@ mod tests {
         );
     }
 
+    const GFS_UPGRADE_SQL: &str = include_str!("../../../extensions/gfs/src/sql/upgrade_0_5_4.sql");
+
+    fn statement_blocks<'a>(sql: &'a str, marker: &str, tag: &str) -> Vec<&'a str> {
+        sql.match_indices(marker)
+            .filter(|(offset, _)| *offset == 0 || sql[..*offset].ends_with('\n'))
+            .map(|(offset, _)| {
+                let rest = &sql[offset..];
+                let dollar = rest.find(tag);
+                let c_body = rest.find("AS 'MODULE_PATHNAME'");
+                let end = match (dollar, c_body) {
+                    (_, Some(c)) if dollar.is_none_or(|d| c < d) => {
+                        rest[c..].find(';').map(|e| c + e + 1)
+                    }
+                    (Some(d), _) => rest[d + tag.len()..]
+                        .find(tag)
+                        .map(|close| d + tag.len() + close)
+                        .and_then(|close| rest[close..].find(';').map(|e| close + e + 1)),
+                    _ => None,
+                };
+                &rest[..end.unwrap_or(rest.len())]
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_upgrade_carries_every_current_gfs_and_gfs_sync_function() {
+        let functions = statement_blocks(GFS_SCHEMA_SQL, "CREATE FUNCTION gfs.", "$$");
+        assert!(
+            functions.len() >= 40,
+            "found only {} gfs functions",
+            functions.len()
+        );
+        for block in functions {
+            let replaced = block.replacen("CREATE FUNCTION", "CREATE OR REPLACE FUNCTION", 1);
+            assert!(
+                GFS_UPGRADE_SQL.contains(&replaced),
+                "upgrade_0_5_4.sql is stale for {}; run crates/extensions/gfs/gen_upgrade_sql.py",
+                block.lines().next().unwrap_or_default()
+            );
+        }
+        for block in statement_blocks(
+            CLONE_BOOTSTRAP_TMPL,
+            "CREATE OR REPLACE FUNCTION gfs_sync.",
+            "$fn$",
+        ) {
+            assert!(
+                GFS_UPGRADE_SQL.contains(block),
+                "upgrade_0_5_4.sql is stale for {}; run crates/extensions/gfs/gen_upgrade_sql.py",
+                block.lines().next().unwrap_or_default()
+            );
+        }
+        for step in [
+            "REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON ALL TABLES IN SCHEMA gfs FROM PUBLIC;",
+            "EXECUTE pg_catalog.format('ALTER EXTENSION %I SET SCHEMA gfs_ext', ext);",
+            "PERFORM gfs.hand_shadow_to_gfs_shadow(shadow);",
+            "DELETE FROM gfs.cached_predicate WHERE pred NOT LIKE '{%';",
+        ] {
+            assert!(
+                GFS_UPGRADE_SQL.contains(step),
+                "the upgrade must run `{step}`"
+            );
+        }
+    }
+
     #[test]
     fn upkeep_alters_and_truncates_customer_tables_only_as_their_owner() {
         assert!(
