@@ -1905,55 +1905,538 @@ mod tests {
         );
     }
 
-    #[test]
-    fn management_ddl_pins_search_path_off_public() {
-        use gfs_domain::model::db_user::{
-            GrantSpec, GrantableObject, Privilege, RolePreset, RoleSpec,
-        };
+    const CLIENT_TOOLS_AND_SQL_BUILDERS: &[&str] = &[
+        "psql",
+        "pg_dump",
+        "pg_restore",
+        "query_in_instance_command",
+        "management_sql_command",
+        "management_tuples_command",
+        "management_stdin_command",
+    ];
+
+    const EXEMPT_FROM_THE_PIN: &[(&str, &str)] = &[
+        (
+            "query_in_instance_command",
+            "customer /query: the customer's SQL resolves names through the customer's own search path",
+        ),
+        (
+            "query_in_instance_stdin_command",
+            "customer /query with its SQL on stdin: same search path as the customer's own session",
+        ),
+        (
+            "psql_stdin_instance_command",
+            "the psql of the customer /query on stdin; management SQL on stdin goes through pinned_instance_psql",
+        ),
+        (
+            "query_client_command",
+            "the customer's interactive terminal, opened with the customer's credentials",
+        ),
+        (
+            "import_spec",
+            "data steps: a customer SQL file through psql -f, pg_restore, and a \\copy into the customer's schema",
+        ),
+        (
+            "export_spec",
+            "data step: pg_dump, which empties its own search path before it reads",
+        ),
+        (
+            "supported_export_formats",
+            "format descriptions shown to the user, no command",
+        ),
+        (
+            "supported_import_formats",
+            "format descriptions shown to the user, no command",
+        ),
+    ];
+
+    const EXEMPT_STEPS_OF_PRIVILEGED_BUILDERS: &[(&str, &str, usize, &str)] = &[
+        (
+            "clone_bootstrap_spec",
+            "pg_dump -h ",
+            1,
+            "data step: dumps the DDL of the remote source; pg_dump empties its own search path",
+        ),
+        (
+            "schema_extraction_spec",
+            "pg_dump -h ",
+            1,
+            "data step: dumps the DDL of the database; pg_dump empties its own search path",
+        ),
+    ];
+
+    const PIN_TEST_ROLE: &str = "pin_app";
+    const PIN_TEST_OWNER: &str = "pin_owner";
+    const PIN_TEST_TABLE: &str = "pin_probe";
+
+    fn pin_test_local_params() -> ConnectionParams {
+        ConnectionParams {
+            host: "127.0.0.1".into(),
+            port: 5432,
+            env: vec![
+                ("POSTGRES_USER".into(), "postgres".into()),
+                ("POSTGRES_PASSWORD".into(), "postgres".into()),
+                ("POSTGRES_DB".into(), "postgres".into()),
+            ],
+        }
+    }
+
+    fn pin_test_remote() -> RemoteSource {
+        RemoteSource {
+            host: "gfs-pin-source".into(),
+            port: 5432,
+            dbname: "app".into(),
+            user: "reader".into(),
+            password: "source-pw".into(),
+            schemas: vec!["shop".into()],
+            sslmode: None,
+        }
+    }
+
+    fn pin_test_table() -> GrantableObject {
+        GrantableObject::Table {
+            schema: "public".into(),
+            name: PIN_TEST_TABLE.into(),
+        }
+    }
+
+    struct BuiltCommand {
+        shell: String,
+        stdin: Option<String>,
+    }
+
+    impl From<String> for BuiltCommand {
+        fn from(shell: String) -> Self {
+            Self { shell, stdin: None }
+        }
+    }
+
+    impl From<StdinCommand> for BuiltCommand {
+        fn from(built: StdinCommand) -> Self {
+            Self {
+                shell: built.command,
+                stdin: Some(built.stdin),
+            }
+        }
+    }
+
+    fn built<T: Into<BuiltCommand>>(commands: impl IntoIterator<Item = T>) -> Vec<BuiltCommand> {
+        commands.into_iter().map(Into::into).collect()
+    }
+
+    fn privileged_commands() -> Vec<(&'static str, Vec<BuiltCommand>)> {
         let provider = PostgresqlProvider::new();
-        const PIN: &str = r#"PGOPTIONS="-c search_path=pg_catalog,pg_temp""#;
+        let local = pin_test_local_params();
+        let owner = Some(PIN_TEST_OWNER);
+        vec![
+            (
+                "container_startup_probes",
+                built(
+                    provider
+                        .container_startup_probes()
+                        .iter()
+                        .map(|probe| probe.to_string()),
+                ),
+            ),
+            (
+                "pinned_instance_psql",
+                built([PostgresqlProvider::pinned_instance_psql(
+                    "",
+                    "-c 'SELECT 1;'",
+                )]),
+            ),
+            (
+                "management_sql_command",
+                built([provider.management_sql_command("SELECT 1;").unwrap()]),
+            ),
+            (
+                "management_tuples_command",
+                built([provider.management_tuples_command("SELECT 1;").unwrap()]),
+            ),
+            (
+                "management_stdin_command",
+                built([PostgresqlProvider::management_stdin_command(
+                    "SELECT 1;".into(),
+                )]),
+            ),
+            (
+                "psql_inline_instance_command",
+                built([provider.psql_inline_instance_command("SELECT 1").unwrap()]),
+            ),
+            (
+                "bootstrap_deploy_env_command",
+                built([provider
+                    .bootstrap_deploy_env_command(&DeployEnvSpec {
+                        owner: PIN_TEST_OWNER.into(),
+                        owner_password: "owner-pw".into(),
+                        group: "pin_group".into(),
+                        database: "postgres".into(),
+                    })
+                    .unwrap()]),
+            ),
+            (
+                "create_role_command",
+                built([provider
+                    .create_role_command(&RoleSpec {
+                        username: PIN_TEST_ROLE.into(),
+                        password: "pw".into(),
+                        preset: Some(RolePreset::Readwrite),
+                        default_privileges_owner: owner.map(str::to_string),
+                    })
+                    .unwrap()]),
+            ),
+            (
+                "alter_password_command",
+                built([provider
+                    .alter_password_command(PIN_TEST_ROLE, "new-pw")
+                    .unwrap()]),
+            ),
+            (
+                "apply_preset_command",
+                built([provider
+                    .apply_preset_command(PIN_TEST_ROLE, RolePreset::Readonly, owner)
+                    .unwrap()]),
+            ),
+            (
+                "grant_command",
+                built([
+                    provider
+                        .grant_command(&GrantSpec {
+                            role: PIN_TEST_ROLE.into(),
+                            object: pin_test_table(),
+                            privileges: vec![Privilege::Select],
+                            with_grant_option: false,
+                            apply_to_future: None,
+                        })
+                        .unwrap(),
+                    provider
+                        .grant_command(&GrantSpec {
+                            role: PIN_TEST_ROLE.into(),
+                            object: GrantableObject::Database,
+                            privileges: vec![Privilege::Connect],
+                            with_grant_option: false,
+                            apply_to_future: None,
+                        })
+                        .unwrap(),
+                ]),
+            ),
+            (
+                "list_roles_command",
+                built([provider.list_roles_command().unwrap()]),
+            ),
+            (
+                "user_verifier_command",
+                built([provider.user_verifier_command(PIN_TEST_ROLE).unwrap()]),
+            ),
+            (
+                "list_privileges_command",
+                built([provider.list_privileges_command(PIN_TEST_ROLE).unwrap()]),
+            ),
+            (
+                "revoke_command",
+                built([provider
+                    .revoke_command(&RevokeSpec {
+                        role: PIN_TEST_ROLE.into(),
+                        object: pin_test_table(),
+                        privileges: vec![Privilege::Select],
+                        cascade: false,
+                    })
+                    .unwrap()]),
+            ),
+            (
+                "terminate_user_sessions_command",
+                built([provider
+                    .terminate_user_sessions_command(PIN_TEST_ROLE)
+                    .unwrap()]),
+            ),
+            (
+                "disable_login_command",
+                built([provider.disable_login_command(PIN_TEST_ROLE).unwrap()]),
+            ),
+            (
+                "quarantine_role_command",
+                built([provider
+                    .quarantine_role_command(PIN_TEST_ROLE, "quarantine-pw")
+                    .unwrap()]),
+            ),
+            (
+                "drop_role_command",
+                built([provider.drop_role_command(PIN_TEST_ROLE, owner).unwrap()]),
+            ),
+            (
+                "prepare_for_snapshot",
+                built(provider.prepare_for_snapshot(&local).unwrap()),
+            ),
+            (
+                "schema_extraction_spec",
+                built([provider
+                    .schema_extraction_spec(&local)
+                    .unwrap()
+                    .unwrap()
+                    .command]),
+            ),
+            (
+                "clone_bootstrap_spec",
+                built([provider
+                    .clone_bootstrap_spec(&local, &pin_test_remote())
+                    .unwrap()
+                    .command]),
+            ),
+            (
+                "lazy_clone_detach_in_instance_commands",
+                built(provider.lazy_clone_detach_in_instance_commands().unwrap()),
+            ),
+        ]
+    }
 
-        // Every privileged DDL builder runs its psql session with search_path
-        // pinned to pg_catalog so a client-created object in `public` cannot
-        // shadow an unqualified name the statement resolves (CVE-2018-1058).
-        let create = provider
-            .create_role_command(&RoleSpec {
-                username: "app_rw".into(),
-                password: "pw".into(),
-                preset: Some(RolePreset::Readwrite),
-                default_privileges_owner: None,
+    fn exempt_commands() -> Vec<(&'static str, Vec<String>)> {
+        let provider = PostgresqlProvider::new();
+        let local = pin_test_local_params();
+        vec![
+            (
+                "query_in_instance_command",
+                vec![
+                    provider
+                        .query_in_instance_command("SELECT 1;", None)
+                        .unwrap(),
+                    provider
+                        .query_in_instance_command("SELECT 1;", Some("app"))
+                        .unwrap(),
+                ],
+            ),
+            (
+                "query_in_instance_stdin_command",
+                vec![
+                    provider
+                        .query_in_instance_stdin_command("SELECT 1;", None)
+                        .unwrap()
+                        .command,
+                    provider
+                        .query_in_instance_stdin_command("SELECT 1;", Some("app"))
+                        .unwrap()
+                        .command,
+                ],
+            ),
+            (
+                "psql_stdin_instance_command",
+                vec![PostgresqlProvider::psql_stdin_instance_command(None)],
+            ),
+            (
+                "import_spec",
+                ["sql", "custom", "csv"]
+                    .iter()
+                    .map(|format| provider.import_spec(&local, format, "in").unwrap().command)
+                    .collect(),
+            ),
+            (
+                "export_spec",
+                ["sql", "custom", "schema"]
+                    .iter()
+                    .map(|format| provider.export_spec(&local, format).unwrap().command)
+                    .collect(),
+            ),
+        ]
+    }
+
+    fn psql_invocations(command: &str) -> usize {
+        command.matches("psql -").count()
+    }
+
+    fn psql_invocations_started_without_the_pin(command: &str) -> usize {
+        command
+            .lines()
+            .map(|line| {
+                line.match_indices("psql -")
+                    .filter(|(at, _)| !line[..*at].contains(MANAGEMENT_SEARCH_PATH_PIN))
+                    .count()
             })
-            .expect("create")
-            .command;
-        assert!(create.contains(PIN), "create_role pins search_path");
+            .sum()
+    }
 
-        let alter = provider
-            .alter_password_command("app_rw", "new")
-            .expect("alter")
-            .command;
-        assert!(alter.contains(PIN), "alter_password pins search_path");
+    fn declared_function_name(code: &str) -> Option<String> {
+        let after_fn = [
+            "pub(crate) async fn ",
+            "pub async fn ",
+            "pub(crate) fn ",
+            "pub fn ",
+            "async fn ",
+            "fn ",
+        ]
+        .iter()
+        .find_map(|prefix| code.strip_prefix(prefix))?;
+        let name: String = after_fn
+            .chars()
+            .take_while(|c| c.is_alphanumeric() || *c == '_')
+            .collect();
+        (!name.is_empty()).then_some(name)
+    }
 
-        let drop = provider.drop_role_command("app_rw", None).expect("drop");
-        assert!(drop.contains(PIN), "drop_role pins search_path");
+    fn code_lines_naming(source: &str, tokens: &[&str]) -> Vec<(String, String)> {
+        let non_test_source = source.split("#[cfg(test)]").next().unwrap_or(source);
+        let mut function = String::from("<module>");
+        let mut named = Vec::new();
+        for line in non_test_source.lines() {
+            let code = line.trim_start();
+            if line.starts_with('}') {
+                function = String::from("<module>");
+                continue;
+            }
+            if code.starts_with("//") {
+                continue;
+            }
+            if let Some(name) = declared_function_name(code) {
+                function = name;
+            }
+            if tokens.iter().any(|token| code.contains(token)) {
+                named.push((function.clone(), code.to_string()));
+            }
+        }
+        named
+    }
 
-        let preset = provider
-            .apply_preset_command("app_rw", RolePreset::Readonly, Some("owner"))
-            .expect("preset");
-        assert!(preset.contains(PIN), "apply_preset pins search_path");
+    fn pin_violations_of_built_commands() -> Vec<String> {
+        let mut violations = Vec::new();
+        for (builder, commands) in privileged_commands() {
+            let exempt_steps: Vec<_> = EXEMPT_STEPS_OF_PRIVILEGED_BUILDERS
+                .iter()
+                .filter(|(of, ..)| *of == builder)
+                .collect();
+            if commands
+                .iter()
+                .map(|c| psql_invocations(&c.shell))
+                .sum::<usize>()
+                == 0
+            {
+                violations.push(format!(
+                    "{builder}: listed as privileged but starts no psql"
+                ));
+            }
+            for built in &commands {
+                let command = &built.shell;
+                let reads_stdin = command.contains(" -f -");
+                let carries_stdin = built.stdin.as_deref().is_some_and(|sql| !sql.is_empty());
+                if reads_stdin != carries_stdin {
+                    violations.push(format!(
+                        "{builder}: psql reads stdin: {reads_stdin}, SQL supplied on stdin: {carries_stdin}"
+                    ));
+                }
+                let pins = command.matches(MANAGEMENT_SEARCH_PATH_PIN).count();
+                let unpinned = psql_invocations_started_without_the_pin(command);
+                if unpinned > 0 || pins != psql_invocations(command) {
+                    violations.push(format!(
+                        "{builder}: {} psql for {pins} pin(s), {unpinned} started without the pin",
+                        psql_invocations(command)
+                    ));
+                }
+                for tool in ["pg_dump -h ", "pg_restore -h "] {
+                    let expected = exempt_steps
+                        .iter()
+                        .filter(|(_, step, ..)| *step == tool)
+                        .map(|(_, _, count, _)| *count)
+                        .sum::<usize>();
+                    if command.matches(tool).count() != expected {
+                        violations.push(format!(
+                            "{builder}: {} `{tool}` step(s), {expected} exempted with a reason",
+                            command.matches(tool).count()
+                        ));
+                    }
+                }
+            }
+        }
+        for (builder, commands) in exempt_commands() {
+            if commands
+                .iter()
+                .any(|c| c.contains(MANAGEMENT_SEARCH_PATH_PIN))
+            {
+                violations.push(format!(
+                    "{builder}: exempt because it runs customer SQL, yet it pins the search path"
+                ));
+            }
+        }
+        violations
+    }
 
-        let grant = provider
-            .grant_command(&GrantSpec {
-                role: "app_rw".into(),
-                object: GrantableObject::Table {
-                    schema: "public".into(),
-                    name: "t".into(),
-                },
-                privileges: vec![Privilege::Select],
-                with_grant_option: false,
-                apply_to_future: None,
+    fn pin_violations_of_the_provider_source(source: &str) -> Vec<String> {
+        let privileged: Vec<&str> = privileged_commands()
+            .iter()
+            .map(|(name, _)| *name)
+            .collect();
+        let exempt: Vec<&str> = EXEMPT_FROM_THE_PIN.iter().map(|(name, _)| *name).collect();
+        let named = code_lines_naming(source, CLIENT_TOOLS_AND_SQL_BUILDERS);
+        let mut violations = Vec::new();
+        for (function, code) in &named {
+            if !privileged.contains(&function.as_str()) && !exempt.contains(&function.as_str()) {
+                violations.push(format!(
+                    "{function}: neither a listed privileged builder nor an exemption: {code}"
+                ));
+            }
+        }
+        for listed in privileged.iter().chain(exempt.iter()) {
+            if !named.iter().any(|(function, _)| function == listed) {
+                violations.push(format!(
+                    "{listed}: listed but absent from the provider source"
+                ));
+            }
+            if privileged.contains(listed) && exempt.contains(listed) {
+                violations.push(format!("{listed}: both privileged and exempt"));
+            }
+        }
+        for (name, reason) in EXEMPT_FROM_THE_PIN {
+            if reason.trim().is_empty() {
+                violations.push(format!("{name}: exemption without a reason"));
+            }
+        }
+        for (builder, step, _, reason) in EXEMPT_STEPS_OF_PRIVILEGED_BUILDERS {
+            if reason.trim().is_empty() || !privileged.contains(builder) {
+                violations.push(format!(
+                    "{builder}: `{step}` exempted without a reason or a builder"
+                ));
+            }
+        }
+        violations
+    }
+
+    fn pin_violations_of_the_cli_source(source: &str) -> Vec<String> {
+        let pinned_psql = "{MANAGEMENT_SEARCH_PATH_PIN} psql ";
+        code_lines_naming(source, &["psql", "pg_dump", "pg_restore"])
+            .into_iter()
+            .filter(|(function, code)| {
+                function != "source_sql_command"
+                    || code.matches("psql ").count() != code.matches(pinned_psql).count()
             })
-            .expect("grant");
-        assert!(grant.contains(PIN), "grant pins search_path");
+            .map(|(function, code)| {
+                format!("cmd_source.rs {function}: psql without the pin: {code}")
+            })
+            .collect()
+    }
+
+    #[test]
+    fn every_privileged_psql_is_pinned() {
+        let mut violations = pin_violations_of_built_commands();
+        violations.extend(pin_violations_of_the_provider_source(include_str!(
+            "postgresql.rs"
+        )));
+        violations.extend(pin_violations_of_the_cli_source(include_str!(
+            "../../../applications/cli/src/commands/cmd_source.rs"
+        )));
+        assert!(violations.is_empty(), "\n{}", violations.join("\n"));
+    }
+
+    #[test]
+    fn the_source_scan_flags_a_client_tool_outside_the_listed_builders() {
+        let provider_source = "impl P {\n    fn new_report_command(&self) -> String {\n        format!(\"psql -c 'SELECT 1'\")\n    }\n}\n";
+        let cli_source = "async fn run_other_sql() {\n    let cmd = \"psql -U postgres\";\n}\n";
+
+        let provider_violations = pin_violations_of_the_provider_source(provider_source);
+        let cli_violations = pin_violations_of_the_cli_source(cli_source);
+
+        assert!(
+            provider_violations
+                .iter()
+                .any(|v| v.starts_with("new_report_command:")),
+            "{provider_violations:?}"
+        );
+        assert_eq!(cli_violations.len(), 1, "{cli_violations:?}");
     }
 
     #[test]
