@@ -2680,6 +2680,64 @@ mod tests {
     }
 
     #[test]
+    fn gfs_definer_owns_every_security_definer_and_trigger_function() {
+        let statements: Vec<String> = GFS_SCHEMA_SQL
+            .split("CREATE FUNCTION ")
+            .skip(1)
+            .map(|chunk| chunk.split("$$").next().unwrap_or_default().to_string())
+            .collect();
+        assert!(
+            !statements.is_empty(),
+            "no CREATE FUNCTION found -- has schema.sql moved?"
+        );
+        let privileged: Vec<String> = statements
+            .iter()
+            .filter(|header| {
+                header.contains("SECURITY DEFINER") || header.contains("RETURNS trigger")
+            })
+            .map(|header| {
+                header
+                    .split('(')
+                    .next()
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string()
+            })
+            .collect();
+        assert!(
+            privileged.iter().any(|name| name == "gfs.note_tombstone"),
+            "the tombstone trigger must be found: {privileged:?}"
+        );
+        for name in &privileged {
+            let reassigned = GFS_SCHEMA_SQL.lines().map(str::trim).any(|line| {
+                line.starts_with(&format!("ALTER FUNCTION {name}("))
+                    && line.ends_with("OWNER TO gfs_definer;")
+            });
+            assert!(
+                reassigned,
+                "{name} is SECURITY DEFINER or a trigger and must be owned by gfs_definer, never by the superuser that created the extension"
+            );
+        }
+    }
+
+    #[test]
+    fn tombstone_trigger_reads_only_the_key_columns() {
+        let body = GFS_SCHEMA_SQL
+            .split("CREATE FUNCTION gfs.note_tombstone()")
+            .nth(1)
+            .and_then(|rest| rest.split("END $$;").next())
+            .expect("gfs.note_tombstone must be defined in schema.sql");
+        assert!(
+            !body.contains("to_jsonb(OLD)"),
+            "converting the whole deleted row runs every column's cast or output function:\n{body}"
+        );
+        assert!(
+            body.contains("indisprimary"),
+            "the key columns come from the primary key:\n{body}"
+        );
+    }
+
+    #[test]
     fn public_grant_matrix_is_per_verb_and_withholds_delete_on_clone_source() {
         // The copy-on-read planner hook does bookkeeping writes on what the caller
         // experiences as a plain SELECT, so a non-superuser tenant needs them. The

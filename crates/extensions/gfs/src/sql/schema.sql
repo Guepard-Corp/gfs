@@ -1583,16 +1583,19 @@ CREATE TABLE gfs.tombstone (
 );
 COMMENT ON TABLE gfs.tombstone IS 'PRIMARY KEYs of locally-deleted rows; hydration excludes them so a local DELETE is never resurrected';
 
+-- Key columns only: to_jsonb(OLD) would run an owner-defined cast or output function on every column.
 CREATE FUNCTION gfs.note_tombstone() RETURNS trigger LANGUAGE plpgsql
 SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
-DECLARE pkcols text[]; pkjson jsonb;
+DECLARE pkargs text; pkjson jsonb;
 BEGIN
-    SELECT array_agg(a.attname) INTO pkcols
-      FROM pg_index i JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = ANY(i.indkey)
+    SELECT string_agg(format('%L, pg_catalog.to_jsonb(($1).%I)', a.attname, a.attname), ', ' ORDER BY k.ord)
+      INTO pkargs
+      FROM pg_index i
+     CROSS JOIN LATERAL unnest(i.indkey::int2[]) WITH ORDINALITY AS k(attnum, ord)
+      JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = k.attnum
      WHERE i.indrelid = TG_RELID AND i.indisprimary;
-    IF pkcols IS NULL THEN RETURN OLD; END IF;            -- keyless table: nothing to tombstone
-    SELECT jsonb_object_agg(k, v) INTO pkjson
-      FROM jsonb_each(to_jsonb(OLD)) AS j(k, v) WHERE k = ANY(pkcols);
+    IF pkargs IS NULL THEN RETURN OLD; END IF;            -- keyless table: nothing to tombstone
+    EXECUTE 'SELECT pg_catalog.jsonb_build_object(' || pkargs || ')' INTO pkjson USING OLD;
     INSERT INTO gfs.tombstone(relid, pk) VALUES (TG_RELID, pkjson) ON CONFLICT DO NOTHING;
     RETURN OLD;
 END $$;
@@ -2095,7 +2098,7 @@ GRANT SELECT ON gfs.clone_source, gfs.cached, gfs.cached_predicate, gfs.copy_que
 -- Claiming coverage (INSERT on cached), flagging clone_source and recording a
 -- tombstone are never PUBLIC: a reader could otherwise mark a table copied and be
 -- served an empty heap. identity.rs runs those writes as the extension owner and
--- gfs.note_tombstone is SECURITY DEFINER.
+-- gfs.note_tombstone is SECURITY DEFINER, owned by gfs_definer.
 --
 -- Everything else stays read-only. drift_state, drift_notes, source_baseline and
 -- source_table_baseline are written only by functions reached from the background
@@ -2111,3 +2114,16 @@ GRANT UPDATE         ON gfs.clone_stats TO PUBLIC;
 GRANT DELETE         ON gfs.cached TO PUBLIC;
 GRANT INSERT, DELETE ON gfs.copy_queue TO PUBLIC;
 GRANT INSERT, UPDATE ON gfs.cached_predicate, gfs.copy_watermark TO PUBLIC;
+
+-- SECURITY DEFINER and trigger functions never belong to a superuser (RFC 0044 D11 rule 0).
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'gfs_definer') THEN
+        CREATE ROLE gfs_definer NOLOGIN NOSUPERUSER NOINHERIT NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS;
+    END IF;
+END $$;
+GRANT USAGE ON SCHEMA gfs TO gfs_definer;
+GRANT SELECT, UPDATE ON gfs.budget TO gfs_definer;
+GRANT INSERT ON gfs.tombstone TO gfs_definer;
+ALTER FUNCTION gfs.take_token() OWNER TO gfs_definer;
+ALTER FUNCTION gfs.note_tombstone() OWNER TO gfs_definer;
