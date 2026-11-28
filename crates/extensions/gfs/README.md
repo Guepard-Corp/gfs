@@ -101,6 +101,14 @@ root in `lib.rs`, the rest by concern):
 
 - `Cargo.toml`, `.cargo/config.toml`, `gfs.control` — pgrx crate config.
 - `Dockerfile` — package into a `postgres:16` image with the extension.
+- `gfs-tls-entrypoint.sh` — image entrypoint: offers TLS, runs
+  `gfs-unpack-extensions.sh`, then hands off to the stock entrypoint.
+- `gfs-unpack-extensions.sh` — on-demand extensions. When
+  `/var/lib/postgresql/data/.guepard_extensions/installed.json` exists (the
+  data mount root, whatever `PGDATA` is; `GFS_EXTENSIONS_DIR` overrides it),
+  every recorded `<name>-<version>.tar.zst` is checked against its SHA-256 and
+  unpacked at `/` before `postgres` starts, then `ldconfig` runs. A missing or
+  corrupt archive stops the start. Proven by `extension_start_test.sh <major>`.
 - **[`BENCHMARKS.md`](BENCHMARKS.md)** — how to run the benchmark
   (`examples/benchmark-explorer`, UI or headless) and the validation suite
   (`tpch_validate.sh` / `chaos_test.sh` / `write_safety_test.sh`).

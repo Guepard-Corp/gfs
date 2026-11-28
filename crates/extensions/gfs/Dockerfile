@@ -65,6 +65,6 @@ RUN test -f /usr/share/postgresql/${PG_MAJOR}/extension/gfs.control \
 LABEL run.guepard.gfs.pg_major="${PG_MAJOR}"
 
 # TLS offered on every start (self-signed unless a cert is mounted); see the script.
-COPY gfs-tls-entrypoint.sh /usr/local/bin/gfs-tls-entrypoint.sh
+COPY gfs-tls-entrypoint.sh gfs-unpack-extensions.sh /usr/local/bin/
 ENTRYPOINT ["gfs-tls-entrypoint.sh"]
 CMD ["postgres"]

@@ -36,6 +36,8 @@ chmod 0600 "$dir/server.key"
 # Postgres refuses a key not owned by its own user (or root with 0640).
 [ "$(id -u)" = 0 ] && chown postgres:postgres "$dir/server.crt" "$dir/server.key"
 
+gfs-unpack-extensions.sh
+
 exec docker-entrypoint.sh postgres "$@" \
   -c ssl=on \
   -c "ssl_cert_file=$dir/server.crt" \
