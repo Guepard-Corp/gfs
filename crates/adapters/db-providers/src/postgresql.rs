@@ -2423,6 +2423,44 @@ mod tests {
     }
 
     #[test]
+    fn writes_the_privileged_commands_the_live_pin_test_runs() {
+        let Some(directory) = std::env::var_os("GFS_PIN_COMMANDS_DIR") else {
+            return;
+        };
+        let directory = std::path::PathBuf::from(directory);
+        let write_command = |name: &str, command: BuiltCommand| {
+            std::fs::write(directory.join(format!("{name}.sh")), command.shell).unwrap();
+            if let Some(stdin) = command.stdin {
+                std::fs::write(directory.join(format!("{name}.stdin")), stdin).unwrap();
+            }
+        };
+        let mut position = 0;
+        for (builder, commands) in privileged_commands() {
+            for command in commands {
+                position += 1;
+                write_command(&format!("{position:02}-{builder}"), command);
+            }
+        }
+        let provider = PostgresqlProvider::new();
+        let customer_sql = "SELECT left(rolname, 3) FROM pg_roles LIMIT 1;";
+        write_command(
+            "customer-query",
+            provider
+                .query_in_instance_command(customer_sql, None)
+                .unwrap()
+                .into(),
+        );
+        write_command(
+            "customer-query-on-stdin",
+            provider
+                .query_in_instance_stdin_command(customer_sql, None)
+                .unwrap()
+                .into(),
+        );
+        std::fs::write(directory.join("pin.txt"), MANAGEMENT_SEARCH_PATH_PIN).unwrap();
+    }
+
+    #[test]
     fn the_source_scan_flags_a_client_tool_outside_the_listed_builders() {
         let provider_source = "impl P {\n    fn new_report_command(&self) -> String {\n        format!(\"psql -c 'SELECT 1'\")\n    }\n}\n";
         let cli_source = "async fn run_other_sql() {\n    let cmd = \"psql -U postgres\";\n}\n";
