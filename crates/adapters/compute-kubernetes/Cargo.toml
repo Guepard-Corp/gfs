@@ -24,4 +24,5 @@ serde_json = { workspace = true }
 
 
 [dev-dependencies]
+tempfile = { workspace = true }
 rustls = { version = "0.23", features = ["aws-lc-rs"] }

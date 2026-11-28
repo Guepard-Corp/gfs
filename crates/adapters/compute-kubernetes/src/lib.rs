@@ -18,6 +18,7 @@ use gfs_domain::ports::compute::{
     Compute, ComputeCapabilities, ComputeDefinition, ComputeError, ComputeResources, ExecOutput,
     InstanceConnectionInfo, InstanceId, InstanceState, InstanceStatus, LogEntry, LogStream,
     LogsOptions, NodeAllocation, PortMapping, Result, RuntimeDescriptor, StartOptions,
+    validate_instance_file_target,
 };
 use k8s_openapi::api::apps::v1::StatefulSet;
 use k8s_openapi::api::core::v1::{
@@ -391,6 +392,24 @@ fn task_container_exit_code(pod: &Pod) -> Option<i32> {
                 .and_then(|state| state.terminated.as_ref())
                 .map(|terminated| terminated.exit_code)
         })
+}
+
+const STDIN_BUFFER_BYTES: usize = 64 * 1024;
+
+fn put_file_command(destination_dir: &Path, file_name: &str, byte_count: usize) -> Vec<String> {
+    let dir = destination_dir.display();
+    let target = format!("{dir}/{file_name}");
+    let partial = format!("{dir}/.{file_name}.partial");
+    // `head -c` ends by itself: on the v4 exec protocol the end of stdin cannot be signalled.
+    let receive = match byte_count {
+        0 => format!("mkdir -p {dir} && : > {partial}"),
+        _ => format!("mkdir -p {dir} && head -c {byte_count} > {partial}"),
+    };
+    let check_size = format!("[ \"$(wc -c < {partial})\" -eq {byte_count} ]");
+    let script = format!(
+        "{receive} && {check_size} && mv -f {partial} {target} || {{ rm -f {partial}; exit 1; }}"
+    );
+    vec!["/bin/sh".to_string(), "-c".to_string(), script]
 }
 
 /// Map a kube exec status-channel result to the command's real exit code.
@@ -1848,6 +1867,108 @@ impl KubernetesCompute {
     }
 }
 
+impl KubernetesCompute {
+    async fn exec_in_db_container(
+        &self,
+        id: &InstanceId,
+        argv: Vec<String>,
+        stdin: Option<&[u8]>,
+    ) -> Result<ExecOutput> {
+        let pod = self.wait_ready_pod_name(&id.0).await?;
+        let pods = self.api_pods();
+        let ap = AttachParams::default()
+            .container("db")
+            .stderr(true)
+            .stdout(true)
+            .stdin(stdin.is_some())
+            .max_stdin_buf_size(STDIN_BUFFER_BYTES)
+            .tty(false);
+        // The kubelet stream can still reject the WebSocket upgrade (400) for a
+        // moment after the pod reports Ready; retry transient upgrade failures.
+        let mut attached = {
+            let mut attempt = 0;
+            loop {
+                match pods.exec(&pod, argv.clone(), &ap).await {
+                    Ok(a) => break a,
+                    Err(e) if attempt < 5 => {
+                        attempt += 1;
+                        // Exponential backoff (200ms, 400ms, 800ms, …) instead of a
+                        // flat 2s. The upgrade rejection right after a pod reports
+                        // Ready is almost always transient and clears in well under
+                        // a second, so a short first retry avoids adding a fixed ~2s
+                        // tail to the common case while still backing off if the
+                        // failure genuinely persists.
+                        let backoff = std::time::Duration::from_millis(200u64 << (attempt - 1));
+                        tokio::time::sleep(backoff).await;
+                        tracing::debug!("k8s exec upgrade retry {attempt}/5 in {backoff:?}: {e}");
+                    }
+                    Err(e) => {
+                        return Err(ComputeError::Internal(format!("k8s exec failed: {e}")));
+                    }
+                }
+            }
+        };
+
+        // Take the status channel BEFORE draining stdout/stderr; the kubelet sends
+        // the exec `Status` (carrying the real exit code) on the v4 error channel
+        // when the process exits. Awaited after the streams are fully read.
+        let status_fut = attached.take_status();
+
+        // Kept open until the status is read: on the v4 exec protocol, closing stdin drops it.
+        let mut stdin_writer = attached.stdin();
+        let stdin_outcome = match (stdin, stdin_writer.as_mut()) {
+            (Some(content), Some(writer)) => {
+                use tokio::io::AsyncWriteExt;
+                writer.write_all(content).await
+            }
+            (Some(_), None) => Err(std::io::Error::other("k8s exec stdin was not attached")),
+            (None, _) => Ok(()),
+        };
+
+        let mut stdout = String::new();
+        let mut stderr = String::new();
+        if let Some(mut reader) = attached.stdout() {
+            let mut buf = Vec::new();
+            use tokio::io::AsyncReadExt;
+            reader
+                .read_to_end(&mut buf)
+                .await
+                .map_err(ComputeError::Io)?;
+            stdout = String::from_utf8_lossy(&buf).into_owned();
+        }
+        if let Some(mut reader) = attached.stderr() {
+            let mut buf = Vec::new();
+            use tokio::io::AsyncReadExt;
+            reader
+                .read_to_end(&mut buf)
+                .await
+                .map_err(ComputeError::Io)?;
+            stderr = String::from_utf8_lossy(&buf).into_owned();
+        }
+
+        // Recover the command's real exit code from the exec status channel (see
+        // `exit_code_from_exec_status`). Without it the caller (e.g. `gfs query`)
+        // can't tell a failed SQL statement from an empty result.
+        let exit_code = match status_fut {
+            Some(fut) => exit_code_from_exec_status(fut.await),
+            // No status channel at all (should not happen for a normal exec) —
+            // treat as failure rather than a silent success.
+            None => 1,
+        };
+
+        drop(stdin_writer);
+        if exit_code == 0 {
+            stdin_outcome.map_err(ComputeError::Io)?;
+        }
+
+        Ok(ExecOutput {
+            exit_code,
+            stdout,
+            stderr,
+        })
+    }
+}
+
 #[async_trait]
 impl Compute for KubernetesCompute {
     async fn instances_for_repo(&self, repo: &Path) -> Result<Vec<InstanceId>> {
@@ -2133,88 +2254,29 @@ impl Compute for KubernetesCompute {
         command: &str,
         _user: Option<&str>,
     ) -> Result<ExecOutput> {
-        let pod = self.wait_ready_pod_name(&id.0).await?;
-        let pods = self.api_pods();
-        let ap = AttachParams::default()
-            .container("db")
-            .stderr(true)
-            .stdout(true)
-            .stdin(false)
-            .tty(false);
-        // The kubelet stream can still reject the WebSocket upgrade (400) for a
-        // moment after the pod reports Ready; retry transient upgrade failures.
-        let mut attached = {
-            let mut attempt = 0;
-            loop {
-                match pods
-                    .exec(
-                        &pod,
-                        vec!["/bin/sh".to_string(), "-c".to_string(), command.to_string()],
-                        &ap,
-                    )
-                    .await
-                {
-                    Ok(a) => break a,
-                    Err(e) if attempt < 5 => {
-                        attempt += 1;
-                        // Exponential backoff (200ms, 400ms, 800ms, …) instead of a
-                        // flat 2s. The upgrade rejection right after a pod reports
-                        // Ready is almost always transient and clears in well under
-                        // a second, so a short first retry avoids adding a fixed ~2s
-                        // tail to the common case while still backing off if the
-                        // failure genuinely persists.
-                        let backoff = std::time::Duration::from_millis(200u64 << (attempt - 1));
-                        tokio::time::sleep(backoff).await;
-                        tracing::debug!("k8s exec upgrade retry {attempt}/5 in {backoff:?}: {e}");
-                    }
-                    Err(e) => {
-                        return Err(ComputeError::Internal(format!("k8s exec failed: {e}")));
-                    }
-                }
-            }
-        };
+        let argv = vec!["/bin/sh".to_string(), "-c".to_string(), command.to_string()];
+        self.exec_in_db_container(id, argv, None).await
+    }
 
-        // Take the status channel BEFORE draining stdout/stderr; the kubelet sends
-        // the exec `Status` (carrying the real exit code) on the v4 error channel
-        // when the process exits. Awaited after the streams are fully read.
-        let status_fut = attached.take_status();
-
-        let mut stdout = String::new();
-        let mut stderr = String::new();
-        if let Some(mut reader) = attached.stdout() {
-            let mut buf = Vec::new();
-            use tokio::io::AsyncReadExt;
-            reader
-                .read_to_end(&mut buf)
-                .await
-                .map_err(ComputeError::Io)?;
-            stdout = String::from_utf8_lossy(&buf).into_owned();
+    async fn put_file(
+        &self,
+        id: &InstanceId,
+        destination_dir: &Path,
+        file_name: &str,
+        content: &[u8],
+    ) -> Result<()> {
+        validate_instance_file_target(destination_dir, file_name)?;
+        let argv = put_file_command(destination_dir, file_name, content.len());
+        let output = self.exec_in_db_container(id, argv, Some(content)).await?;
+        if output.exit_code == 0 {
+            return Ok(());
         }
-        if let Some(mut reader) = attached.stderr() {
-            let mut buf = Vec::new();
-            use tokio::io::AsyncReadExt;
-            reader
-                .read_to_end(&mut buf)
-                .await
-                .map_err(ComputeError::Io)?;
-            stderr = String::from_utf8_lossy(&buf).into_owned();
-        }
-
-        // Recover the command's real exit code from the exec status channel (see
-        // `exit_code_from_exec_status`). Without it the caller (e.g. `gfs query`)
-        // can't tell a failed SQL statement from an empty result.
-        let exit_code = match status_fut {
-            Some(fut) => exit_code_from_exec_status(fut.await),
-            // No status channel at all (should not happen for a normal exec) —
-            // treat as failure rather than a silent success.
-            None => 1,
-        };
-
-        Ok(ExecOutput {
-            exit_code,
-            stdout,
-            stderr,
-        })
+        Err(ComputeError::Internal(format!(
+            "put_file of '{file_name}' exited with {} in instance '{}': {}",
+            output.exit_code,
+            id.0,
+            output.stderr.trim()
+        )))
     }
 
     async fn describe_runtime(&self) -> Result<RuntimeDescriptor> {
@@ -2471,6 +2533,69 @@ impl KubernetesCompute {
 
 // Keep this crate linkable on all platforms.
 fn _unused(_p: &Path) {}
+
+#[cfg(test)]
+mod put_file_command_tests {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    use super::put_file_command;
+
+    fn run_with_open_stdin(argv: &[String], sent: &[u8]) -> bool {
+        let mut child = Command::new(&argv[0])
+            .args(&argv[1..])
+            .stdin(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(sent).unwrap();
+        stdin.flush().unwrap();
+        let has_succeeded = child.wait().unwrap().success();
+        drop(stdin);
+        has_succeeded
+    }
+
+    #[test]
+    fn writes_the_file_and_ends_while_stdin_stays_open() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("nested").join("extensions");
+        let content: Vec<u8> = (0..300_000).map(|i| (i % 251) as u8).collect();
+
+        let argv = put_file_command(&dir, "vector-0.8.7.tar.zst", content.len());
+
+        assert!(run_with_open_stdin(&argv, &content));
+        assert_eq!(
+            std::fs::read(dir.join("vector-0.8.7.tar.zst")).unwrap(),
+            content
+        );
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn replaces_an_existing_file() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("installed.json"), b"old and longer").unwrap();
+
+        let argv = put_file_command(root.path(), "installed.json", 2);
+
+        assert!(run_with_open_stdin(&argv, b"{}"));
+        assert_eq!(
+            std::fs::read(root.path().join("installed.json")).unwrap(),
+            b"{}"
+        );
+    }
+
+    #[test]
+    fn writes_an_empty_file() {
+        let root = tempfile::tempdir().unwrap();
+
+        let argv = put_file_command(root.path(), "empty", 0);
+
+        assert!(run_with_open_stdin(&argv, b""));
+        assert_eq!(std::fs::read(root.path().join("empty")).unwrap(), b"");
+    }
+}
 
 #[cfg(test)]
 mod tests {

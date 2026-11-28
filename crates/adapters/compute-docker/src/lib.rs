@@ -22,7 +22,7 @@ use futures_util::{StreamExt, TryStreamExt};
 use gfs_domain::ports::compute::{
     Compute, ComputeCapabilities, ComputeDefinition, ComputeError, ExecOutput,
     InstanceConnectionInfo, InstanceId, InstanceState, InstanceStatus, LogEntry, LogStream,
-    LogsOptions, Result, RuntimeDescriptor, StartOptions,
+    LogsOptions, Result, RuntimeDescriptor, StartOptions, validate_instance_file_target,
 };
 use tracing::instrument;
 
@@ -53,6 +53,20 @@ fn tar_link_target_is_safe(target: &Path) -> bool {
                 std::path::Component::Normal(_) | std::path::Component::CurDir
             )
         })
+}
+
+fn single_file_tar(file_name: &str, content: &[u8]) -> Result<Vec<u8>> {
+    let mut header = tar::Header::new_gnu();
+    header.set_size(content.len() as u64);
+    header.set_mode(0o644);
+    header.set_uid(0);
+    header.set_gid(0);
+    header.set_entry_type(tar::EntryType::Regular);
+    let mut builder = tar::Builder::new(Vec::with_capacity(content.len() + 2048));
+    builder
+        .append_data(&mut header, file_name, content)
+        .map_err(ComputeError::Io)?;
+    builder.into_inner().map_err(ComputeError::Io)
 }
 
 /// Host path string suitable for Docker bind mounts. Verbatim Windows paths
@@ -943,6 +957,31 @@ impl Compute for DockerCompute {
         self.run_exec_command(id, command, user).await
     }
 
+    #[instrument(skip(self, content), fields(bytes = content.len()))]
+    async fn put_file(
+        &self,
+        id: &InstanceId,
+        destination_dir: &Path,
+        file_name: &str,
+        content: &[u8],
+    ) -> Result<()> {
+        validate_instance_file_target(destination_dir, file_name)?;
+        let dir = destination_dir.to_string_lossy();
+        let partial_name = format!(".{file_name}.partial");
+
+        self.run_as_root(id, &format!("mkdir -p {dir}")).await?;
+        let options = bollard::query_parameters::UploadToContainerOptionsBuilder::default()
+            .path(&dir)
+            .build();
+        let archive = single_file_tar(&partial_name, content)?;
+        self.docker
+            .upload_to_container(&id.0, Some(options), bollard::body_full(archive.into()))
+            .await
+            .map_err(|e| classify(&id.0, e))?;
+        self.run_as_root(id, &format!("mv -f {dir}/{partial_name} {dir}/{file_name}"))
+            .await
+    }
+
     #[instrument(skip(self))]
     async fn read_deploy_credentials(&self, id: &InstanceId) -> Result<Vec<(String, String)>> {
         let info = self
@@ -1656,6 +1695,19 @@ impl Compute for DockerCompute {
 // ---------------------------------------------------------------------------
 
 impl DockerCompute {
+    async fn run_as_root(&self, id: &InstanceId, command: &str) -> Result<()> {
+        let output = self.run_exec_command(id, command, Some("root")).await?;
+        if output.exit_code == 0 {
+            return Ok(());
+        }
+        Err(ComputeError::Internal(format!(
+            "'{command}' exited with {} in instance '{}': {}",
+            output.exit_code,
+            id.0,
+            output.stderr.trim()
+        )))
+    }
+
     async fn run_exec_command(
         &self,
         id: &InstanceId,
@@ -1793,6 +1845,31 @@ impl DockerCompute {
             return Err(ComputeError::Internal(msg));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod single_file_tar_tests {
+    use std::io::Read;
+
+    use super::single_file_tar;
+
+    #[test]
+    fn holds_exactly_the_file_under_its_name_owned_by_root() {
+        let archive = single_file_tar(".installed.json.partial", b"{\"version\":1}").unwrap();
+        let mut reader = tar::Archive::new(archive.as_slice());
+        let mut entries = reader.entries().unwrap();
+        let mut entry = entries.next().unwrap().unwrap();
+        assert_eq!(
+            entry.path().unwrap().to_str(),
+            Some(".installed.json.partial")
+        );
+        assert_eq!(entry.header().uid().unwrap(), 0);
+        assert_eq!(entry.header().mode().unwrap(), 0o644);
+        let mut content = String::new();
+        entry.read_to_string(&mut content).unwrap();
+        assert_eq!(content, "{\"version\":1}");
+        assert!(entries.next().is_none());
     }
 }
 

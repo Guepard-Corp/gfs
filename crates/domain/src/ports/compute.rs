@@ -79,6 +79,28 @@ impl ComputeError {
 
 pub type Result<T> = std::result::Result<T, ComputeError>;
 
+pub fn validate_instance_file_target(destination_dir: &Path, file_name: &str) -> Result<()> {
+    let is_plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-');
+    let dir = destination_dir.to_str().unwrap_or_default();
+    let is_dir_valid = dir.starts_with('/')
+        && dir.chars().all(|c| is_plain(c) || c == '/')
+        && dir.split('/').all(|component| component != "..");
+    if !is_dir_valid {
+        return Err(ComputeError::Internal(format!(
+            "put_file: refused destination directory '{}'",
+            destination_dir.display()
+        )));
+    }
+    let is_name_valid =
+        !file_name.is_empty() && !file_name.starts_with('.') && file_name.chars().all(is_plain);
+    if !is_name_valid {
+        return Err(ComputeError::Internal(format!(
+            "put_file: refused file name '{file_name}'"
+        )));
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Supporting types
 // ---------------------------------------------------------------------------
@@ -484,6 +506,18 @@ pub trait Compute: Send + Sync {
     /// # Errors
     /// Returns [`ComputeError`] when the credentials cannot be read. The
     /// default is unsupported so backends that cannot resolve them fail loudly.
+    async fn put_file(
+        &self,
+        _id: &InstanceId,
+        _destination_dir: &Path,
+        _file_name: &str,
+        _content: &[u8],
+    ) -> Result<()> {
+        Err(ComputeError::Internal(
+            "put_file not supported by this compute runtime".into(),
+        ))
+    }
+
     async fn read_deploy_credentials(&self, _id: &InstanceId) -> Result<Vec<(String, String)>> {
         Err(ComputeError::Internal(
             "read_deploy_credentials not supported by this compute runtime".into(),
@@ -695,6 +729,50 @@ mod tests {
         assert_eq!(InstanceState::Restarting.as_status_str(), "restarting");
         assert_eq!(InstanceState::Failed.as_status_str(), "failed");
         assert_eq!(InstanceState::Unknown.as_status_str(), "unknown");
+    }
+
+    #[test]
+    fn instance_file_target_accepts_a_plain_name_in_an_absolute_directory() {
+        let dir = Path::new("/var/lib/postgresql/data/.guepard_extensions");
+        assert!(validate_instance_file_target(dir, "vector-0.8.7.tar.zst").is_ok());
+        assert!(validate_instance_file_target(dir, "installed.json").is_ok());
+    }
+
+    #[test]
+    fn instance_file_target_refuses_a_directory_that_is_relative_or_climbs_or_needs_quoting() {
+        for dir in [
+            "data",
+            "",
+            "/data/../etc",
+            "/data/a b",
+            "/data/$(id)",
+            "/data/'x'",
+        ] {
+            let refused = validate_instance_file_target(Path::new(dir), "a.json");
+            assert!(
+                matches!(&refused, Err(ComputeError::Internal(m)) if m.contains("destination")),
+                "{dir}"
+            );
+        }
+    }
+
+    #[test]
+    fn instance_file_target_refuses_a_name_that_is_empty_hidden_nested_or_needs_quoting() {
+        for name in ["", ".", "..", ".hidden", "a/b", "a b", "a;b", "a$b"] {
+            let refused = validate_instance_file_target(Path::new("/data"), name);
+            assert!(
+                matches!(&refused, Err(ComputeError::Internal(m)) if m.contains("file name")),
+                "{name}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn put_file_is_unsupported_unless_the_runtime_implements_it() {
+        let refused = NoopCompute
+            .put_file(&InstanceId("x".into()), Path::new("/data"), "a.json", b"{}")
+            .await;
+        assert!(matches!(&refused, Err(ComputeError::Internal(m)) if m.contains("not supported")));
     }
 
     #[test]
