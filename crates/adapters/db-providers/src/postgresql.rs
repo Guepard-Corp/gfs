@@ -64,32 +64,23 @@ const DEFAULT_DB: &str = "postgres";
 
 /// Shell fragment (POSIX `sh`) run at deploy bootstrap to confine the management
 /// superuser (`${POSTGRES_USER}`) to the container's loopback. It prepends four
-/// rules ahead of the existing pg_hba entries — `local`/`127.0.0.1`/`::1` allow,
-/// then a non-loopback `reject` — so, under pg_hba first-match, the management
-/// role authenticates over the loopback exec seam but is refused over the exposed
-/// endpoint, while every client role falls through to the catch-all unchanged.
-/// The rewrite truncates the file in place to preserve its owner and `0600` mode,
-/// is guarded by a marker line for idempotency, and leaves the reload to the
+/// rules ahead of the existing pg_hba entries — `local`/`127.0.0.1`/`::1` allow
+/// with the password (`scram-sha-256`), then a non-loopback `reject` — so, under
+/// pg_hba first-match, the management role authenticates over the loopback exec
+/// seam but is refused over the exposed endpoint, while every client role falls
+/// through to the catch-all unchanged. The file is `$HBA`, which the caller sets
+/// to the one the running server reads (`SHOW hba_file`).
+/// The rewrite truncates the file in place to preserve its owner and mode, is
+/// guarded by a marker line for idempotency, and leaves the reload to the
 /// caller (a following `SELECT pg_reload_conf()`).
-///
-/// GUARDRAIL — the loopback allow rules use `trust` (passwordless). That is safe
-/// only while a client role cannot itself open a loopback connection as the
-/// management super: client roles are `NOSUPERUSER`, so they cannot install a
-/// connection-capable extension (`dblink`, `postgres_fdw`), create an untrusted
-/// PL, or `COPY ... PROGRAM`. If any of those ever becomes reachable by a client
-/// (e.g. the platform pre-installs `dblink`/`postgres_fdw` and grants usage),
-/// passwordless loopback `trust` becomes a superuser-escalation path and these
-/// rules MUST switch to `scram-sha-256`. That change is drop-in: the exec seam
-/// always connects with `PGPASSWORD` set (see `query_in_instance_command`), so it
-/// keeps working once the management role has a non-empty password.
 const RESTRICT_MGMT_ROLE_TO_LOOPBACK: &str = concat!(
-    r#"HBA="${PGDATA:-/var/lib/postgresql/data}/pg_hba.conf"; "#,
     r#"ADMIN="${POSTGRES_USER:-postgres}"; "#,
+    r#"[ -f "$HBA" ] || exit 1; "#,
     r#"if ! grep -q "gfs-managed loopback-only ${ADMIN}" "$HBA" 2>/dev/null; then "#,
     r#"{ printf '# gfs-managed loopback-only %s\n' "$ADMIN"; "#,
-    r#"printf 'local all "%s" trust\n' "$ADMIN"; "#,
-    r#"printf 'host all "%s" 127.0.0.1/32 trust\n' "$ADMIN"; "#,
-    r#"printf 'host all "%s" ::1/128 trust\n' "$ADMIN"; "#,
+    r#"printf 'local all "%s" scram-sha-256\n' "$ADMIN"; "#,
+    r#"printf 'host all "%s" 127.0.0.1/32 scram-sha-256\n' "$ADMIN"; "#,
+    r#"printf 'host all "%s" ::1/128 scram-sha-256\n' "$ADMIN"; "#,
     r#"printf 'host all "%s" all reject\n' "$ADMIN"; "#,
     r#"cat "$HBA"; } > "$HBA.gfs" && cat "$HBA.gfs" > "$HBA" && rm -f "$HBA.gfs"; "#,
     r#"fi"#,
@@ -723,9 +714,10 @@ impl DatabaseProvider for PostgresqlProvider {
         // fall through to the catch-all and keep authenticating over the endpoint.
         // Idempotent (guarded by a marker) and fail-closed (`set -e`).
         let reload = self.management_sql_command("SELECT pg_reload_conf();")?;
+        let show_hba_file = self.management_tuples_command("SHOW hba_file")?;
         Ok(StdinCommand {
             command: format!(
-                "set -e\n{}\n{RESTRICT_MGMT_ROLE_TO_LOOPBACK}\n{reload}\n",
+                "set -e\n{}\nHBA=\"$({show_hba_file})\"\n{RESTRICT_MGMT_ROLE_TO_LOOPBACK}\n{reload}\n",
                 bootstrap.command
             ),
             stdin: bootstrap.stdin,
@@ -2812,15 +2804,24 @@ mod tests {
         // non-loopback reject for ${POSTGRES_USER}) ahead of the catch-all, then
         // reload — fail-closed under `set -e`.
         assert!(shell.starts_with("set -e"), "bootstrap must be fail-closed");
-        assert!(shell.contains("pg_hba.conf"), "must rewrite pg_hba");
+        assert!(
+            shell.contains("SHOW hba_file"),
+            "must rewrite the pg_hba file the server reads"
+        );
         assert!(
             shell.contains(r#"host all "%s" all reject"#)
                 && shell.contains(r#""${POSTGRES_USER:-postgres}""#),
             "management role must be rejected off-loopback"
         );
         assert!(
-            shell.contains(r#"host all "%s" 127.0.0.1/32 trust"#),
-            "management role must stay allowed on loopback"
+            shell.contains(r#"local all "%s" scram-sha-256"#)
+                && shell.contains(r#"host all "%s" 127.0.0.1/32 scram-sha-256"#)
+                && shell.contains(r#"host all "%s" ::1/128 scram-sha-256"#),
+            "management role must stay allowed on loopback, with its password"
+        );
+        assert!(
+            !shell.contains(" trust"),
+            "no pg_hba rule may trust a connection"
         );
         assert!(
             shell.contains("pg_reload_conf()"),

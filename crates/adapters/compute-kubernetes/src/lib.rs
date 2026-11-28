@@ -19,6 +19,7 @@ use gfs_domain::ports::compute::{
     InstanceConnectionInfo, InstanceId, InstanceState, InstanceStatus, LogEntry, LogStream,
     LogsOptions, NodeAllocation, PortMapping, Result, RuntimeDescriptor, StartOptions,
 };
+use gfs_domain::utils::pg_hba::{LOCAL_LOGIN_RULES, SEALED_HBA_PATH};
 use gfs_domain::utils::pgpass::{
     MANAGEMENT_PGPASS_DIR, MANAGEMENT_PGPASS_FILE, MANAGEMENT_PGPASS_PATH, PGPASSFILE_ENV,
     POSTGRES_PASSWORD_ENV, pgpass_line,
@@ -140,6 +141,14 @@ fn tls_secret_volume(secret_name: &str) -> (Volume, VolumeMount) {
 }
 
 const PGPASS_VOLUME: &str = "gfs-pgpass";
+
+fn seal_hba_command() -> String {
+    let rules: String = LOCAL_LOGIN_RULES
+        .iter()
+        .map(|rule| format!("{rule}\\n"))
+        .collect();
+    format!("printf '{rules}' > {SEALED_HBA_PATH}")
+}
 
 fn pgpass_secret_volume(instance: &str) -> (Volume, VolumeMount) {
     let volume = Volume {
@@ -1079,7 +1088,7 @@ impl KubernetesCompute {
         let mut init_containers: Vec<Container> = Vec::new();
 
         // Startup seal: boot Postgres with a node-controlled `hba_file`
-        // that trusts ONLY loopback, so NO network path (NodePort / hostPort /
+        // that admits ONLY loopback, with the password, so NO network path (NodePort / hostPort /
         // in-cluster ClusterIP) can authenticate with the credentials a snapshot
         // restore rolls back. The reconciler runs over the loopback exec seam while
         // sealed; the node opens external auth (appends `host all all all
@@ -1101,11 +1110,7 @@ impl KubernetesCompute {
                 name: "gfs-seal-hba".to_string(),
                 image: Some(def.image.clone()),
                 image_pull_policy: Some("IfNotPresent".to_string()),
-                command: Some(vec![
-                    "sh".to_string(),
-                    "-c".to_string(),
-                    "printf 'local all all trust\\nhost all all 127.0.0.1/32 trust\\nhost all all ::1/128 trust\\n' > /gfs-hba/pg_hba.conf".to_string(),
-                ]),
+                command: Some(vec!["sh".to_string(), "-c".to_string(), seal_hba_command()]),
                 volume_mounts: Some(vec![VolumeMount {
                     name: "gfs-hba".to_string(),
                     mount_path: "/gfs-hba".to_string(),
@@ -3291,6 +3296,63 @@ mod tests {
             .unwrap_or_default()
             .iter()
             .find(|m| m.name == TLS_VOLUME)
+    }
+
+    fn seal_init_container(pod: &PodSpec) -> &Container {
+        pod.init_containers
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .find(|c| c.name == "gfs-seal-hba")
+            .expect("seal init container")
+    }
+
+    #[test]
+    fn the_seal_asks_every_local_login_for_a_scram_password() {
+        let pod = pod_spec_with_tls("guepard/gfs-postgres:17", None);
+
+        assert_eq!(
+            seal_init_container(&pod).command,
+            Some(vec![
+                "sh".to_string(),
+                "-c".to_string(),
+                "printf 'local all all scram-sha-256\\nhost all all 127.0.0.1/32 \
+                 scram-sha-256\\nhost all all ::1/128 scram-sha-256\\n' > /gfs-hba/pg_hba.conf"
+                    .to_string(),
+            ])
+        );
+    }
+
+    #[test]
+    fn the_file_the_seal_renders_holds_three_scram_lines_and_no_trust() {
+        let dir = tempfile::tempdir().unwrap();
+        let rendered = dir.path().join("pg_hba.conf");
+        let command =
+            seal_hba_command().replace("/gfs-hba/pg_hba.conf", rendered.to_str().unwrap());
+
+        let status = std::process::Command::new("sh")
+            .args(["-c", &command])
+            .status()
+            .unwrap();
+
+        assert!(status.success());
+        assert_eq!(
+            std::fs::read_to_string(&rendered).unwrap(),
+            "local all all scram-sha-256\n\
+             host all all 127.0.0.1/32 scram-sha-256\n\
+             host all all ::1/128 scram-sha-256\n"
+        );
+    }
+
+    #[test]
+    fn the_server_reads_the_sealed_file() {
+        let pod = pod_spec_with_tls("guepard/gfs-postgres:17", None);
+
+        let args = pod.containers[0].args.clone().unwrap();
+        assert!(
+            args.windows(2)
+                .any(|pair| pair == ["-c", "hba_file=/gfs-hba/pg_hba.conf"])
+        );
     }
 
     fn pgpass_mount_of(container: &Container) -> Option<&VolumeMount> {

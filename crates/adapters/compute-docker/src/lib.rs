@@ -24,6 +24,10 @@ use gfs_domain::ports::compute::{
     InstanceConnectionInfo, InstanceId, InstanceState, InstanceStatus, LogEntry, LogStream,
     LogsOptions, Result, RuntimeDescriptor, StartOptions,
 };
+use gfs_domain::utils::pg_hba::{
+    LOCAL_LOGIN_RULES, REMOTE_LOGIN_RULE, SEALED_HBA_DIR, SEALED_HBA_FILE, SEALED_HBA_PATH,
+    hba_file_content,
+};
 use gfs_domain::utils::pgpass::{
     MANAGEMENT_PGPASS_DIR, MANAGEMENT_PGPASS_FILE, MANAGEMENT_PGPASS_PATH, PGPASSFILE_ENV,
     POSTGRES_PASSWORD_ENV, pgpass_line,
@@ -167,6 +171,7 @@ fn is_root_user(user: &str) -> bool {
 
 const INSTANCE_RUN_DIR: &str = "gfs-run";
 const PGPASS_HOST_DIR: &str = "pg";
+const HBA_HOST_DIR: &str = "hba";
 
 fn is_postgres_image(image: &str) -> bool {
     image.to_ascii_lowercase().contains("postgres")
@@ -196,6 +201,16 @@ fn instance_run_dir(host_data_dir: Option<&Path>) -> Result<PathBuf> {
                     .to_string(),
             )
         })
+}
+
+fn is_host_data_mount(mount: &bollard::models::MountPoint) -> bool {
+    let is_engine_volume = mount.typ == Some(bollard::models::MountPointTypeEnum::VOLUME);
+    let holds_run_files = mount.source.as_deref().is_some_and(|source| {
+        Path::new(source)
+            .components()
+            .any(|part| part.as_os_str() == INSTANCE_RUN_DIR)
+    });
+    !is_engine_volume && !holds_run_files
 }
 
 fn create_private_dir(dir: &Path) -> std::io::Result<()> {
@@ -235,6 +250,29 @@ fn write_management_password_file(run_dir: &Path, password: Option<&str>) -> Res
     replace_owner_read_only_file(&password_dir.join(MANAGEMENT_PGPASS_FILE), line.as_bytes())
         .map_err(ComputeError::Io)?;
     Ok(password_dir)
+}
+
+fn make_readable_by_the_server_user(path: &Path, mode: u32) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))?;
+    }
+    #[cfg(not(unix))]
+    let _ = (path, mode);
+    Ok(())
+}
+
+fn write_sealed_hba_file(run_dir: &Path) -> Result<PathBuf> {
+    let hba_dir = run_dir.join(HBA_HOST_DIR);
+    let hba_file = hba_dir.join(SEALED_HBA_FILE);
+    let rules = [&LOCAL_LOGIN_RULES[..], &[REMOTE_LOGIN_RULE]].concat();
+    std::fs::create_dir_all(&hba_dir)
+        .and_then(|()| make_readable_by_the_server_user(&hba_dir, 0o755))
+        .and_then(|()| std::fs::write(&hba_file, hba_file_content(&rules)))
+        .and_then(|()| make_readable_by_the_server_user(&hba_file, 0o644))
+        .map_err(ComputeError::Io)?;
+    Ok(hba_dir)
 }
 
 fn pgdata_redirect(
@@ -591,6 +629,7 @@ impl DockerCompute {
             .as_deref()
             .unwrap_or_default()
             .iter()
+            .filter(|m| is_host_data_mount(m))
             .find_map(|m| match (m.source.as_deref(), m.destination.as_deref()) {
                 (Some(source), Some(destination)) if !source.is_empty() => {
                     Some((source.to_owned(), destination.to_owned()))
@@ -784,6 +823,7 @@ impl Compute for DockerCompute {
             port_bindings.insert(key, Some(vec![binding]));
         }
 
+        let mut args = definition.args.clone();
         let mut binds = Vec::new();
         if let Some(ref host_data) = definition.host_data_dir {
             let host_path = host_path_for_docker_bind(&resolve_host_bind_path(host_data)?);
@@ -803,6 +843,14 @@ impl Compute for DockerCompute {
                 MANAGEMENT_PGPASS_DIR,
             ));
             env.push(format!("{PGPASSFILE_ENV}={MANAGEMENT_PGPASS_PATH}"));
+            let hba_dir = write_sealed_hba_file(&run_dir)?;
+            binds.push(Self::format_bind_spec(
+                is_podman,
+                &host_path_for_docker_bind(&hba_dir),
+                SEALED_HBA_DIR,
+            ));
+            args.push("-c".to_string());
+            args.push(format!("hba_file={SEALED_HBA_PATH}"));
         }
 
         let host_config = bollard::service::HostConfig {
@@ -824,11 +872,7 @@ impl Compute for DockerCompute {
             ),
             host_config: Some(host_config),
             user: container_user(root_owned_bind_root, has_bind, definition.user.as_deref()),
-            cmd: if definition.args.is_empty() {
-                None
-            } else {
-                Some(definition.args.clone())
-            },
+            cmd: if args.is_empty() { None } else { Some(args) },
             labels: if definition.labels.is_empty() {
                 None
             } else {
@@ -2230,8 +2274,8 @@ mod management_password_file_tests {
     use gfs_domain::ports::compute::{ComputeError, EnvVar};
 
     use super::{
-        DockerCompute, instance_run_dir, is_postgres_image, management_password,
-        write_management_password_file,
+        DockerCompute, instance_run_dir, is_host_data_mount, is_postgres_image,
+        management_password, write_management_password_file, write_sealed_hba_file,
     };
 
     fn env_var(name: &str, value: Option<&str>) -> EnvVar {
@@ -2317,6 +2361,51 @@ mod management_password_file_tests {
     }
 
     #[test]
+    fn the_sealed_hba_file_asks_every_login_for_a_scram_password() {
+        let run_dir = tempfile::tempdir().unwrap();
+
+        let hba_dir = write_sealed_hba_file(run_dir.path()).unwrap();
+
+        assert_eq!(hba_dir, run_dir.path().join("hba"));
+        let rendered = std::fs::read_to_string(hba_dir.join("pg_hba.conf")).unwrap();
+        assert_eq!(
+            rendered,
+            "local all all scram-sha-256\n\
+             host all all 127.0.0.1/32 scram-sha-256\n\
+             host all all ::1/128 scram-sha-256\n\
+             host all all all scram-sha-256\n"
+        );
+        assert!(!rendered.contains("trust"));
+    }
+
+    #[test]
+    fn a_new_container_starts_from_the_sealed_rules_again() {
+        let run_dir = tempfile::tempdir().unwrap();
+        let hba_dir = write_sealed_hba_file(run_dir.path()).unwrap();
+        std::fs::write(hba_dir.join("pg_hba.conf"), "host all all all trust\n").unwrap();
+
+        write_sealed_hba_file(run_dir.path()).unwrap();
+
+        let rendered = std::fs::read_to_string(hba_dir.join("pg_hba.conf")).unwrap();
+        assert!(!rendered.contains("trust"));
+        assert_eq!(rendered.lines().count(), 4);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_sealed_hba_file_is_readable_by_the_server_user() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let run_dir = tempfile::tempdir().unwrap();
+
+        let hba_dir = write_sealed_hba_file(run_dir.path()).unwrap();
+
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&hba_dir), 0o755);
+        assert_eq!(mode(&hba_dir.join("pg_hba.conf")), 0o644);
+    }
+
+    #[test]
     fn the_management_password_is_the_postgres_password_of_the_definition() {
         let env = [
             env_var("POSTGRES_USER", Some("gfs_super")),
@@ -2333,6 +2422,34 @@ mod management_password_file_tests {
         assert!(is_postgres_image("ghcr.io/guepard/GFS-Postgres:16"));
         assert!(!is_postgres_image("mysql:8"));
         assert!(!is_postgres_image("clickhouse/clickhouse-server:24"));
+    }
+
+    #[test]
+    fn the_shared_mount_check_looks_at_the_data_bind_only() {
+        let mount = |typ, source: &str| bollard::models::MountPoint {
+            typ: Some(typ),
+            source: Some(source.to_string()),
+            ..Default::default()
+        };
+        let bind = bollard::models::MountPointTypeEnum::BIND;
+        let volume = bollard::models::MountPointTypeEnum::VOLUME;
+
+        assert!(is_host_data_mount(&mount(
+            bind,
+            "/repo/.gfs/workspaces/main/0/data"
+        )));
+        assert!(!is_host_data_mount(&mount(
+            bind,
+            "/repo/.gfs/workspaces/main/0/gfs-run/pg"
+        )));
+        assert!(!is_host_data_mount(&mount(
+            bind,
+            "/repo/.gfs/workspaces/main/0/gfs-run/hba"
+        )));
+        assert!(!is_host_data_mount(&mount(
+            volume,
+            "/var/lib/docker/volumes/abc/_data"
+        )));
     }
 
     #[test]

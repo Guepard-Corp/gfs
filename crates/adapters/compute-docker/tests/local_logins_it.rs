@@ -4,15 +4,35 @@ use std::time::{Duration, Instant};
 
 use gfs_compute_docker::DockerCompute;
 use gfs_db_providers::postgresql::PostgresqlProvider;
+use gfs_domain::model::db_user::DeployEnvSpec;
 use gfs_domain::ports::compute::{Compute, InstanceId, StartOptions};
-use gfs_domain::ports::database_provider::ContainerProvider;
+use gfs_domain::ports::database_provider::{ContainerProvider, DatabaseProvider};
 use gfs_domain::utils::current_user::current_user_uid_gid;
 use tempfile::TempDir;
 
 const PASSWORD: &str = r"s3:cr\et p@ss";
 const PGPASS_PATH: &str = "/run/guepard/pg/pgpass";
+const HBA_PATH: &str = "/gfs-hba/pg_hba.conf";
 const SELECT_ONE_OVER_THE_CONTAINER_ADDRESS: &str =
     r#"psql -w -h "$(hostname -i)" -U postgres -d postgres -tAc 'select 1'"#;
+const LOCAL_LOGINS: [(&str, &str); 3] = [
+    (
+        "the unix socket",
+        "psql -w -U postgres -d postgres -tAc 'select 1'",
+    ),
+    (
+        "127.0.0.1",
+        "psql -w -h 127.0.0.1 -U postgres -d postgres -tAc 'select 1'",
+    ),
+    (
+        "::1",
+        "psql -w -h ::1 -U postgres -d postgres -tAc 'select 1'",
+    ),
+];
+const SEALED_RULES: &str = "local all all scram-sha-256\n\
+     host all all 127.0.0.1/32 scram-sha-256\n\
+     host all all ::1/128 scram-sha-256\n\
+     host all all all scram-sha-256";
 
 static PROVISIONING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
@@ -107,6 +127,29 @@ impl Database {
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         )
+    }
+
+    fn assert_local_logins_need_the_password_file(&self) {
+        for (route, login) in LOCAL_LOGINS {
+            for user in [None, Some("0:0"), Some("postgres")] {
+                let mut without_file = vec!["-e", "PGPASSFILE=/nonexistent"];
+                without_file.extend(user.iter().flat_map(|u| ["-u", *u]));
+                let (logged_in, output) = self.exec(&without_file, login);
+                assert!(
+                    !logged_in && output.contains("no password supplied"),
+                    "a login over {route} as {user:?} without a password must be refused, \
+                     got: {output}"
+                );
+            }
+            for user in [None, Some("0:0")] {
+                let with_file: Vec<&str> = user.iter().flat_map(|u| ["-u", *u]).collect();
+                assert_eq!(
+                    self.exec(&with_file, login),
+                    (true, "1".to_string()),
+                    "a login over {route} as {user:?} with the password file must succeed"
+                );
+            }
+        }
     }
 
     fn inspect(&self, format: &str) -> String {
@@ -225,5 +268,114 @@ async fn the_password_file_survives_a_restart() {
     assert_eq!(
         database.exec(&[], SELECT_ONE_OVER_THE_CONTAINER_ADDRESS),
         (true, "1".to_string())
+    );
+}
+
+#[tokio::test]
+async fn a_local_login_without_the_password_is_refused_on_first_boot_and_after_a_restart() {
+    if !docker_ok() {
+        eprintln!("skip: set GFS_DOCKER_IT=1 and ensure docker is running");
+        return;
+    }
+    let compute = DockerCompute::new().expect("docker compute");
+    let database = Database::provision(&compute).await;
+
+    database.assert_local_logins_need_the_password_file();
+
+    compute.restart(&database.id).await.expect("restart");
+    database.wait_until_ready();
+
+    database.assert_local_logins_need_the_password_file();
+}
+
+#[tokio::test]
+async fn the_server_reads_the_sealed_file_and_its_first_boot_initialisation_completes() {
+    if !docker_ok() {
+        eprintln!("skip: set GFS_DOCKER_IT=1 and ensure docker is running");
+        return;
+    }
+    let compute = DockerCompute::new().expect("docker compute");
+    let database = Database::provision(&compute).await;
+
+    assert_eq!(
+        database.exec(&[], "psql -w -U postgres -d postgres -tAc 'show hba_file'"),
+        (true, HBA_PATH.to_string())
+    );
+    assert_eq!(
+        database.exec(&[], &format!("cat {HBA_PATH}")),
+        (true, SEALED_RULES.to_string())
+    );
+    let logs = Command::new("docker")
+        .args(["logs", database.id.0.as_str()])
+        .output()
+        .expect("docker logs");
+    assert!(
+        String::from_utf8_lossy(&logs.stdout).contains("PostgreSQL init process complete"),
+        "the image entrypoint must finish its first-boot initialisation under scram"
+    );
+    assert!(
+        !database
+            .workspace
+            .path()
+            .join("data")
+            .join("pg_hba.conf.gfs")
+            .exists()
+    );
+}
+
+#[tokio::test]
+async fn the_deploy_bootstrap_confines_the_management_role_in_the_file_the_server_reads() {
+    if !docker_ok() {
+        eprintln!("skip: set GFS_DOCKER_IT=1 and ensure docker is running");
+        return;
+    }
+    let compute = DockerCompute::new().expect("docker compute");
+    let database = Database::provision(&compute).await;
+    let bootstrap = PostgresqlProvider::new()
+        .bootstrap_deploy_env_command(&DeployEnvSpec {
+            owner: "app_owner".into(),
+            owner_password: "owner-pw".into(),
+            group: "developers".into(),
+            database: "postgres".into(),
+        })
+        .expect("bootstrap command");
+
+    let output = compute
+        .exec_with_stdin(
+            &database.id,
+            &bootstrap.command,
+            bootstrap.stdin.as_bytes(),
+            None,
+        )
+        .await
+        .expect("exec");
+    assert_eq!(output.exit_code, 0, "bootstrap failed: {}", output.stderr);
+
+    let expected = format!(
+        "# gfs-managed loopback-only postgres\n\
+         local all \"postgres\" scram-sha-256\n\
+         host all \"postgres\" 127.0.0.1/32 scram-sha-256\n\
+         host all \"postgres\" ::1/128 scram-sha-256\n\
+         host all \"postgres\" all reject\n\
+         {SEALED_RULES}"
+    );
+    assert_eq!(
+        database.exec(&[], &format!("cat {HBA_PATH}")),
+        (true, expected)
+    );
+
+    database.assert_local_logins_need_the_password_file();
+    let (logged_in, output) = database.exec(&[], SELECT_ONE_OVER_THE_CONTAINER_ADDRESS);
+    assert!(
+        !logged_in && output.contains("pg_hba.conf rejects connection"),
+        "the management role is refused off loopback even with its password, got: {output}"
+    );
+    assert_eq!(
+        database.exec(
+            &["-e", "PGPASSWORD=owner-pw"],
+            r#"psql -w -h "$(hostname -i)" -U app_owner -d postgres -tAc 'select 1'"#
+        ),
+        (true, "1".to_string()),
+        "a client role still logs in over the endpoint with its own password"
     );
 }
