@@ -1,6 +1,6 @@
 use std::ffi::CString;
 
-use pgrx::pg_sys;
+use pgrx::{pg_guard, pg_sys};
 
 use crate::catalog::spi_text;
 
@@ -89,10 +89,62 @@ pub(crate) unsafe fn as_extension_owner() -> Option<AsRole> {
     Some(AsRole::enter(owner, PINNED_SEARCH_PATH))
 }
 
+pub(crate) unsafe fn as_gfs_definer() -> Option<AsRole> {
+    let definer =
+        role_of("SELECT oid::int8::text FROM pg_catalog.pg_roles WHERE rolname = 'gfs_definer'")?;
+    Some(AsRole::enter(definer, PINNED_SEARCH_PATH))
+}
+
 pub(crate) unsafe fn execute_as_extension_owner(sql: &str) {
     let Ok(statement) = CString::new(sql) else {
         return;
     };
     let _as_owner = as_extension_owner();
     pg_sys::SPI_execute(statement.as_ptr(), false, 0);
+}
+
+#[no_mangle]
+pub extern "C" fn pg_finfo_gfs_exec_as_table_owner() -> &'static pg_sys::Pg_finfo_record {
+    const V1: pg_sys::Pg_finfo_record = pg_sys::Pg_finfo_record { api_version: 1 };
+    &V1
+}
+
+#[pg_guard]
+#[no_mangle]
+pub unsafe extern "C-unwind" fn gfs_exec_as_table_owner(
+    fcinfo: pg_sys::FunctionCallInfo,
+) -> pg_sys::Datum {
+    let relid: Option<pg_sys::Oid> = pgrx::fcinfo::pg_getarg(fcinfo, 0);
+    let statement: Option<&str> = pgrx::fcinfo::pg_getarg(fcinfo, 1);
+    let (Some(relid), Some(statement)) = (relid, statement) else {
+        pgrx::error!("gfs: exec_as_table_owner needs a table and a statement");
+    };
+    let Ok(query) = CString::new(statement) else {
+        pgrx::error!("gfs: exec_as_table_owner got a statement with a NUL byte");
+    };
+    if statement_count(&query) != 1 {
+        pgrx::error!("gfs: exec_as_table_owner runs exactly one statement");
+    }
+    if pg_sys::SPI_connect() != pg_sys::SPI_OK_CONNECT as i32 {
+        pgrx::error!("gfs: exec_as_table_owner could not connect to SPI");
+    }
+    let Some(as_owner) = as_table_owner(relid) else {
+        pgrx::error!("gfs: exec_as_table_owner found no owner for the table");
+    };
+    let outcome = pg_sys::SPI_execute(query.as_ptr(), false, 0);
+    drop(as_owner);
+    pg_sys::SPI_finish();
+    if outcome < 0 {
+        pgrx::error!("gfs: the statement failed as the table owner");
+    }
+    pg_sys::Datum::from(0)
+}
+
+unsafe fn statement_count(query: &CString) -> i32 {
+    let statements = pg_sys::raw_parser(query.as_ptr(), pg_sys::RawParseMode::RAW_PARSE_DEFAULT);
+    if statements.is_null() {
+        0
+    } else {
+        (*statements).length
+    }
 }

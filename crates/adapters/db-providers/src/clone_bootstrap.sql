@@ -45,6 +45,7 @@ CREATE SERVER gfs_remote_srv
 CREATE USER MAPPING FOR PUBLIC
   SERVER gfs_remote_srv
   OPTIONS (user '__RUSER__', password '__RPASS__');
+GRANT USAGE ON FOREIGN SERVER gfs_remote_srv TO gfs_definer;
 
 CREATE SCHEMA IF NOT EXISTS gfs_sync;
 

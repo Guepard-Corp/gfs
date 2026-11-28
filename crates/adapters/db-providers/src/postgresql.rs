@@ -2815,89 +2815,119 @@ mod tests {
         );
     }
 
-    #[test]
-    fn public_grant_matrix_is_per_verb_and_withholds_delete_on_clone_source() {
-        // The copy-on-read planner hook does bookkeeping writes on what the caller
-        // experiences as a plain SELECT, so a non-superuser tenant needs them. The
-        // grants are per VERB, not per table, and that is load-bearing:
-        // `gfs.clone_source` is referenced by eight ON DELETE CASCADE foreign keys,
-        // so granting DELETE there lets a tenant empty `drift_state` and
-        // `source_table_baseline` -- tables the change deliberately leaves
-        // read-only. Measured both ways with a row present beforehand.
-        let grants: Vec<&str> = GFS_SCHEMA_SQL
+    fn public_grants() -> Vec<&'static str> {
+        GFS_SCHEMA_SQL
             .lines()
             .map(str::trim)
-            .filter(|l| l.starts_with("GRANT ") && l.contains("TO PUBLIC"))
-            .collect();
+            .filter(|line| line.starts_with("GRANT ") && line.contains("TO PUBLIC"))
+            .collect()
+    }
+
+    #[test]
+    fn public_reads_the_gfs_catalog_but_writes_no_gfs_table() {
+        let grants = public_grants();
         assert!(
-            !grants.is_empty(),
-            "no PUBLIC grants found -- has schema.sql moved? a silently empty \
-             matrix is exactly the failure this test exists to catch"
+            grants.contains(&"GRANT USAGE ON SCHEMA gfs TO PUBLIC;"),
+            "the planner hook reads the catalog for every reader: {grants:?}"
         );
-        let all = grants.join("\n");
-
-        // The hook's own writes must be granted...
-        for (verbs, table) in [
-            ("UPDATE", "gfs.clone_stats"),
-            ("DELETE", "gfs.cached"),
-            ("INSERT, DELETE", "gfs.copy_queue"),
-            ("INSERT, UPDATE", "gfs.cached_predicate"),
-            ("INSERT, UPDATE", "gfs.copy_watermark"),
-        ] {
-            assert!(
-                all.lines().any(|l| l.contains(verbs) && l.contains(table)),
-                "missing `GRANT {verbs} ON {table} TO PUBLIC`; without it a \
-                 non-superuser read through the planner hook fails.\n{all}"
-            );
-        }
-
-        for (verb, table) in [
-            ("UPDATE", "gfs.clone_source"),
-            ("INSERT", "gfs.cached"),
-            ("INSERT", "gfs.tombstone"),
-        ] {
-            assert!(
-                !all.lines().any(|l| {
-                    let Some((granted, rest)) = l.split_once(" ON ") else {
-                        return false;
-                    };
-                    let tables = rest.trim_end_matches(" TO PUBLIC;");
-                    granted.contains(verb) && tables.split(", ").any(|t| t.trim() == table)
-                }),
-                "`{verb}` on {table} goes through a SECURITY DEFINER function; \
-                 granting it to PUBLIC lets a reader forge coverage.\n{all}"
-            );
-        }
-
-        // ...and the cascade must stay shut.
-        for line in all.lines() {
-            if line.contains("gfs.clone_source") {
-                assert!(
-                    !line.contains("DELETE") && !line.contains("ALL"),
-                    "DELETE on gfs.clone_source cascades through eight FKs and \
-                     empties drift_state and source_table_baseline: {line}"
-                );
-            }
-        }
-        assert!(
-            !all.contains("GRANT ALL"),
-            "a blanket GRANT ALL defeats the per-verb narrowing:\n{all}"
-        );
-
-        // Read access the hook needs in order to plan at all.
-        assert!(
-            all.contains("GRANT USAGE ON SCHEMA gfs TO PUBLIC"),
-            "USAGE on schema gfs is required before any of the above matters"
-        );
-        for t in [
+        for table in [
             "gfs.clone_source",
             "gfs.drift_state",
             "gfs.source_table_baseline",
         ] {
             assert!(
-                all.lines()
-                    .any(|l| l.starts_with("GRANT SELECT") && l.contains(t)),
-                "missing SELECT on {t}"
+                grants
+                    .iter()
+                    .any(|line| line.starts_with("GRANT SELECT ON ") && line.contains(table)),
+                "missing SELECT on {table}: {grants:?}"
+            );
+        }
+        for line in &grants {
+            let verbs = line.split(" ON ").next().unwrap_or_default();
+            for verb in ["INSERT", "UPDATE", "DELETE", "TRUNCATE", "ALL"] {
+                assert!(
+                    !verbs.contains(verb),
+                    "a reader that writes gfs tables can enqueue superuser upkeep or forge coverage: {line}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn bookkeeping_functions_are_owned_by_gfs_definer_and_refuse_upkeep_kinds() {
+        for function in [
+            "gfs.bump_federate(regclass)",
+            "gfs.record_fetch(regclass, bigint)",
+            "gfs.enqueue_copy(regclass, text, bigint, bigint)",
+            "gfs.enqueue_partial(regclass, text)",
+            "gfs.note_pred_seen(regclass, text)",
+            "gfs.note_pred_result(regclass, text, boolean)",
+            "gfs.note_copy(regclass)",
+        ] {
+            assert!(
+                GFS_SCHEMA_SQL
+                    .contains(&format!("ALTER FUNCTION {function} OWNER TO gfs_definer;")),
+                "{function} writes on behalf of a reader and must run as gfs_definer"
+            );
+        }
+        assert!(
+            GFS_SCHEMA_SQL.contains("ALTER FUNCTION gfs.note_copy(regclass) SECURITY DEFINER;"),
+            "note_copy runs inside the owner's fill and must not need a PUBLIC grant"
+        );
+        let revoke = GFS_SCHEMA_SQL
+            .split("REVOKE EXECUTE ON FUNCTION gfs.note_copy(regclass)")
+            .nth(1)
+            .and_then(|rest| rest.split(';').next())
+            .map(|rest| format!("gfs.note_copy(regclass){rest}"))
+            .expect("the bookkeeping functions must be revoked from PUBLIC");
+        assert!(revoke.trim_end().ends_with("FROM PUBLIC"), "{revoke}");
+        for function in [
+            "gfs.bump_federate(regclass)",
+            "gfs.record_fetch(regclass, bigint)",
+            "gfs.enqueue_copy(regclass, text, bigint, bigint)",
+            "gfs.enqueue_partial(regclass, text)",
+            "gfs.note_pred_seen(regclass, text)",
+            "gfs.note_pred_result(regclass, text, boolean)",
+        ] {
+            assert!(
+                revoke.contains(function),
+                "{function} must not be callable by a reader, who could forge coverage or enqueue upkeep: {revoke}"
+            );
+        }
+        let enqueue = GFS_SCHEMA_SQL
+            .split("CREATE FUNCTION gfs.enqueue_copy(")
+            .nth(1)
+            .and_then(|rest| rest.split("END $$;").next())
+            .expect("gfs.enqueue_copy must be defined");
+        assert!(
+            enqueue.contains("IF p_kind NOT IN ('whole', 'time', 'resync', 'driftcheck') THEN"),
+            "a query may only enqueue the kinds the router enqueues; schemafix alters the table:\n{enqueue}"
+        );
+    }
+
+    #[test]
+    fn upkeep_alters_and_truncates_customer_tables_only_as_their_owner() {
+        assert!(
+            GFS_SCHEMA_SQL.contains(
+                "REVOKE EXECUTE ON FUNCTION gfs.exec_as_table_owner(oid, text) FROM PUBLIC;"
+            ),
+            "a reader must not run statements as the table owner"
+        );
+        for function in ["gfs.resync_table(", "gfs.repair_schema(", "gfs.freeze_run("] {
+            let body = GFS_SCHEMA_SQL
+                .split(&format!("CREATE FUNCTION {function}"))
+                .nth(1)
+                .and_then(|rest| rest.split("\n$$;").next())
+                .unwrap_or_else(|| panic!("{function} must be defined"));
+            for direct in ["EXECUTE format('TRUNCATE", "EXECUTE format('ALTER TABLE"] {
+                assert!(
+                    !body.contains(direct),
+                    "{function} runs {direct} as the superuser; an owner trigger, default or CHECK then runs as the superuser"
+                );
+            }
+            assert!(
+                body.contains("gfs.exec_as_table_owner("),
+                "{function} must go through gfs.exec_as_table_owner"
             );
         }
     }

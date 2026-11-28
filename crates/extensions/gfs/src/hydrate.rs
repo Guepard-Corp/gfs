@@ -42,8 +42,7 @@ unsafe fn record_whole_or_range(h: &Hydration, n: i64) {
     // explicit call, not a trigger: this runs inside the replica-role window,
     // where ordinary triggers silently do not fire.
     if h.whole {
-        let wm = CString::new(format!("SELECT gfs.note_copy({}::oid::regclass)", u32::from(h.relid))).unwrap();
-        pg_sys::SPI_execute(wm.as_ptr(), false, 0);
+        crate::catalog::note_copy(h.relid);
     }
     hydrate_finish(h, n);
 }
@@ -485,26 +484,20 @@ pub(crate) unsafe fn do_hydrate(h: &Hydration) -> bool {
                 .unwrap_or(0);
         }
         let overflow = matched > cap; // strictly more than the cap matched -> not selective
-        let p = h.pred_key.replace('\'', "''");
-        let rec = if overflow {
-            format!(
-                "INSERT INTO gfs.cached_predicate(relid, pred, overflowed) VALUES ({r}::oid::regclass, '{p}', true) \
-                 ON CONFLICT (relid, pred) DO UPDATE SET overflowed = true",
-                r = u32::from(h.relid), p = p
-            )
-        } else {
-            format!(
-                "INSERT INTO gfs.cached_predicate(relid, pred, complete) VALUES ({r}::oid::regclass, '{p}', true) \
-                 ON CONFLICT (relid, pred) DO UPDATE SET complete = true",
-                r = u32::from(h.relid), p = p
-            )
-        };
-        pg_sys::SPI_execute(CString::new(rec).unwrap().as_ptr(), false, 0);
+        if let Some(pred) = crate::catalog::text_arg(&h.pred_key) {
+            crate::catalog::execute_with_args(
+                "SELECT gfs.note_pred_result($1::pg_catalog.regclass, $2, $3)",
+                &[
+                    crate::catalog::oid_arg(h.relid),
+                    pred.arg(),
+                    crate::catalog::bool_arg(overflow),
+                ],
+            );
+        }
         // #131: a partial fetch is a copy event too -- overflow included: its
         // <=cap+1 inserted rows stay in the heap under ON CONFLICT DO NOTHING,
         // so they date the table exactly like a completed slice does.
-        let wm = CString::new(format!("SELECT gfs.note_copy({}::oid::regclass)", u32::from(h.relid))).unwrap();
-        pg_sys::SPI_execute(wm.as_ptr(), false, 0);
+        crate::catalog::note_copy(h.relid);
         if !overflow && !DEFER_BOOKKEEPING {
             crate::identity::execute_as_extension_owner(&format!(
                 "UPDATE gfs.clone_source SET partial_rows = partial_rows + {} WHERE relid::oid = {}",
@@ -556,8 +549,7 @@ pub(crate) unsafe fn do_hydrate(h: &Hydration) -> bool {
             // #131: the overflowed slice still inserted up to cap+1 real rows
             // (kept forever under ON CONFLICT DO NOTHING) -- a copy event, even
             // though no coverage is claimed. note_range stamps the other branch.
-            let wm = CString::new(format!("SELECT gfs.note_copy({}::oid::regclass)", u32::from(h.relid))).unwrap();
-            pg_sys::SPI_execute(wm.as_ptr(), false, 0);
+            crate::catalog::note_copy(h.relid);
         }
         hydrate_finish(h, inserted);
         spi_set_repl_role(&prior_srr);
@@ -603,8 +595,7 @@ unsafe fn note_range(h: &Hydration) {
         h.lo,
         h.hi
     ));
-    let copied = CString::new(format!("SELECT gfs.note_copy({}::oid::regclass)", u32::from(h.relid))).unwrap();
-    pg_sys::SPI_execute(copied.as_ptr(), false, 0);
+    crate::catalog::note_copy(h.relid);
 }
 
 /// Post-fetch: refresh planner stats (so fresh rows use indexes) + bump activity.
@@ -615,12 +606,11 @@ unsafe fn hydrate_finish(h: &Hydration, n: i64) {
     if DEFER_BOOKKEEPING {
         return; // async worker: skip the contended clone_stats write (see DEFER_BOOKKEEPING)
     }
-    let stat = CString::new(format!(
-        "UPDATE gfs.clone_stats SET fetch_calls = fetch_calls + 1, \
-         rows_fetched = rows_fetched + {}, last_fetch = now() WHERE relid::oid = {}",
-        n,
-        u32::from(h.relid)
-    ))
-    .unwrap();
-    pg_sys::SPI_execute(stat.as_ptr(), false, 0);
+    crate::catalog::execute_with_args(
+        "SELECT gfs.record_fetch($1::pg_catalog.regclass, $2)",
+        &[
+            crate::catalog::oid_arg(h.relid),
+            crate::catalog::int8_arg(n),
+        ],
+    );
 }

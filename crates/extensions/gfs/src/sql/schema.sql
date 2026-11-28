@@ -1223,7 +1223,7 @@ BEGIN
         DELETE FROM gfs.tombstone WHERE relid = p_relid;
     END IF;
 
-    EXECUTE format('TRUNCATE ONLY %s', p_relid::regclass);  -- ONLY: keep inheritance children
+    PERFORM gfs.exec_as_table_owner(p_relid::oid, format('TRUNCATE ONLY %s', p_relid::regclass));  -- ONLY: keep inheritance children
     DELETE FROM gfs.cached           WHERE relid = p_relid;
     DELETE FROM gfs.cached_predicate WHERE relid = p_relid;
     -- #131: the truncated rows are gone, so their copy moments are too. The next
@@ -1514,7 +1514,7 @@ BEGIN
     IF added IS NOT NULL THEN
         FOR c IN SELECT colname, coltype FROM gfs_srccols WHERE colname = ANY(added) LOOP
             BEGIN
-                EXECUTE format('ALTER TABLE %s ADD COLUMN %I %s', p_relid::text, c.colname, c.coltype);
+                PERFORM gfs.exec_as_table_owner(p_relid::oid, format('ALTER TABLE %s ADD COLUMN %I %s', p_relid::text, c.colname, c.coltype));
             EXCEPTION WHEN others THEN
                 RETURN format('conflict: could not add column %I locally (%s)', c.colname, SQLERRM);
             END;
@@ -1539,7 +1539,7 @@ BEGIN
                                WHERE lc.conrelid = p_relid
                                  AND pg_get_constraintdef(lc.oid) = c.def);
         BEGIN
-            EXECUTE format('ALTER TABLE %s ADD %s', p_relid::text, c.def);
+            PERFORM gfs.exec_as_table_owner(p_relid::oid, format('ALTER TABLE %s ADD %s', p_relid::text, c.def));
         EXCEPTION WHEN others THEN
             RETURN format('conflict: the source added %s but the rows already in this clone do not satisfy it (%s)',
                           c.def, SQLERRM);
@@ -2023,7 +2023,7 @@ BEGIN
             detail := 'local writes kept: this table is your branch (its source-derived rows may predate the freeze)';
             RETURN NEXT; CONTINUE;
         END IF;
-        EXECUTE format('TRUNCATE ONLY %s', r.relid::regclass);
+        PERFORM gfs.exec_as_table_owner(r.relid::oid, format('TRUNCATE ONLY %s', r.relid::regclass));
         DELETE FROM gfs.cached           WHERE relid = r.relid;
         DELETE FROM gfs.cached_predicate WHERE relid = r.relid;
         -- #131 clear-then-stamp: this inline reset bypasses gfs.resync_table, so
@@ -2105,45 +2105,53 @@ CREATE VIEW gfs.clones AS
 GRANT USAGE ON SCHEMA gfs TO PUBLIC;
 GRANT SELECT ON gfs.clone_source, gfs.cached, gfs.cached_predicate, gfs.copy_queue, gfs.tombstone, gfs.clone_stats, gfs.cost, gfs.budget, gfs.clone_mode, gfs.copy_watermark, gfs.source_baseline, gfs.source_table_baseline, gfs.sync_policy, gfs.drift_state, gfs.drift_notes, gfs.clones, gfs.source_map TO PUBLIC;
 
--- Writable by PUBLIC: only the bookkeeping the planner hook maintains while
--- serving an ordinary query, which runs as whatever role issued that query.
--- Without it a plain SELECT from a non-superuser fails closed on its first read
--- ("permission denied for table clone_source" via bump_access).
---
--- Granted per verb, not per table, and that distinction is load-bearing. Every
--- other gfs table carries `relid regclass REFERENCES gfs.clone_source(relid)
--- ON DELETE CASCADE` (eight of them), so DELETE on gfs.clone_source reaches
--- straight through into tables that are otherwise read-only here -- emptying
--- gfs.drift_state and gfs.source_table_baseline without ever needing a grant on
--- them. The hook only ever UPDATEs gfs.clone_source (bump_access and friends),
--- so withholding DELETE costs nothing and closes that path.
---
--- Each verb below is the set actually issued in the invoker's context:
---   clone_stats                 UPDATE  -- raw SPI in hydrate.rs
---   cached                      DELETE  -- gfs.note_range's coalescing
---   copy_queue                  INSERT, DELETE -- raw SPI in catalog.rs
---   cached_predicate            INSERT, UPDATE -- raw SPI in catalog.rs / hydrate.rs
---   copy_watermark              INSERT, UPDATE -- gfs.note_copy, called by note_range
---
--- Claiming coverage (INSERT on cached), flagging clone_source and recording a
--- tombstone are never PUBLIC: a reader could otherwise mark a table copied and be
--- served an empty heap. identity.rs runs those writes as the extension owner and
--- gfs.note_tombstone is SECURITY DEFINER, owned by gfs_definer.
---
--- Everything else stays read-only. drift_state, drift_notes, source_baseline and
--- source_table_baseline are written only by functions reached from the background
--- worker (worker.rs -> gfs_run_upkeep, which connects as the bootstrap superuser)
--- or from the CLI's source verbs, which run over the loopback exec seam as
--- `psql -U postgres`. cost, clone_mode and sync_policy are policy knobs an owner
--- sets. budget is the token bucket protecting the upstream source: it is written
--- only by gfs.take_token(), already SECURITY DEFINER so a low-privilege caller can
--- drive it without holding write access -- the pattern RFC 008 documents. Granting
--- write there would let a clone's own role `DELETE FROM gfs.budget`, which makes
--- take_token()'s `rate IS NULL` branch return 0 and disables the limit for good.
-GRANT UPDATE         ON gfs.clone_stats TO PUBLIC;
-GRANT DELETE         ON gfs.cached TO PUBLIC;
-GRANT INSERT, DELETE ON gfs.copy_queue TO PUBLIC;
-GRANT INSERT, UPDATE ON gfs.cached_predicate, gfs.copy_watermark TO PUBLIC;
+-- PUBLIC writes no gfs table and calls no bookkeeping function: a reader could
+-- otherwise enqueue upkeep or mark a predicate complete. The planner hook enters
+-- gfs_definer itself and calls the functions below with typed arguments.
+CREATE FUNCTION gfs.exec_as_table_owner(p_relid oid, p_statement text) RETURNS void
+LANGUAGE c STRICT SET search_path = pg_catalog, pg_temp AS 'MODULE_PATHNAME', 'gfs_exec_as_table_owner';
+REVOKE EXECUTE ON FUNCTION gfs.exec_as_table_owner(oid, text) FROM PUBLIC;
+
+CREATE FUNCTION gfs.bump_federate(p_relid regclass) RETURNS void LANGUAGE sql
+SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+    UPDATE gfs.clone_stats SET federate_calls = federate_calls + 1 WHERE relid = p_relid;
+$$;
+
+CREATE FUNCTION gfs.record_fetch(p_relid regclass, p_rows bigint) RETURNS void LANGUAGE sql
+SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+    UPDATE gfs.clone_stats SET fetch_calls = fetch_calls + 1, rows_fetched = rows_fetched + p_rows,
+           last_fetch = now() WHERE relid = p_relid;
+$$;
+
+CREATE FUNCTION gfs.enqueue_copy(p_relid regclass, p_kind text, p_lo bigint, p_hi bigint) RETURNS void LANGUAGE plpgsql
+SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+BEGIN
+    IF p_kind NOT IN ('whole', 'time', 'resync', 'driftcheck') THEN
+        RAISE EXCEPTION 'gfs: % cannot be enqueued by a query', p_kind;
+    END IF;
+    INSERT INTO gfs.copy_queue(relid, kind, lo, hi) VALUES (p_relid, p_kind, p_lo, p_hi) ON CONFLICT DO NOTHING;
+END $$;
+
+CREATE FUNCTION gfs.enqueue_partial(p_relid regclass, p_pred text) RETURNS void LANGUAGE sql
+SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+    INSERT INTO gfs.cached_predicate(relid, pred, queued) VALUES (p_relid, p_pred, true)
+    ON CONFLICT (relid, pred) DO UPDATE SET queued = true
+     WHERE NOT gfs.cached_predicate.complete AND NOT gfs.cached_predicate.overflowed;
+$$;
+
+CREATE FUNCTION gfs.note_pred_seen(p_relid regclass, p_pred text) RETURNS void LANGUAGE sql
+SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+    INSERT INTO gfs.cached_predicate(relid, pred) VALUES (p_relid, p_pred) ON CONFLICT DO NOTHING;
+$$;
+
+CREATE FUNCTION gfs.note_pred_result(p_relid regclass, p_pred text, p_overflowed boolean) RETURNS void LANGUAGE sql
+SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+    INSERT INTO gfs.cached_predicate(relid, pred, complete, overflowed)
+    VALUES (p_relid, p_pred, NOT p_overflowed, p_overflowed)
+    ON CONFLICT (relid, pred) DO UPDATE SET complete = gfs.cached_predicate.complete OR NOT p_overflowed,
+                                            overflowed = gfs.cached_predicate.overflowed OR p_overflowed;
+$$;
+
 
 -- SECURITY DEFINER and trigger functions never belong to a superuser (RFC 0044 D11 rule 0).
 DO $$
@@ -2157,3 +2165,17 @@ GRANT SELECT, UPDATE ON gfs.budget TO gfs_definer;
 GRANT INSERT ON gfs.tombstone TO gfs_definer;
 ALTER FUNCTION gfs.take_token() OWNER TO gfs_definer;
 ALTER FUNCTION gfs.note_tombstone() OWNER TO gfs_definer;
+GRANT UPDATE ON gfs.clone_stats TO gfs_definer;
+GRANT INSERT ON gfs.copy_queue TO gfs_definer;
+GRANT INSERT, UPDATE ON gfs.cached_predicate, gfs.copy_watermark TO gfs_definer;
+ALTER FUNCTION gfs.note_copy(regclass) SECURITY DEFINER;
+ALTER FUNCTION gfs.note_copy(regclass) OWNER TO gfs_definer;
+ALTER FUNCTION gfs.bump_federate(regclass) OWNER TO gfs_definer;
+ALTER FUNCTION gfs.record_fetch(regclass, bigint) OWNER TO gfs_definer;
+ALTER FUNCTION gfs.enqueue_copy(regclass, text, bigint, bigint) OWNER TO gfs_definer;
+ALTER FUNCTION gfs.enqueue_partial(regclass, text) OWNER TO gfs_definer;
+ALTER FUNCTION gfs.note_pred_seen(regclass, text) OWNER TO gfs_definer;
+ALTER FUNCTION gfs.note_pred_result(regclass, text, boolean) OWNER TO gfs_definer;
+REVOKE EXECUTE ON FUNCTION gfs.note_copy(regclass), gfs.bump_federate(regclass), gfs.record_fetch(regclass, bigint),
+  gfs.enqueue_copy(regclass, text, bigint, bigint), gfs.enqueue_partial(regclass, text),
+  gfs.note_pred_seen(regclass, text), gfs.note_pred_result(regclass, text, boolean) FROM PUBLIC;
