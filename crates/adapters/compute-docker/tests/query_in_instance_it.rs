@@ -60,6 +60,10 @@ fn start_postgres_container() {
             CONTAINER,
             "-e",
             "POSTGRES_PASSWORD=postgres",
+            "-e",
+            "POSTGRES_USER=postgres",
+            "-e",
+            "POSTGRES_DB=postgres",
             "postgres:17",
         ])
         .status()

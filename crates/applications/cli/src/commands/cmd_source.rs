@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use gfs_compute_docker::DockerCompute;
+use gfs_db_providers::postgresql::MANAGEMENT_SEARCH_PATH_PIN;
 use gfs_domain::model::config::GfsConfig;
 use gfs_domain::ports::compute::{Compute, InstanceId};
 use serde_json::json;
@@ -50,9 +51,7 @@ pub(crate) async fn run_sql(repo_path: &Path, sql: &str) -> Result<String> {
     let compute = DockerCompute::new().map_err(|e| anyhow::anyhow!("{e}"))?;
     let id = InstanceId(runtime.container_name.clone());
 
-    // single-quote the statement for the shell, doubling any embedded quotes
-    let escaped = sql.replace('\'', r"'\''");
-    let cmd = format!("psql -U postgres -d postgres -tA -F '|' -v ON_ERROR_STOP=1 -c '{escaped}'");
+    let cmd = source_sql_command(sql);
 
     let out = compute
         .exec(&id, &cmd, None)
@@ -68,6 +67,13 @@ pub(crate) async fn run_sql(repo_path: &Path, sql: &str) -> Result<String> {
         bail!("{}", out.stderr.trim());
     }
     Ok(out.stdout)
+}
+
+fn source_sql_command(sql: &str) -> String {
+    let shell_quoted_sql = sql.replace('\'', r"'\''");
+    format!(
+        "{MANAGEMENT_SEARCH_PATH_PIN} psql -U postgres -d postgres -tA -F '|' -v ON_ERROR_STOP=1 -c '{shell_quoted_sql}'"
+    )
 }
 
 /// Rows of a pipe-separated psql result, with blank lines dropped.
@@ -757,4 +763,25 @@ pub(crate) async fn materialize_clone(repo_path: &Path, quiet: bool) -> Result<i
     )?;
 
     Ok(pending)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn source_sql_runs_in_a_session_whose_search_path_is_pinned_before_psql_starts() {
+        let command = source_sql_command("SELECT count(*) FROM gfs.clone_source");
+
+        assert_eq!(command.matches(MANAGEMENT_SEARCH_PATH_PIN).count(), 1);
+        assert!(command.starts_with(&format!("{MANAGEMENT_SEARCH_PATH_PIN} psql ")));
+        assert_eq!(command.matches("psql ").count(), 1);
+    }
+
+    #[test]
+    fn source_sql_keeps_an_embedded_single_quote_inside_the_shell_argument() {
+        let command = source_sql_command("SELECT 'a'");
+
+        assert!(command.ends_with(r#"-c 'SELECT '\''a'\'''"#));
+    }
 }

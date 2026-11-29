@@ -42,8 +42,7 @@ unsafe fn record_whole_or_range(h: &Hydration, n: i64) {
     // explicit call, not a trigger: this runs inside the replica-role window,
     // where ordinary triggers silently do not fire.
     if h.whole {
-        let wm = CString::new(format!("SELECT gfs.note_copy({}::oid::regclass)", u32::from(h.relid))).unwrap();
-        pg_sys::SPI_execute(wm.as_ptr(), false, 0);
+        crate::catalog::note_copy(h.relid);
     }
     hydrate_finish(h, n);
 }
@@ -194,6 +193,15 @@ unsafe fn conflict_clause(h: &Hydration) -> String {
 /// predicate and cap (a dblink rowset gets no pushdown; without them a partial
 /// hydration would transfer the parent's whole own heap). The caller's local
 /// WHERE/LIMIT re-apply over the rowset, harmlessly idempotent.
+unsafe fn quoted_literal(text: &str) -> Option<String> {
+    let text = CString::new(text).ok()?;
+    let quoted = pg_sys::quote_literal_cstr(text.as_ptr());
+    if quoted.is_null() {
+        return None;
+    }
+    Some(std::ffi::CStr::from_ptr(quoted).to_string_lossy().into_owned())
+}
+
 unsafe fn src_from(h: &Hydration, only: bool, remote_where: &str, remote_limit: i64) -> String {
     if !only {
         return format!("{} src", h.source_ref);
@@ -206,10 +214,11 @@ unsafe fn src_from(h: &Hydration, only: bool, remote_where: &str, remote_limit: 
     };
     let w = if remote_where.is_empty() { "true" } else { remote_where };
     let lim = if remote_limit > 0 { format!(" LIMIT {}", remote_limit) } else { String::new() };
-    format!(
-        "dblink('gfs_remote_srv', $gfsq$SELECT {} FROM ONLY {} WHERE {}{}$gfsq$) AS src({})",
-        h.collist, qual, w, lim, coldef
-    )
+    let remote = format!("SELECT {} FROM ONLY {} WHERE {}{}", h.collist, qual, w, lim);
+    let Some(remote) = quoted_literal(&remote) else {
+        pgrx::error!("gfs: the remote statement for {} cannot be quoted", h.local_ref);
+    };
+    format!("dblink('gfs_remote_srv', {}) AS src({})", remote, coldef)
 }
 
 /// Fan a large whole/int-range backfill over N concurrent dblink scans against the
@@ -321,9 +330,12 @@ unsafe fn try_parallel_backfill(h: &Hydration, has_tomb: bool, overriding: &str,
             cleanup_backfill_conns(h.relid, k);
             return None;
         }
-        // dollar-quote the remote SQL so the ctid literals need no escaping.
         let remote = format!("SELECT {} FROM {} WHERE {}", h.collist, src_qual, pred);
-        let s = CString::new(format!("SELECT dblink_send_query('{}', $gfsq${}$gfsq$)", conn, remote)).unwrap();
+        let Some(remote) = quoted_literal(&remote) else {
+            cleanup_backfill_conns(h.relid, k + 1);
+            return None;
+        };
+        let s = CString::new(format!("SELECT dblink_send_query('{}', {})", conn, remote)).unwrap();
         if pg_sys::SPI_execute(s.as_ptr(), false, 0) != pg_sys::SPI_OK_SELECT as i32 {
             cleanup_backfill_conns(h.relid, k + 1);
             return None;
@@ -485,26 +497,20 @@ pub(crate) unsafe fn do_hydrate(h: &Hydration) -> bool {
                 .unwrap_or(0);
         }
         let overflow = matched > cap; // strictly more than the cap matched -> not selective
-        let p = h.pred_key.replace('\'', "''");
-        let rec = if overflow {
-            format!(
-                "INSERT INTO gfs.cached_predicate(relid, pred, overflowed) VALUES ({r}::oid::regclass, '{p}', true) \
-                 ON CONFLICT (relid, pred) DO UPDATE SET overflowed = true",
-                r = u32::from(h.relid), p = p
-            )
-        } else {
-            format!(
-                "INSERT INTO gfs.cached_predicate(relid, pred, complete) VALUES ({r}::oid::regclass, '{p}', true) \
-                 ON CONFLICT (relid, pred) DO UPDATE SET complete = true",
-                r = u32::from(h.relid), p = p
-            )
-        };
-        pg_sys::SPI_execute(CString::new(rec).unwrap().as_ptr(), false, 0);
+        if let Some(pred) = crate::catalog::text_arg(&h.pred_key) {
+            crate::catalog::execute_with_args(
+                "SELECT gfs.note_pred_result($1::pg_catalog.regclass, $2, $3)",
+                &[
+                    crate::catalog::oid_arg(h.relid),
+                    pred.arg(),
+                    crate::catalog::bool_arg(overflow),
+                ],
+            );
+        }
         // #131: a partial fetch is a copy event too -- overflow included: its
         // <=cap+1 inserted rows stay in the heap under ON CONFLICT DO NOTHING,
         // so they date the table exactly like a completed slice does.
-        let wm = CString::new(format!("SELECT gfs.note_copy({}::oid::regclass)", u32::from(h.relid))).unwrap();
-        pg_sys::SPI_execute(wm.as_ptr(), false, 0);
+        crate::catalog::note_copy(h.relid);
         if !overflow && !DEFER_BOOKKEEPING {
             crate::identity::execute_as_extension_owner(&format!(
                 "UPDATE gfs.clone_source SET partial_rows = partial_rows + {} WHERE relid::oid = {}",
@@ -556,8 +562,7 @@ pub(crate) unsafe fn do_hydrate(h: &Hydration) -> bool {
             // #131: the overflowed slice still inserted up to cap+1 real rows
             // (kept forever under ON CONFLICT DO NOTHING) -- a copy event, even
             // though no coverage is claimed. note_range stamps the other branch.
-            let wm = CString::new(format!("SELECT gfs.note_copy({}::oid::regclass)", u32::from(h.relid))).unwrap();
-            pg_sys::SPI_execute(wm.as_ptr(), false, 0);
+            crate::catalog::note_copy(h.relid);
         }
         hydrate_finish(h, inserted);
         spi_set_repl_role(&prior_srr);
@@ -603,8 +608,7 @@ unsafe fn note_range(h: &Hydration) {
         h.lo,
         h.hi
     ));
-    let copied = CString::new(format!("SELECT gfs.note_copy({}::oid::regclass)", u32::from(h.relid))).unwrap();
-    pg_sys::SPI_execute(copied.as_ptr(), false, 0);
+    crate::catalog::note_copy(h.relid);
 }
 
 /// Post-fetch: refresh planner stats (so fresh rows use indexes) + bump activity.
@@ -615,12 +619,11 @@ unsafe fn hydrate_finish(h: &Hydration, n: i64) {
     if DEFER_BOOKKEEPING {
         return; // async worker: skip the contended clone_stats write (see DEFER_BOOKKEEPING)
     }
-    let stat = CString::new(format!(
-        "UPDATE gfs.clone_stats SET fetch_calls = fetch_calls + 1, \
-         rows_fetched = rows_fetched + {}, last_fetch = now() WHERE relid::oid = {}",
-        n,
-        u32::from(h.relid)
-    ))
-    .unwrap();
-    pg_sys::SPI_execute(stat.as_ptr(), false, 0);
+    crate::catalog::execute_with_args(
+        "SELECT gfs.record_fetch($1::pg_catalog.regclass, $2)",
+        &[
+            crate::catalog::oid_arg(h.relid),
+            crate::catalog::int8_arg(n),
+        ],
+    );
 }

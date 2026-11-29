@@ -7,7 +7,7 @@ use gfs_domain::ports::compute::{ComputeDefinition, EnvVar, PortMapping};
 use gfs_domain::ports::database_provider::{
     ConnectionParams, ContainerProvider, DataFormat, DatabaseProvider, DatabaseProviderArg,
     DatabaseProviderRegistry, ExportSpec, ImportSpec, ProviderError, Result, RoleLogin, SIGTERM,
-    SchemaExtractionSpec, SupportedFeature,
+    SchemaExtractionSpec, StdinCommand, SupportedFeature,
 };
 
 const NAME: &str = "clickhouse";
@@ -568,18 +568,25 @@ fi"#,
     }
 
     /// The administrative command with the user's own login in place of the
-    /// configured `CLICKHOUSE_USER`'s.
-    fn query_in_instance_command_as(
+    /// configured `CLICKHOUSE_USER`'s, on stdin: the first line is the
+    /// password, read into `CLICKHOUSE_PASSWORD` (which clickhouse-client
+    /// takes as its password), and the client reads the SQL from the rest.
+    /// Neither is ever an argument of the exec.
+    fn query_in_instance_stdin_command_as(
         &self,
         sql: &str,
         database: Option<&str>,
         login: &RoleLogin<'_>,
-    ) -> std::result::Result<String, ProviderError> {
-        let (username, password) = login.shell_quoted()?;
-        let (body, db) = query_body_and_database(sql, database)?;
-        Ok(format!(
-            r#"clickhouse-client --host 127.0.0.1 --user {username} --password {password} --database {db} --query "{body}""#
-        ))
+    ) -> std::result::Result<StdinCommand, ProviderError> {
+        let username = login.shell_quoted_username()?;
+        let stdin = login.stdin_with(sql)?;
+        let db = instance_database_argument(database);
+        Ok(StdinCommand {
+            command: format!(
+                r#"IFS= read -r CLICKHOUSE_PASSWORD && export CLICKHOUSE_PASSWORD && clickhouse-client --host 127.0.0.1 --user {username} --database {db}"#
+            ),
+            stdin,
+        })
     }
 
     fn schema_extraction_spec(
@@ -693,19 +700,24 @@ pub fn register(registry: &impl DatabaseProviderRegistry) -> Result<()> {
     registry.register(Arc::new(ClickhouseProvider::new()))
 }
 
-/// The query body and database argument shared by the in-instance query
-/// commands: `database` when given, else the container's `CLICKHOUSE_DB`.
+/// The query body and database argument of the administrative in-instance
+/// query command.
 fn query_body_and_database(
     sql: &str,
     database: Option<&str>,
 ) -> std::result::Result<(String, String), ProviderError> {
     const DELIM: &str = "GFS_SQL_EOF";
     let body = gfs_domain::utils::shell::sql_heredoc_body(DELIM, sql)?;
-    let db = match database.map(str::trim).filter(|s| !s.is_empty()) {
+    Ok((body, instance_database_argument(database)))
+}
+
+/// The database argument of the in-instance query commands: `database` when
+/// given, else the container's `CLICKHOUSE_DB`.
+fn instance_database_argument(database: Option<&str>) -> String {
+    match database.map(str::trim).filter(|s| !s.is_empty()) {
         Some(name) => gfs_domain::utils::shell::shell_single_quote(name),
         None => r#""${CLICKHOUSE_DB:-default}""#.to_string(),
-    };
-    Ok((body, db))
+    }
 }
 
 #[cfg(test)]
@@ -731,22 +743,27 @@ mod tests {
     }
 
     #[test]
-    fn query_as_a_role_logs_in_with_that_roles_own_login() {
+    fn query_as_a_role_logs_in_with_that_roles_own_login_read_from_stdin() {
         let command = ClickhouseProvider::new()
-            .query_in_instance_command_as("select 1", None, &OWNER)
+            .query_in_instance_stdin_command_as("select 1", None, &OWNER)
             .expect("command");
         assert!(
-            command.starts_with(
-                "clickhouse-client --host 127.0.0.1 --user 'owner' --password 's3cret' "
+            command.command.starts_with(
+                "IFS= read -r CLICKHOUSE_PASSWORD && export CLICKHOUSE_PASSWORD && clickhouse-client --host 127.0.0.1 --user 'owner' "
             ),
-            "{command}"
+            "{command:?}"
         );
-        for admin in ["CLICKHOUSE_USER", "CLICKHOUSE_PASSWORD"] {
+        assert_eq!(command.stdin, "s3cret\nselect 1");
+        for leaked in ["s3cret", "select 1", "--password"] {
             assert!(
-                !command.contains(admin),
-                "never the admin ({admin}): {command}"
+                !command.command.contains(leaked),
+                "{leaked} is in the exec arguments: {command:?}"
             );
         }
+        assert!(
+            !command.command.contains("CLICKHOUSE_USER"),
+            "never the admin: {command:?}"
+        );
     }
 
     #[test]
@@ -756,11 +773,14 @@ mod tests {
             password: "pa'ss",
         };
         let command = ClickhouseProvider::new()
-            .query_in_instance_command_as("select 1", Some("app"), &login)
+            .query_in_instance_stdin_command_as("select 1", Some("app"), &login)
             .expect("command");
-        assert!(command.contains(r#"'o'\''wner'"#), "{command}");
-        assert!(command.contains(r#"'pa'\''ss'"#), "{command}");
-        assert!(command.contains("'app'"), "{command}");
+        assert!(
+            command.command.contains(r#"--user 'o'\''wner'"#),
+            "{command:?}"
+        );
+        assert!(command.command.ends_with("--database 'app'"), "{command:?}");
+        assert_eq!(command.stdin, "pa'ss\nselect 1");
     }
 
     #[test]
@@ -770,7 +790,7 @@ mod tests {
             password: "x",
         };
         let error = ClickhouseProvider::new()
-            .query_in_instance_command_as("select 1", None, &login)
+            .query_in_instance_stdin_command_as("select 1", None, &login)
             .expect_err("an empty role is refused");
         assert!(matches!(error, ProviderError::InvalidParams(_)), "{error}");
     }

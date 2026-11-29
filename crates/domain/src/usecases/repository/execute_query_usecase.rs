@@ -8,7 +8,7 @@ use thiserror::Error;
 use crate::model::config::GfsConfig;
 use crate::ports::compute::{Compute, ExecOutput, InstanceId};
 use crate::ports::database_provider::{
-    ContainerProvider, DatabaseProviderRegistry, ProviderError, RoleLogin,
+    ContainerProvider, DatabaseProviderRegistry, ProviderError, RoleLogin, StdinCommand,
 };
 
 #[derive(Debug, Error)]
@@ -56,7 +56,7 @@ impl<R: DatabaseProviderRegistry> ExecuteQueryUseCase<R> {
         database: Option<&str>,
     ) -> Result<ExecuteQueryOutput, ExecuteQueryError> {
         self.execute(path, sql, |container| {
-            container.query_in_instance_command(sql, database)
+            container.query_in_instance_stdin_command(sql, database)
         })
         .await
     }
@@ -74,7 +74,7 @@ impl<R: DatabaseProviderRegistry> ExecuteQueryUseCase<R> {
         login: &RoleLogin<'_>,
     ) -> Result<ExecuteQueryOutput, ExecuteQueryError> {
         self.execute(path, sql, |container| {
-            container.query_in_instance_command_as(sql, database, login)
+            container.query_in_instance_stdin_command_as(sql, database, login)
         })
         .await
     }
@@ -83,7 +83,7 @@ impl<R: DatabaseProviderRegistry> ExecuteQueryUseCase<R> {
         &self,
         path: &Path,
         sql: &str,
-        build_command: impl FnOnce(&dyn ContainerProvider) -> Result<String, ProviderError>,
+        build_command: impl FnOnce(&dyn ContainerProvider) -> Result<StdinCommand, ProviderError>,
     ) -> Result<ExecuteQueryOutput, ExecuteQueryError> {
         if sql.trim().is_empty() {
             return Err(ExecuteQueryError::Unsupported(
@@ -132,7 +132,12 @@ impl<R: DatabaseProviderRegistry> ExecuteQueryUseCase<R> {
         let instance_id = InstanceId(container_name);
         let output = self
             .compute
-            .exec(&instance_id, &command, None)
+            .exec_with_stdin(
+                &instance_id,
+                &command.command,
+                command.stdin.as_bytes(),
+                None,
+            )
             .await
             .map_err(|e| ExecuteQueryError::Compute(e.to_string()))?;
 
@@ -173,13 +178,14 @@ mod tests {
     use crate::ports::database_provider::{
         ConnectionParams, ContainerProvider, DatabaseProvider, DatabaseProviderRegistry,
         InMemoryDatabaseProviderRegistry, ProviderError, Result as RegistryResult, SIGTERM,
-        SupportedFeature,
+        StdinCommand, SupportedFeature,
     };
     use tempfile::TempDir;
 
     #[derive(Default)]
     struct QueryMockCompute {
         last_command: Mutex<Option<String>>,
+        last_stdin: Mutex<Option<String>>,
         stdout: String,
         exit_code: i32,
         stderr: String,
@@ -329,10 +335,20 @@ mod tests {
                 stderr: self.stderr.clone(),
             })
         }
+        async fn exec_with_stdin(
+            &self,
+            id: &InstanceId,
+            command: &str,
+            stdin: &[u8],
+            user: Option<&str>,
+        ) -> crate::ports::compute::Result<ExecOutput> {
+            *self.last_stdin.lock().unwrap() = Some(String::from_utf8_lossy(stdin).into_owned());
+            self.exec(id, command, user).await
+        }
     }
 
-    /// `supports_roles` decides whether it can run a query as a role, the way
-    /// Postgres can and MySQL cannot.
+    /// `supports_roles` decides whether it can run a query as a role, as a real
+    /// provider can or cannot.
     struct MockQueryProvider {
         supports_roles: bool,
     }
@@ -397,28 +413,35 @@ mod tests {
         fn prepare_for_snapshot(&self, _: &ConnectionParams) -> RegistryResult<Vec<String>> {
             Ok(vec![])
         }
-        fn query_in_instance_command(
+        fn query_in_instance_stdin_command(
             &self,
             sql: &str,
             database: Option<&str>,
-        ) -> std::result::Result<String, ProviderError> {
-            match database {
-                Some(db) => Ok(format!("mock-exec-query[{db}]: {sql}")),
-                None => Ok(format!("mock-exec-query: {sql}")),
-            }
+        ) -> std::result::Result<StdinCommand, ProviderError> {
+            let command = match database {
+                Some(db) => format!("mock-exec-query[{db}]"),
+                None => "mock-exec-query".to_string(),
+            };
+            Ok(StdinCommand {
+                command,
+                stdin: sql.to_string(),
+            })
         }
-        fn query_in_instance_command_as(
+        fn query_in_instance_stdin_command_as(
             &self,
             sql: &str,
             _: Option<&str>,
             login: &RoleLogin<'_>,
-        ) -> std::result::Result<String, ProviderError> {
+        ) -> std::result::Result<StdinCommand, ProviderError> {
             if !self.supports_roles {
                 return Err(ProviderError::UnsupportedFormat(
                     "query_in_instance as a role".into(),
                 ));
             }
-            Ok(format!("mock-exec-query-as[{}]: {sql}", login.username))
+            Ok(StdinCommand {
+                command: format!("mock-exec-query-as[{}]", login.username),
+                stdin: login.stdin_with(sql)?,
+            })
         }
     }
 
@@ -472,8 +495,12 @@ mod tests {
         assert!(out.stdout.contains("(1 row)"));
 
         let cmd = compute.last_command.lock().unwrap().clone().unwrap();
-        assert!(cmd.contains("mock-exec-query: SELECT 1"));
-        assert!(!cmd.contains("Command::new"));
+        assert_eq!(cmd, "mock-exec-query");
+        assert_eq!(
+            compute.last_stdin.lock().unwrap().clone().as_deref(),
+            Some("SELECT 1"),
+            "the caller's SQL travels on stdin, never in the command"
+        );
     }
 
     const OWNER: RoleLogin<'static> = RoleLogin {
@@ -498,7 +525,9 @@ mod tests {
             .unwrap();
 
         let cmd = compute.last_command.lock().unwrap().clone().unwrap();
-        assert_eq!(cmd, "mock-exec-query-as[owner]: SELECT 1");
+        assert_eq!(cmd, "mock-exec-query-as[owner]");
+        let stdin = compute.last_stdin.lock().unwrap().clone().unwrap();
+        assert_eq!(stdin, "s3cret\nSELECT 1", "password then SQL, on stdin");
     }
 
     #[tokio::test]

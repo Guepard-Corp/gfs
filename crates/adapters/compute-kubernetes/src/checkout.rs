@@ -10,7 +10,7 @@ use gfs_domain::ports::repository::Repository;
 use gfs_domain::ports::storage::{CloneOptions, SnapshotId, StoragePort, VolumeId};
 use gfs_storage_kubernetes::{KubernetesStorage, volumesnapshot_name_for_hash};
 
-use crate::KubernetesCompute;
+use crate::{KubernetesCompute, ManagementPassword};
 
 #[derive(Debug, thiserror::Error)]
 pub enum K8sCheckoutReprovisionError {
@@ -360,7 +360,10 @@ pub async fn reprovision_after_pvc_restore<R: DatabaseProviderRegistry>(
     repo_path: &Path,
     data_pvc: String,
 ) -> Result<(), K8sCheckoutReprovisionError> {
-    reprovision_on_pvc(compute, registry, repository, repo_path, data_pvc, true).await
+    reprovision_on_pvc(
+        compute, registry, repository, repo_path, data_pvc, true, None,
+    )
+    .await
 }
 
 pub async fn reprovision_unexposed_after_pvc_restore<R: DatabaseProviderRegistry>(
@@ -369,8 +372,18 @@ pub async fn reprovision_unexposed_after_pvc_restore<R: DatabaseProviderRegistry
     repository: Arc<dyn Repository>,
     repo_path: &Path,
     data_pvc: String,
+    management_password: Option<&ManagementPassword>,
 ) -> Result<(), K8sCheckoutReprovisionError> {
-    reprovision_on_pvc(compute, registry, repository, repo_path, data_pvc, false).await
+    reprovision_on_pvc(
+        compute,
+        registry,
+        repository,
+        repo_path,
+        data_pvc,
+        false,
+        management_password,
+    )
+    .await
 }
 
 fn with_exposure(mut def: ComputeDefinition, is_published: bool) -> ComputeDefinition {
@@ -390,6 +403,7 @@ async fn reprovision_on_pvc<R: DatabaseProviderRegistry>(
     repo_path: &Path,
     data_pvc: String,
     is_published: bool,
+    management_password: Option<&ManagementPassword>,
 ) -> Result<(), K8sCheckoutReprovisionError> {
     let cfg = GfsConfig::load(repo_path)
         .map_err(|e| K8sCheckoutReprovisionError::Config(e.to_string()))?;
@@ -437,6 +451,13 @@ async fn reprovision_on_pvc<R: DatabaseProviderRegistry>(
 
     let instance_id = InstanceId(stable_instance.clone());
     // SS/svc already torn down in restore_database_volume_from_snapshot; keep cloned PVC.
+
+    if let Some(password) = management_password {
+        compute
+            .replace_management_password(&stable_instance, password)
+            .await
+            .map_err(|e| K8sCheckoutReprovisionError::Compute(e.to_string()))?;
+    }
 
     compute
         .provision_pinned(&def, &stable_instance, database_port)

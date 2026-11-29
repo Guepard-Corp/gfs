@@ -14,8 +14,19 @@ set -eu
 case "${1:-}" in
   -*) ;;
   postgres) shift ;;
-  *) exec docker-entrypoint.sh "$@" ;;
+  *)
+    [ "$(id -u)" = 0 ] && [ -n "${GFS_RUN_AS:-}" ] && exec gosu "$GFS_RUN_AS" docker-entrypoint.sh "$@"
+    exec docker-entrypoint.sh "$@"
+    ;;
 esac
+
+if [ -z "${GFS_EXTENSIONS_READY:-}" ]; then
+  gfs-unpack-extensions.sh
+  if [ "$(id -u)" = 0 ] && [ -n "${GFS_RUN_AS:-}" ]; then
+    export GFS_EXTENSIONS_READY=1
+    exec gosu "$GFS_RUN_AS" "$0" postgres "$@"
+  fi
+fi
 
 dir=/var/lib/gfs-tls
 [ "$(id -u)" = 0 ] || dir="${TMPDIR:-/tmp}/gfs-tls"

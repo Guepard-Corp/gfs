@@ -79,6 +79,43 @@ impl ComputeError {
 
 pub type Result<T> = std::result::Result<T, ComputeError>;
 
+pub fn validate_instance_file_target(destination_dir: &Path, file_name: &str) -> Result<()> {
+    let is_plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-');
+    let dir = destination_dir.to_str().unwrap_or_default();
+    let is_dir_valid = dir.starts_with('/')
+        && dir.chars().all(|c| is_plain(c) || c == '/')
+        && dir.split('/').all(|component| component != "..");
+    if !is_dir_valid {
+        return Err(ComputeError::Internal(format!(
+            "put_file: refused destination directory '{}'",
+            destination_dir.display()
+        )));
+    }
+    let is_name_valid =
+        !file_name.is_empty() && !file_name.starts_with('.') && file_name.chars().all(is_plain);
+    if !is_name_valid {
+        return Err(ComputeError::Internal(format!(
+            "put_file: refused file name '{file_name}'"
+        )));
+    }
+    Ok(())
+}
+
+fn put_file_script(destination_dir: &Path, file_name: &str, byte_count: usize) -> String {
+    let dir = destination_dir.display();
+    let target = format!("{dir}/{file_name}");
+    let partial = format!("{dir}/.{file_name}.partial");
+    // `head -c` ends by itself: a runtime that cannot signal the end of stdin still finishes.
+    let receive = match byte_count {
+        0 => format!("mkdir -p {dir} && : > {partial}"),
+        _ => format!("mkdir -p {dir} && head -c {byte_count} > {partial}"),
+    };
+    let check_size = format!("[ \"$(wc -c < {partial})\" -eq {byte_count} ]");
+    format!(
+        "{receive} && {check_size} && mv -f {partial} {target} || {{ rm -f {partial}; exit 1; }}"
+    )
+}
+
 // ---------------------------------------------------------------------------
 // Supporting types
 // ---------------------------------------------------------------------------
@@ -473,6 +510,39 @@ pub trait Compute: Send + Sync {
         ))
     }
 
+    async fn exec_with_stdin(
+        &self,
+        _id: &InstanceId,
+        _command: &str,
+        _stdin: &[u8],
+        _user: Option<&str>,
+    ) -> Result<ExecOutput> {
+        Err(ComputeError::Internal(
+            "exec with stdin not supported by this compute runtime".into(),
+        ))
+    }
+
+    async fn put_file(
+        &self,
+        id: &InstanceId,
+        destination_dir: &Path,
+        file_name: &str,
+        content: &[u8],
+    ) -> Result<()> {
+        validate_instance_file_target(destination_dir, file_name)?;
+        let script = put_file_script(destination_dir, file_name, content.len());
+        let output = self.exec_with_stdin(id, &script, content, None).await?;
+        if output.exit_code == 0 {
+            return Ok(());
+        }
+        Err(ComputeError::Internal(format!(
+            "put_file of '{file_name}' exited with {} in instance '{}': {}",
+            output.exit_code,
+            id.0,
+            output.stderr.trim()
+        )))
+    }
+
     /// Node-local deploy-time credential env vars (`name → value`) for an
     /// instance — e.g. the admin password the database was provisioned with.
     ///
@@ -695,6 +765,208 @@ mod tests {
         assert_eq!(InstanceState::Restarting.as_status_str(), "restarting");
         assert_eq!(InstanceState::Failed.as_status_str(), "failed");
         assert_eq!(InstanceState::Unknown.as_status_str(), "unknown");
+    }
+
+    #[test]
+    fn instance_file_target_accepts_a_plain_name_in_an_absolute_directory() {
+        let dir = Path::new("/var/lib/postgresql/data/.guepard_extensions");
+        assert!(validate_instance_file_target(dir, "vector-0.8.7.tar.zst").is_ok());
+        assert!(validate_instance_file_target(dir, "installed.json").is_ok());
+    }
+
+    #[test]
+    fn instance_file_target_refuses_a_directory_that_is_relative_or_climbs_or_needs_quoting() {
+        for dir in [
+            "data",
+            "",
+            "/data/../etc",
+            "/data/a b",
+            "/data/$(id)",
+            "/data/'x'",
+        ] {
+            let refused = validate_instance_file_target(Path::new(dir), "a.json");
+            assert!(
+                matches!(&refused, Err(ComputeError::Internal(m)) if m.contains("destination")),
+                "{dir}"
+            );
+        }
+    }
+
+    #[test]
+    fn instance_file_target_refuses_a_name_that_is_empty_hidden_nested_or_needs_quoting() {
+        for name in ["", ".", "..", ".hidden", "a/b", "a b", "a;b", "a$b"] {
+            let refused = validate_instance_file_target(Path::new("/data"), name);
+            assert!(
+                matches!(&refused, Err(ComputeError::Internal(m)) if m.contains("file name")),
+                "{name}"
+            );
+        }
+    }
+
+    struct LocalShell;
+
+    #[async_trait]
+    impl Compute for LocalShell {
+        async fn provision(&self, _definition: &ComputeDefinition) -> Result<InstanceId> {
+            unimplemented!()
+        }
+        async fn start(&self, _id: &InstanceId, _options: StartOptions) -> Result<InstanceStatus> {
+            unimplemented!()
+        }
+        async fn stop(&self, _id: &InstanceId) -> Result<InstanceStatus> {
+            unimplemented!()
+        }
+        async fn restart(&self, _id: &InstanceId) -> Result<InstanceStatus> {
+            unimplemented!()
+        }
+        async fn status(&self, _id: &InstanceId) -> Result<InstanceStatus> {
+            unimplemented!()
+        }
+        async fn get_connection_info(
+            &self,
+            _id: &InstanceId,
+            _compute_port: u16,
+        ) -> Result<InstanceConnectionInfo> {
+            unimplemented!()
+        }
+        async fn prepare_for_snapshot(&self, _id: &InstanceId, _commands: &[String]) -> Result<()> {
+            unimplemented!()
+        }
+        async fn logs(&self, _id: &InstanceId, _options: LogsOptions) -> Result<Vec<LogEntry>> {
+            unimplemented!()
+        }
+        async fn pause(&self, _id: &InstanceId) -> Result<InstanceStatus> {
+            unimplemented!()
+        }
+        async fn unpause(&self, _id: &InstanceId) -> Result<InstanceStatus> {
+            unimplemented!()
+        }
+        async fn get_instance_data_mount_host_path(
+            &self,
+            _id: &InstanceId,
+            _compute_data_path: &str,
+        ) -> Result<Option<PathBuf>> {
+            unimplemented!()
+        }
+        async fn remove_instance(&self, _id: &InstanceId) -> Result<()> {
+            unimplemented!()
+        }
+        async fn get_task_connection_info(
+            &self,
+            _id: &InstanceId,
+            _compute_port: u16,
+        ) -> Result<InstanceConnectionInfo> {
+            unimplemented!()
+        }
+        async fn run_task(
+            &self,
+            _definition: &ComputeDefinition,
+            _command: &str,
+            _linked_to: Option<&InstanceId>,
+        ) -> Result<ExecOutput> {
+            unimplemented!()
+        }
+
+        async fn exec_with_stdin(
+            &self,
+            _id: &InstanceId,
+            command: &str,
+            stdin: &[u8],
+            _user: Option<&str>,
+        ) -> Result<ExecOutput> {
+            use std::io::Write;
+            use std::process::{Command, Stdio};
+
+            let mut child = Command::new("/bin/sh")
+                .args(["-c", command])
+                .stdin(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()?;
+            let mut held_open = child.stdin.take().expect("piped stdin");
+            let _ = held_open.write_all(stdin);
+            let _ = held_open.flush();
+            let exit_code = child.wait()?.code().unwrap_or(1);
+            let mut stderr = String::new();
+            std::io::Read::read_to_string(&mut child.stderr.take().expect("piped"), &mut stderr)?;
+            Ok(ExecOutput {
+                exit_code,
+                stdout: String::new(),
+                stderr,
+            })
+        }
+    }
+
+    fn instance() -> InstanceId {
+        InstanceId("local".into())
+    }
+
+    #[tokio::test]
+    async fn put_file_writes_the_file_in_a_new_directory_while_stdin_stays_open() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("nested").join("extensions");
+        let content: Vec<u8> = (0..300_000).map(|i| (i % 251) as u8).collect();
+
+        LocalShell
+            .put_file(&instance(), &dir, "vector-0.8.7.tar.zst", &content)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            std::fs::read(dir.join("vector-0.8.7.tar.zst")).unwrap(),
+            content
+        );
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+    }
+
+    #[tokio::test]
+    async fn put_file_replaces_an_existing_file_and_writes_an_empty_one() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("installed.json"), b"old and longer").unwrap();
+
+        LocalShell
+            .put_file(&instance(), root.path(), "installed.json", b"{}")
+            .await
+            .unwrap();
+        LocalShell
+            .put_file(&instance(), root.path(), "empty", b"")
+            .await
+            .unwrap();
+
+        assert_eq!(
+            std::fs::read(root.path().join("installed.json")).unwrap(),
+            b"{}"
+        );
+        assert_eq!(std::fs::read(root.path().join("empty")).unwrap(), b"");
+    }
+
+    #[tokio::test]
+    async fn put_file_reports_the_command_that_failed_in_the_instance() {
+        let failed = LocalShell
+            .put_file(&instance(), Path::new("/dev/null/absent"), "a.json", b"{}")
+            .await;
+
+        assert!(
+            matches!(&failed, Err(ComputeError::Internal(m)) if m.contains("exited with")),
+            "{failed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn put_file_refuses_a_target_before_reaching_the_instance() {
+        let refused = LocalShell
+            .put_file(&instance(), Path::new("/data"), "../escape", b"x")
+            .await;
+
+        assert!(matches!(&refused, Err(ComputeError::Internal(m)) if m.contains("file name")));
+    }
+
+    #[tokio::test]
+    async fn put_file_is_unsupported_on_a_runtime_without_exec_with_stdin() {
+        let refused = NoopCompute
+            .put_file(&instance(), Path::new("/data"), "a.json", b"{}")
+            .await;
+
+        assert!(matches!(&refused, Err(ComputeError::Internal(m)) if m.contains("not supported")));
     }
 
     #[test]

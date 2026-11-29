@@ -2,8 +2,10 @@
 -- Suppress NOTICE noise from the idempotent DROP/CREATE ... IF (NOT) EXISTS below.
 SET client_min_messages TO warning;
 
-CREATE EXTENSION IF NOT EXISTS postgres_fdw;
-CREATE EXTENSION IF NOT EXISTS dblink;
+CREATE SCHEMA IF NOT EXISTS gfs_ext;
+GRANT USAGE ON SCHEMA gfs_ext TO PUBLIC;
+CREATE EXTENSION IF NOT EXISTS postgres_fdw SCHEMA gfs_ext;
+CREATE EXTENSION IF NOT EXISTS dblink SCHEMA gfs_ext;
 
 -- REQUIRED copy-on-read extension (gfs). The clone IS a set of faithful real
 -- tables (relkind='r' with the source's indexes); the gfs planner hook fetches
@@ -35,7 +37,8 @@ CREATE SERVER gfs_remote_srv
   -- min instead of pushing the whole join to the source and returning ~5 rows).
   -- fetch_size raises the cursor batch for the cases that still aren't pushed.
   OPTIONS (host '__RHOST__', port '__RPORT__', dbname '__RDB__'__RSSLMODE_OPT__,
-           use_remote_estimate 'true', fetch_size '10000');
+           use_remote_estimate 'true', fetch_size '10000',
+           options '-c search_path=pg_catalog,pg_temp');
 
 -- FOR PUBLIC so any local role (not just the one that ran the bootstrap) can
 -- read through the foreign-data wrapper.
@@ -49,7 +52,8 @@ CREATE SCHEMA IF NOT EXISTS gfs_sync;
 -- of faithful real tables driven by the gfs planner hook).
 CREATE OR REPLACE FUNCTION gfs_sync.clone_tam()
 RETURNS boolean
-LANGUAGE sql STABLE AS $fn$
+LANGUAGE sql STABLE
+SET search_path = pg_catalog, pg_temp AS $fn$
   SELECT EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'gfs')
 $fn$;
 GRANT EXECUTE ON FUNCTION gfs_sync.clone_tam() TO PUBLIC;
@@ -59,16 +63,22 @@ GRANT EXECUTE ON FUNCTION gfs_sync.clone_tam() TO PUBLIC;
 -- tables are skipped at import time.
 CREATE OR REPLACE FUNCTION gfs_sync.mirror_extensions(p_conn text)
 RETURNS void
-LANGUAGE plpgsql AS $fn$
+LANGUAGE plpgsql
+SET search_path = pg_catalog, pg_temp AS $fn$
 DECLARE
   ext record;
 BEGIN
-  FOR ext IN SELECT * FROM dblink(p_conn, $e$
-      SELECT extname FROM pg_extension WHERE extname <> 'plpgsql'
-    $e$) AS r(extname text)
+  FOR ext IN SELECT * FROM gfs_ext.dblink(p_conn, $e$
+      SELECT e.extname, n.nspname FROM pg_extension e JOIN pg_namespace n ON n.oid = e.extnamespace
+       WHERE e.extname <> 'plpgsql'
+    $e$) AS r(extname text, nspname text)
+    WHERE r.extname IN ('btree_gin', 'btree_gist', 'citext', 'cube', 'dict_int', 'fuzzystrmatch', 'hstore',
+                        'intarray', 'isn', 'lo', 'ltree', 'pg_trgm', 'pgcrypto', 'seg', 'tablefunc', 'tcn',
+                        'tsm_system_rows', 'tsm_system_time', 'unaccent', 'uuid-ossp')
   LOOP
     BEGIN
-      EXECUTE format('CREATE EXTENSION IF NOT EXISTS %I', ext.extname);
+      EXECUTE format('CREATE SCHEMA IF NOT EXISTS %I', ext.nspname);
+      EXECUTE format('CREATE EXTENSION IF NOT EXISTS %I SCHEMA %I', ext.extname, ext.nspname);
     EXCEPTION WHEN others THEN
       RAISE NOTICE 'gfs: extension % not available locally (tables using it will be skipped)', ext.extname;
     END;
@@ -83,7 +93,8 @@ $fn$;
 -- its tables are skipped at import.
 CREATE OR REPLACE FUNCTION gfs_sync.mirror_types(p_conn text, p_schemas text[])
 RETURNS void
-LANGUAGE plpgsql AS $fn$
+LANGUAGE plpgsql
+SET search_path = pg_catalog, pg_temp AS $fn$
 DECLARE
   schlist  text;
   enumtyp  record;
@@ -95,7 +106,7 @@ BEGIN
   schlist := (SELECT string_agg(quote_literal(x), ', ') FROM unnest(p_schemas) AS x);
 
   -- ENUMs (preserve label order).
-  FOR enumtyp IN SELECT * FROM dblink(p_conn, format($en$
+  FOR enumtyp IN SELECT * FROM gfs_ext.dblink(p_conn, format($en$
       SELECT n.nspname::text, t.typname::text,
              (SELECT array_agg(e.enumlabel ORDER BY e.enumsortorder)
                 FROM pg_enum e WHERE e.enumtypid = t.oid)
@@ -117,7 +128,7 @@ BEGIN
   END LOOP;
 
   -- DOMAINs (base type + DEFAULT + NOT NULL + CHECKs).
-  FOR domtyp IN SELECT * FROM dblink(p_conn, format($dm$
+  FOR domtyp IN SELECT * FROM gfs_ext.dblink(p_conn, format($dm$
       SELECT n.nspname::text, t.typname::text,
              format_type(t.typbasetype, t.typtypmod)::text,
              t.typnotnull,
@@ -149,7 +160,7 @@ BEGIN
   -- to guarantee termination. A pass that creates nothing ends the loop.
   FOR pass IN 1..10 LOOP
     progress := false;
-    FOR comptyp IN SELECT * FROM dblink(p_conn, format($cp$
+    FOR comptyp IN SELECT * FROM gfs_ext.dblink(p_conn, format($cp$
         SELECT n.nspname::text, t.typname::text,
                (SELECT string_agg(quote_ident(a.attname) || ' ' || format_type(a.atttypid, a.atttypmod), ', ' ORDER BY a.attnum)
                   FROM pg_attribute a
@@ -180,7 +191,8 @@ $fn$;
 -- rather than aborting the whole clone.
 CREATE OR REPLACE FUNCTION gfs_sync.import_schema(p_conn text, p_sch text)
 RETURNS void
-LANGUAGE plpgsql AS $fn$
+LANGUAGE plpgsql
+SET search_path = pg_catalog, pg_temp AS $fn$
 DECLARE
   shadow text;
   tb     record;
@@ -190,7 +202,7 @@ BEGIN
   EXECUTE format('CREATE SCHEMA %I', shadow);
   EXECUTE format('CREATE SCHEMA IF NOT EXISTS %I', p_sch);
 
-  FOR tb IN SELECT * FROM dblink(p_conn, format($t$
+  FOR tb IN SELECT * FROM gfs_ext.dblink(p_conn, format($t$
       SELECT c.relname::text FROM pg_class c
       JOIN pg_namespace n ON n.oid = c.relnamespace
       WHERE n.nspname = %L AND c.relkind = 'r'
@@ -203,6 +215,7 @@ BEGIN
       RAISE WARNING 'gfs: skipped table %.%: % (provision a local image that has the required extension, e.g. gfs clone --image <ref>)', p_sch, tb.relname, SQLERRM;
     END;
   END LOOP;
+  PERFORM gfs.hand_shadow_to_gfs_shadow(shadow);
 END
 $fn$;
 
@@ -217,7 +230,8 @@ $fn$;
 -- failure propagates and aborts the clone (no overlay fallback).
 CREATE OR REPLACE FUNCTION gfs_sync.build_clone(p_nsp text, p_tab text, p_keycols text[])
 RETURNS boolean
-LANGUAGE plpgsql AS $fn$
+LANGUAGE plpgsql
+SET search_path = pg_catalog, pg_temp AS $fn$
 DECLARE
   store_fq  text := format('%I.%I', p_nsp, p_tab);
   fq_remote text := format('%I.%I', 'gfs_remote_' || p_nsp, p_tab);
@@ -259,7 +273,8 @@ $fn$;
 -- the source (local-only) is simply skipped.
 CREATE OR REPLACE FUNCTION gfs_sync.replicate_sequences(p_conn text, p_schemas text[])
 RETURNS void
-LANGUAGE plpgsql AS $fn$
+LANGUAGE plpgsql
+SET search_path = pg_catalog, pg_temp AS $fn$
 DECLARE
   seqrec record;
   src    record;
@@ -276,7 +291,7 @@ BEGIN
       -- Read the source sequence's current state directly off the relation. A
       -- regclass cast on the source guards a sequence that exists locally but not
       -- remotely: dblink raises, we catch and skip below.
-      SELECT * INTO src FROM dblink(p_conn, format(
+      SELECT * INTO src FROM gfs_ext.dblink(p_conn, format(
           'SELECT last_value, is_called FROM %s', fq))
         AS r(last_value bigint, is_called boolean);
       IF src.last_value IS NOT NULL THEN
@@ -307,7 +322,8 @@ $fn$;
 -- never silently dropped — it either round-trips fully or fails the clone loudly.
 CREATE OR REPLACE FUNCTION gfs_sync.verify_partitions(p_conn text, p_schemas text[])
 RETURNS void
-LANGUAGE plpgsql AS $fn$
+LANGUAGE plpgsql
+SET search_path = pg_catalog, pg_temp AS $fn$
 DECLARE
   schlist  text;
   leaf     record;
@@ -316,7 +332,7 @@ DECLARE
 BEGIN
   schlist := (SELECT string_agg(quote_literal(x), ', ') FROM unnest(p_schemas) AS x);
 
-  FOR leaf IN SELECT * FROM dblink(p_conn, format($q$
+  FOR leaf IN SELECT * FROM gfs_ext.dblink(p_conn, format($q$
       SELECT pn.nspname::text AS parent_nsp, pc.relname::text AS parent_tab,
              ln.nspname::text AS leaf_nsp,   lc.relname::text AS leaf_tab
       FROM pg_class pc
@@ -370,7 +386,8 @@ $fn$;
 -- alternative on offer is not a cheaper clone, it is no clone.
 CREATE OR REPLACE FUNCTION gfs_sync.materialize_unkeyed(p_nsp text, p_tab text)
 RETURNS boolean
-LANGUAGE plpgsql AS $fn$
+LANGUAGE plpgsql
+SET search_path = pg_catalog, pg_temp AS $fn$
 DECLARE
   store_fq  text := format('%I.%I', p_nsp, p_tab);
   fq_remote text := format('%I.%I', 'gfs_remote_' || p_nsp, p_tab);
@@ -434,7 +451,8 @@ $fn$;
 -- here rather than silently losing its rows.
 CREATE OR REPLACE FUNCTION gfs_sync.verify_tables_registered(p_conn text, p_schemas text[])
 RETURNS void
-LANGUAGE plpgsql AS $fn$
+LANGUAGE plpgsql
+SET search_path = pg_catalog, pg_temp AS $fn$
 DECLARE
   schlist  text;
   t        record;
@@ -442,7 +460,7 @@ DECLARE
   problems text[] := ARRAY[]::text[];
 BEGIN
   schlist := (SELECT string_agg(quote_literal(x), ', ') FROM unnest(p_schemas) AS x);
-  FOR t IN SELECT * FROM dblink(p_conn, format($q$
+  FOR t IN SELECT * FROM gfs_ext.dblink(p_conn, format($q$
       SELECT n.nspname::text AS nsp, c.relname::text AS tab
       FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
       WHERE c.relkind = 'r' AND NOT c.relispartition AND n.nspname IN (%s)
@@ -469,7 +487,8 @@ $fn$;
 -- can still populate; a final failure warns rather than aborting the clone.
 CREATE OR REPLACE FUNCTION gfs_sync.refresh_matviews(p_schemas text[])
 RETURNS void
-LANGUAGE plpgsql AS $fn$
+LANGUAGE plpgsql
+SET search_path = pg_catalog, pg_temp AS $fn$
 DECLARE
   mv       record;
   base     record;
@@ -529,15 +548,17 @@ $fn$;
 
 CREATE OR REPLACE FUNCTION gfs_sync.clone(p_conn text, p_schemas text[])
 RETURNS void
-LANGUAGE plpgsql AS $fn$
+LANGUAGE plpgsql
+SET search_path = pg_catalog, pg_temp AS $fn$
 DECLARE
   target_schemas text[] := p_schemas;
   schlist text;
   s       text;
   rec     record;
 BEGIN
+  p_conn := p_conn || ' options=''-c search_path=pg_catalog,pg_temp''';
   IF target_schemas IS NULL THEN
-    SELECT array_agg(nspname) INTO target_schemas FROM dblink(p_conn, $disc$
+    SELECT array_agg(nspname) INTO target_schemas FROM gfs_ext.dblink(p_conn, $disc$
       SELECT nspname FROM pg_namespace
       WHERE nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast')
         AND nspname NOT LIKE 'pg_temp%' AND nspname NOT LIKE 'pg_toast%'
@@ -554,7 +575,7 @@ BEGIN
   schlist := (SELECT string_agg(quote_literal(x), ', ') FROM unnest(target_schemas) AS x);
 
   FOR rec IN
-    SELECT * FROM dblink(p_conn, format($q$
+    SELECT * FROM gfs_ext.dblink(p_conn, format($q$
       SELECT nsp, tab, keycols FROM (
         SELECT n.nspname::text AS nsp, c.relname::text AS tab,
                (SELECT array_agg(a.attname::text ORDER BY k.ord)
@@ -589,7 +610,7 @@ BEGIN
   -- is copied whole here instead of blocking the clone (#139). Must run BEFORE
   -- the safeguard below, which is what would otherwise abort the bootstrap.
   FOR rec IN
-    SELECT r.nsp, r.tab FROM dblink(p_conn, format($q$
+    SELECT r.nsp, r.tab FROM gfs_ext.dblink(p_conn, format($q$
       SELECT n.nspname::text AS nsp, c.relname::text AS tab
         FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
        WHERE c.relkind = 'r' AND NOT c.relispartition AND n.nspname IN (%s)

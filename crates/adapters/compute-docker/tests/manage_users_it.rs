@@ -114,6 +114,10 @@ fn start_postgres(container: &str) {
             container,
             "-e",
             "POSTGRES_PASSWORD=postgres",
+            "-e",
+            "POSTGRES_USER=postgres",
+            "-e",
+            "POSTGRES_DB=postgres",
             "postgres:17",
         ])
         .status()

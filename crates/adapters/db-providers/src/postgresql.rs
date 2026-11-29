@@ -11,7 +11,7 @@ use gfs_domain::ports::compute::{ComputeDefinition, EnvVar, PortMapping};
 use gfs_domain::ports::database_provider::{
     CloneSpec, ConnectionParams, ContainerProvider, DataFormat, DatabaseProvider,
     DatabaseProviderArg, DatabaseProviderRegistry, ExportSpec, ImportSpec, ProviderError,
-    RemoteSource, Result, RoleLogin, SIGTERM, SchemaExtractionSpec, SupportedFeature,
+    RemoteSource, Result, RoleLogin, SIGTERM, SchemaExtractionSpec, StdinCommand, SupportedFeature,
 };
 
 const NAME: &str = "postgres";
@@ -64,32 +64,23 @@ const DEFAULT_DB: &str = "postgres";
 
 /// Shell fragment (POSIX `sh`) run at deploy bootstrap to confine the management
 /// superuser (`${POSTGRES_USER}`) to the container's loopback. It prepends four
-/// rules ahead of the existing pg_hba entries — `local`/`127.0.0.1`/`::1` allow,
-/// then a non-loopback `reject` — so, under pg_hba first-match, the management
-/// role authenticates over the loopback exec seam but is refused over the exposed
-/// endpoint, while every client role falls through to the catch-all unchanged.
-/// The rewrite truncates the file in place to preserve its owner and `0600` mode,
-/// is guarded by a marker line for idempotency, and leaves the reload to the
+/// rules ahead of the existing pg_hba entries — `local`/`127.0.0.1`/`::1` allow
+/// with the password (`scram-sha-256`), then a non-loopback `reject` — so, under
+/// pg_hba first-match, the management role authenticates over the loopback exec
+/// seam but is refused over the exposed endpoint, while every client role falls
+/// through to the catch-all unchanged. The file is `$HBA`, which the caller sets
+/// to the one the running server reads (`SHOW hba_file`).
+/// The rewrite truncates the file in place to preserve its owner and mode, is
+/// guarded by a marker line for idempotency, and leaves the reload to the
 /// caller (a following `SELECT pg_reload_conf()`).
-///
-/// GUARDRAIL — the loopback allow rules use `trust` (passwordless). That is safe
-/// only while a client role cannot itself open a loopback connection as the
-/// management super: client roles are `NOSUPERUSER`, so they cannot install a
-/// connection-capable extension (`dblink`, `postgres_fdw`), create an untrusted
-/// PL, or `COPY ... PROGRAM`. If any of those ever becomes reachable by a client
-/// (e.g. the platform pre-installs `dblink`/`postgres_fdw` and grants usage),
-/// passwordless loopback `trust` becomes a superuser-escalation path and these
-/// rules MUST switch to `scram-sha-256`. That change is drop-in: the exec seam
-/// always connects with `PGPASSWORD` set (see `query_in_instance_command`), so it
-/// keeps working once the management role has a non-empty password.
 const RESTRICT_MGMT_ROLE_TO_LOOPBACK: &str = concat!(
-    r#"HBA="${PGDATA:-/var/lib/postgresql/data}/pg_hba.conf"; "#,
-    r#"ADMIN="${POSTGRES_USER:-postgres}"; "#,
+    r#"ADMIN="$POSTGRES_USER"; [ -n "$ADMIN" ] || exit 1; "#,
+    r#"[ -f "$HBA" ] || exit 1; "#,
     r#"if ! grep -q "gfs-managed loopback-only ${ADMIN}" "$HBA" 2>/dev/null; then "#,
     r#"{ printf '# gfs-managed loopback-only %s\n' "$ADMIN"; "#,
-    r#"printf 'local all "%s" trust\n' "$ADMIN"; "#,
-    r#"printf 'host all "%s" 127.0.0.1/32 trust\n' "$ADMIN"; "#,
-    r#"printf 'host all "%s" ::1/128 trust\n' "$ADMIN"; "#,
+    r#"printf 'local all "%s" scram-sha-256\n' "$ADMIN"; "#,
+    r#"printf 'host all "%s" 127.0.0.1/32 scram-sha-256\n' "$ADMIN"; "#,
+    r#"printf 'host all "%s" ::1/128 scram-sha-256\n' "$ADMIN"; "#,
     r#"printf 'host all "%s" all reject\n' "$ADMIN"; "#,
     r#"cat "$HBA"; } > "$HBA.gfs" && cat "$HBA.gfs" > "$HBA" && rm -f "$HBA.gfs"; "#,
     r#"fi"#,
@@ -226,14 +217,19 @@ impl Default for PostgresqlProvider {
     }
 }
 
-/// Resolve `(user, password, db)` from connection params, falling back to the
-/// provider defaults. Shared by every spec that builds a psql/pg_* command.
-fn conn_creds(params: &ConnectionParams) -> (&str, &str, &str) {
-    (
+/// Resolve `(user, password, db)` from connection params. The user and the
+/// database fall back to the provider defaults; a missing password is an error.
+/// Shared by every spec that builds a psql/pg_* command.
+fn conn_creds(params: &ConnectionParams) -> std::result::Result<(&str, &str, &str), ProviderError> {
+    let password = params
+        .get_env(ENV_PASSWORD)
+        .filter(|password| !password.is_empty())
+        .ok_or_else(|| ProviderError::MissingEnvVar(ENV_PASSWORD.to_string()))?;
+    Ok((
         params.get_env(ENV_USER).unwrap_or(DEFAULT_USER),
-        params.get_env(ENV_PASSWORD).unwrap_or(DEFAULT_PASSWORD),
+        password,
         params.get_env(ENV_DB).unwrap_or(DEFAULT_DB),
-    )
+    ))
 }
 
 /// Wrap a value in single quotes for safe use in a `sh -c` command, escaping any
@@ -242,20 +238,13 @@ fn shell_single_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
-/// The `-c` body and `-d` argument shared by the in-instance query commands.
-/// `database` targets an explicit database (`gfs query --database`), else the
-/// container's configured POSTGRES_DB.
-fn query_body_and_database(
-    sql: &str,
-    database: Option<&str>,
-) -> std::result::Result<(String, String), ProviderError> {
-    const DELIM: &str = "GFS_SQL_EOF";
-    let body = gfs_domain::utils::shell::sql_heredoc_body(DELIM, sql)?;
-    let db = match database.map(str::trim).filter(|s| !s.is_empty()) {
+/// The `-d` argument of the in-instance query commands: `database` when given
+/// (`gfs query --database`), else the container's configured POSTGRES_DB.
+fn instance_database_argument(database: Option<&str>) -> String {
+    match database.map(str::trim).filter(|s| !s.is_empty()) {
         Some(name) => gfs_domain::utils::shell::shell_single_quote(name),
-        None => r#""${POSTGRES_DB:-postgres}""#.to_string(),
-    };
-    Ok((body, db))
+        None => r#""$POSTGRES_DB""#.to_string(),
+    }
 }
 
 /// Build the ephemeral tool-sidecar `ComputeDefinition` shared by export,
@@ -280,6 +269,22 @@ fn sidecar_definition(image: String, password: &str, data_dir: &str) -> ComputeD
     }
 }
 
+macro_rules! management_search_path_pin {
+    () => {
+        r#"PGOPTIONS="-c search_path=pg_catalog,pg_temp""#
+    };
+}
+
+pub const MANAGEMENT_SEARCH_PATH_PIN: &str = management_search_path_pin!();
+
+macro_rules! management_password_file {
+    () => {
+        "PGPASSFILE=/run/guepard/pg/pgpass"
+    };
+}
+
+const MANAGEMENT_PASSWORD_FILE: &str = management_password_file!();
+
 impl PostgresqlProvider {
     /// Single-line `psql -c` for k8s exec (stdin=false); heredocs hang there.
     fn psql_inline_instance_command(
@@ -288,18 +293,49 @@ impl PostgresqlProvider {
     ) -> std::result::Result<String, ProviderError> {
         // Single-quoted, so the shell expands nothing in the SQL ($(…), `…`, ${…}).
         Ok(format!(
-            r#"PGPASSWORD="${{POSTGRES_PASSWORD:-postgres}}" psql -h 127.0.0.1 -U "${{POSTGRES_USER:-postgres}}" -d "${{POSTGRES_DB:-postgres}}" -v ON_ERROR_STOP=1 -c {}"#,
+            r#"{MANAGEMENT_SEARCH_PATH_PIN} {MANAGEMENT_PASSWORD_FILE} psql -h 127.0.0.1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -v ON_ERROR_STOP=1 -c {}"#,
             shell_single_quote(sql)
         ))
     }
 
-    /// Wrap a built management command so its `psql` session runs with `search_path`
-    /// pinned to `pg_catalog, pg_temp`. A client role holds `CREATE` on `public`, so
-    /// an unqualified name a privileged statement resolves could otherwise be
-    /// shadowed by a client-created object in `public` (CVE-2018-1058). Customer
-    /// `/query` never goes through this — it keeps the default `search_path`.
-    fn pin_mgmt_search_path(command: String) -> String {
-        format!(r#"PGOPTIONS="-c search_path=pg_catalog,pg_temp" {command}"#)
+    fn management_sql_command(&self, sql: &str) -> std::result::Result<String, ProviderError> {
+        Ok(Self::pinned_instance_psql(
+            "",
+            &Self::heredoc_sql_argument(sql)?,
+        ))
+    }
+
+    fn management_tuples_command(&self, sql: &str) -> std::result::Result<String, ProviderError> {
+        Ok(Self::pinned_instance_psql(
+            "-tA ",
+            &Self::heredoc_sql_argument(sql)?,
+        ))
+    }
+
+    fn management_stdin_command(sql: String) -> StdinCommand {
+        StdinCommand {
+            command: Self::pinned_instance_psql("", "-f -"),
+            stdin: sql,
+        }
+    }
+
+    fn heredoc_sql_argument(sql: &str) -> std::result::Result<String, ProviderError> {
+        const DELIM: &str = "GFS_SQL_EOF";
+        let body = gfs_domain::utils::shell::sql_heredoc_body(DELIM, sql)?;
+        Ok(format!(r#"-c "{body}""#))
+    }
+
+    fn pinned_instance_psql(output_flags: &str, sql_source: &str) -> String {
+        format!(
+            r#"{MANAGEMENT_SEARCH_PATH_PIN} {MANAGEMENT_PASSWORD_FILE} psql -h 127.0.0.1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" {output_flags}-v ON_ERROR_STOP=1 {sql_source}"#
+        )
+    }
+
+    fn psql_stdin_instance_command(database: Option<&str>) -> String {
+        let db = instance_database_argument(database);
+        format!(
+            r#"{MANAGEMENT_PASSWORD_FILE} psql -h 127.0.0.1 -U "$POSTGRES_USER" -d {db} -v ON_ERROR_STOP=1 -f -"#
+        )
     }
 }
 
@@ -356,7 +392,7 @@ impl DatabaseProvider for PostgresqlProvider {
         &self,
         params: &ConnectionParams,
     ) -> std::result::Result<String, ProviderError> {
-        let (user, password, db) = conn_creds(params);
+        let (user, password, db) = conn_creds(params)?;
         Ok(format!(
             "postgresql://{}:{}@{}:{}/{}",
             user, password, params.host, params.port, db
@@ -468,7 +504,7 @@ impl DatabaseProvider for PostgresqlProvider {
         params: &ConnectionParams,
         query: Option<&str>,
     ) -> std::result::Result<std::process::Command, ProviderError> {
-        let (user, password, db) = conn_creds(params);
+        let (user, password, db) = conn_creds(params)?;
 
         // Build psql command with connection parameters
         let mut cmd = std::process::Command::new("psql");
@@ -489,7 +525,10 @@ impl DatabaseProvider for PostgresqlProvider {
     // User / role management (`gfs user`)
     // -----------------------------------------------------------------------
 
-    fn create_role_command(&self, spec: &RoleSpec) -> std::result::Result<String, ProviderError> {
+    fn create_role_command(
+        &self,
+        spec: &RoleSpec,
+    ) -> std::result::Result<StdinCommand, ProviderError> {
         let ident = pg_quote_ident(&spec.username)?;
         // NOSUPERUSER / NOCREATEROLE: client roles are never privileged (fixes
         // v2 escalation). Password via a quoted literal — never bare (v2 gap #3).
@@ -518,25 +557,21 @@ impl DatabaseProvider for PostgresqlProvider {
             ));
         }
         // Wrap in a transaction so create+grants are atomic (fixes v2 partial-state).
-        Ok(Self::pin_mgmt_search_path(self.query_in_instance_command(
-            &format!("BEGIN;\n{sql}\nCOMMIT;"),
-            None,
-        )?))
+        Ok(Self::management_stdin_command(format!(
+            "BEGIN;\n{sql}\nCOMMIT;"
+        )))
     }
 
     fn alter_password_command(
         &self,
         username: &str,
         password: &str,
-    ) -> std::result::Result<String, ProviderError> {
+    ) -> std::result::Result<StdinCommand, ProviderError> {
         let ident = pg_quote_ident(username)?;
-        Ok(Self::pin_mgmt_search_path(self.query_in_instance_command(
-            &format!(
-                "ALTER ROLE {ident} WITH PASSWORD '{}';",
-                sql_lit(&password_verifier(password))
-            ),
-            None,
-        )?))
+        Ok(Self::management_stdin_command(format!(
+            "ALTER ROLE {ident} WITH PASSWORD '{}';",
+            sql_lit(&password_verifier(password))
+        )))
     }
 
     fn drop_role_command(
@@ -559,19 +594,18 @@ impl DatabaseProvider for PostgresqlProvider {
             Some(role) => pg_quote_ident(role)?,
             None => "CURRENT_USER".to_string(),
         };
-        Ok(Self::pin_mgmt_search_path(self.query_in_instance_command(
+        self.management_sql_command(
             &format!(
                 "BEGIN;\nREASSIGN OWNED BY {ident} TO {reassign_target};\nDROP OWNED BY {ident};\nDROP ROLE {ident};\nCOMMIT;"
             ),
-            None,
-        )?))
+        )
     }
 
     fn quarantine_role_command(
         &self,
         username: &str,
         new_password: &str,
-    ) -> std::result::Result<String, ProviderError> {
+    ) -> std::result::Result<StdinCommand, ProviderError> {
         let ident = pg_quote_ident(username)?;
         // Neutralize a surplus role we could not DROP (it owns objects in the
         // restored older data). NOLOGIN denies authentication for the role
@@ -583,20 +617,16 @@ impl DatabaseProvider for PostgresqlProvider {
         // we do not enumerate databases. Transactional so a half-applied
         // neutralization can never leave the role able to log in with its snapshot
         // password.
-        Ok(Self::pin_mgmt_search_path(self.query_in_instance_command(
-            &format!(
-                "BEGIN;\nALTER ROLE {ident} NOLOGIN;\nALTER ROLE {ident} WITH PASSWORD '{}';\nCOMMIT;",
-                sql_lit(&password_verifier(new_password))
-            ),
-            None,
-        )?))
+        Ok(Self::management_stdin_command(format!(
+            "BEGIN;\nALTER ROLE {ident} NOLOGIN;\nALTER ROLE {ident} WITH PASSWORD '{}';\nCOMMIT;",
+            sql_lit(&password_verifier(new_password))
+        )))
     }
 
     fn list_roles_command(&self) -> std::result::Result<String, ProviderError> {
         // `-tA` (tuples-only, unaligned) → clean JSON on stdout. `left(rolname,3)`
         // filters system `pg_*` roles without LIKE-escape fragility; the private
         // `gfs_super` management role is never listed.
-        const DELIM: &str = "GFS_SQL_EOF";
         // Exclude system `pg_*` roles, the platform's management/bootstrap supers
         // (`gfs_super`, `postgres`), and the reserved preset **group** roles
         // (`gfs_readonly`/`gfs_readwrite`/`gfs_admin`) — none is a client role.
@@ -608,25 +638,18 @@ impl DatabaseProvider for PostgresqlProvider {
         // create/apply time; NULL when the role carries no preset comment.
         let sql = "SELECT COALESCE(json_agg(json_build_object('username', rolname, 'can_login', rolcanlogin, 'is_superuser', rolsuper, 'preset', substring(shobj_description(oid, 'pg_authid') FROM '^gfs-preset:(.*)$')) ORDER BY rolname), '[]'::json) \
                    FROM pg_roles WHERE left(rolname, 3) <> 'pg_' AND rolname NOT IN ('gfs_super', 'postgres', 'gfs_readonly', 'gfs_readwrite', 'gfs_admin');";
-        let body = gfs_domain::utils::shell::sql_heredoc_body(DELIM, sql)?;
-        Ok(format!(
-            r#"PGPASSWORD="${{POSTGRES_PASSWORD:-postgres}}" psql -h 127.0.0.1 -U "${{POSTGRES_USER:-postgres}}" -d "${{POSTGRES_DB:-postgres}}" -tA -v ON_ERROR_STOP=1 -c "{body}""#
-        ))
+        self.management_tuples_command(sql)
     }
 
     fn user_verifier_command(&self, username: &str) -> std::result::Result<String, ProviderError> {
         // Superuser-only read of the stored verifier (`pg_authid.rolpassword`). The
         // management connection is the container superuser. `-tA` yields the bare
         // verifier on stdout; an absent role or a NULL password yields empty output.
-        const DELIM: &str = "GFS_SQL_EOF";
         let sql = format!(
             "SELECT COALESCE(rolpassword, '') FROM pg_authid WHERE rolname = '{}';",
             sql_lit(username)
         );
-        let body = gfs_domain::utils::shell::sql_heredoc_body(DELIM, &sql)?;
-        Ok(format!(
-            r#"PGPASSWORD="${{POSTGRES_PASSWORD:-postgres}}" psql -h 127.0.0.1 -U "${{POSTGRES_USER:-postgres}}" -d "${{POSTGRES_DB:-postgres}}" -tA -v ON_ERROR_STOP=1 -c "{body}""#
-        ))
+        self.management_tuples_command(&sql)
     }
 
     fn terminate_user_sessions_command(
@@ -636,23 +659,16 @@ impl DatabaseProvider for PostgresqlProvider {
         // Superuser terminates the role's backends, never its own (`pid <>
         // pg_backend_pid()` keeps the management session alive). `-tA` prints the
         // count of backends signalled (death is asynchronous).
-        const DELIM: &str = "GFS_SQL_EOF";
         let sql = format!(
             "SELECT count(*)::text FROM (SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = '{}' AND pid <> pg_backend_pid()) AS terminated;",
             sql_lit(username)
         );
-        let body = gfs_domain::utils::shell::sql_heredoc_body(DELIM, &sql)?;
-        Ok(format!(
-            r#"PGPASSWORD="${{POSTGRES_PASSWORD:-postgres}}" psql -h 127.0.0.1 -U "${{POSTGRES_USER:-postgres}}" -d "${{POSTGRES_DB:-postgres}}" -tA -v ON_ERROR_STOP=1 -c "{body}""#
-        ))
+        self.management_tuples_command(&sql)
     }
 
     fn disable_login_command(&self, username: &str) -> std::result::Result<String, ProviderError> {
         let ident = pg_quote_ident(username)?;
-        Ok(Self::pin_mgmt_search_path(self.query_in_instance_command(
-            &format!("ALTER ROLE {ident} WITH NOLOGIN;"),
-            None,
-        )?))
+        self.management_sql_command(&format!("ALTER ROLE {ident} WITH NOLOGIN;"))
     }
 
     fn apply_preset_command(
@@ -672,19 +688,16 @@ impl DatabaseProvider for PostgresqlProvider {
         // membership. All in one transaction.
         let ensure = pg_preset_groups_ensure_sql(owner.as_deref())?;
         let membership = pg_preset_membership_sql(&ident, preset)?;
-        Ok(Self::pin_mgmt_search_path(self.query_in_instance_command(
-            &format!(
-                "BEGIN;\n{ensure}{membership}\nCOMMENT ON ROLE {ident} IS 'gfs-preset:{}';\nCOMMIT;",
-                preset.as_str()
-            ),
-            None,
-        )?))
+        self.management_sql_command(&format!(
+            "BEGIN;\n{ensure}{membership}\nCOMMENT ON ROLE {ident} IS 'gfs-preset:{}';\nCOMMIT;",
+            preset.as_str()
+        ))
     }
 
     fn bootstrap_deploy_env_command(
         &self,
         spec: &DeployEnvSpec,
-    ) -> std::result::Result<String, ProviderError> {
+    ) -> std::result::Result<StdinCommand, ProviderError> {
         let owner = pg_quote_ident(&spec.owner)?;
         let group = pg_quote_ident(&spec.group)?;
         let database = pg_quote_ident(&spec.database)?;
@@ -708,7 +721,7 @@ impl DatabaseProvider for PostgresqlProvider {
              COMMIT;",
             pw = sql_lit(&password_verifier(&spec.owner_password)),
         );
-        let bootstrap = Self::pin_mgmt_search_path(self.query_in_instance_command(&sql, None)?);
+        let bootstrap = Self::management_stdin_command(sql);
         // Confine the management superuser (`${POSTGRES_USER}`) to the container's
         // loopback exec seam. It is the platform's management root and is never
         // handed to a client, so even a leaked credential must not reach the
@@ -719,10 +732,15 @@ impl DatabaseProvider for PostgresqlProvider {
         // in-place truncate, then reload. Client roles (the owner + created users)
         // fall through to the catch-all and keep authenticating over the endpoint.
         // Idempotent (guarded by a marker) and fail-closed (`set -e`).
-        let reload = self.query_in_instance_command("SELECT pg_reload_conf();", None)?;
-        Ok(format!(
-            "set -e\n{bootstrap}\n{RESTRICT_MGMT_ROLE_TO_LOOPBACK}\n{reload}\n"
-        ))
+        let reload = self.management_sql_command("SELECT pg_reload_conf();")?;
+        let show_hba_file = self.management_tuples_command("SHOW hba_file")?;
+        Ok(StdinCommand {
+            command: format!(
+                "set -e\n{}\nHBA=\"$({show_hba_file})\"\n{RESTRICT_MGMT_ROLE_TO_LOOPBACK}\n{reload}\n",
+                bootstrap.command
+            ),
+            stdin: bootstrap.stdin,
+        })
     }
 
     fn grant_command(&self, spec: &GrantSpec) -> std::result::Result<String, ProviderError> {
@@ -737,10 +755,7 @@ impl DatabaseProvider for PostgresqlProvider {
         )?;
         // Transactional so a multi-statement grant (+ optional default-privileges
         // line) is atomic — no partial grant on failure (fixes v2 gap).
-        Ok(Self::pin_mgmt_search_path(self.query_in_instance_command(
-            &format!("BEGIN;\n{stmts}\nCOMMIT;"),
-            None,
-        )?))
+        self.management_sql_command(&format!("BEGIN;\n{stmts}\nCOMMIT;"))
     }
 
     fn revoke_command(&self, spec: &RevokeSpec) -> std::result::Result<String, ProviderError> {
@@ -753,17 +768,13 @@ impl DatabaseProvider for PostgresqlProvider {
             spec.cascade,
             None,
         )?;
-        Ok(Self::pin_mgmt_search_path(self.query_in_instance_command(
-            &format!("BEGIN;\n{stmts}\nCOMMIT;"),
-            None,
-        )?))
+        self.management_sql_command(&format!("BEGIN;\n{stmts}\nCOMMIT;"))
     }
 
     fn list_privileges_command(&self, role: &str) -> std::result::Result<String, ProviderError> {
         // Validate the identifier even though the query filters by a quoted
         // literal — defence-in-depth (rejects anything outside the ident set).
         pg_quote_ident(role)?;
-        const DELIM: &str = "GFS_SQL_EOF";
         // Live read from the engine catalog (authoritative; no cached mirror). Table
         // + sequence grants come from `information_schema.role_*_grants`; schema
         // + database grants are expanded from their ACLs via `aclexplode`. `-tA`
@@ -787,10 +798,7 @@ impl DatabaseProvider for PostgresqlProvider {
                  WHERE r.rolname = '{grantee}' AND d.datname = current_database()\n\
              ) p;"
         );
-        let body = gfs_domain::utils::shell::sql_heredoc_body(DELIM, &sql)?;
-        Ok(format!(
-            r#"PGPASSWORD="${{POSTGRES_PASSWORD:-postgres}}" psql -h 127.0.0.1 -U "${{POSTGRES_USER:-postgres}}" -d "${{POSTGRES_DB:-postgres}}" -tA -v ON_ERROR_STOP=1 -c "{body}""#
-        ))
+        self.management_tuples_command(&sql)
     }
 
     // -----------------------------------------------------------------------
@@ -935,10 +943,9 @@ impl ContainerProvider for PostgresqlProvider {
     fn prepare_for_snapshot(&self, _params: &ConnectionParams) -> Result<Vec<String>> {
         // Use TCP (127.0.0.1) + env vars so the command works when run via docker exec as root.
         // Peer auth would fail for root; password auth over TCP works.
-        Ok(vec![
-            "PGPASSWORD=\"$POSTGRES_PASSWORD\" psql -h 127.0.0.1 -U \"$POSTGRES_USER\" -d \"$POSTGRES_DB\" -c \"CHECKPOINT;\""
-                .to_string(),
-        ])
+        Ok(vec![format!(
+            r#"{MANAGEMENT_SEARCH_PATH_PIN} {MANAGEMENT_PASSWORD_FILE} psql -h 127.0.0.1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "CHECKPOINT;""#
+        )])
     }
 
     fn data_dir_owner(&self) -> Option<&'static str> {
@@ -948,7 +955,12 @@ impl ContainerProvider for PostgresqlProvider {
     fn container_startup_probes(&self) -> &'static [&'static str] {
         &[
             "pg_isready -h 127.0.0.1 -U \"$POSTGRES_USER\" -d \"$POSTGRES_DB\" >/dev/null",
-            "PGPASSWORD=\"$POSTGRES_PASSWORD\" psql -h 127.0.0.1 -U \"$POSTGRES_USER\" -d \"$POSTGRES_DB\" -v ON_ERROR_STOP=1 -c \"SELECT 1;\" >/dev/null",
+            concat!(
+                management_search_path_pin!(),
+                " ",
+                management_password_file!(),
+                r#" psql -h 127.0.0.1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -v ON_ERROR_STOP=1 -c "SELECT 1;" >/dev/null"#
+            ),
         ]
     }
 
@@ -957,7 +969,7 @@ impl ContainerProvider for PostgresqlProvider {
         params: &ConnectionParams,
         format: &str,
     ) -> std::result::Result<ExportSpec, ProviderError> {
-        let (user, password, db) = conn_creds(params);
+        let (user, password, db) = conn_creds(params)?;
 
         let (pg_format, filename, schema_only) = match format {
             "sql" => ("plain", "export.sql", false),
@@ -990,7 +1002,7 @@ impl ContainerProvider for PostgresqlProvider {
         format: &str,
         input_filename: &str,
     ) -> std::result::Result<ImportSpec, ProviderError> {
-        let (user, password, db) = conn_creds(params);
+        let (user, password, db) = conn_creds(params)?;
 
         let command = match format {
             "sql" => format!(
@@ -1036,7 +1048,7 @@ impl ContainerProvider for PostgresqlProvider {
         local: &ConnectionParams,
         remote: &RemoteSource,
     ) -> std::result::Result<CloneSpec, ProviderError> {
-        let (user, password, db) = conn_creds(local);
+        let (user, password, db) = conn_creds(local)?;
 
         let bootstrap_sql = build_clone_bootstrap_sql(remote);
 
@@ -1087,7 +1099,7 @@ impl ContainerProvider for PostgresqlProvider {
         // missing extension) is skipped, and its table is later skipped during
         // copy-on-read registration, rather than aborting the whole clone.
         let replay = format!(
-            "psql -h {host} -p {port} -U {user} -d {db} -f {DUMP_PATH} || true",
+            "{MANAGEMENT_SEARCH_PATH_PIN} psql -h {host} -p {port} -U {user} -d {db} -f {DUMP_PATH} || true",
             host = local.host,
             port = local.port,
             user = user,
@@ -1098,7 +1110,7 @@ impl ContainerProvider for PostgresqlProvider {
         // `gfs` planner-hook extension (fed via a quoted heredoc; no shell expansion
         // inside). ON_ERROR_STOP=1 so a real failure fails the clone.
         let bootstrap = format!(
-            "psql -h {host} -p {port} -U {user} -d {db} -v ON_ERROR_STOP=1 <<'GFS_CLONE_BOOTSTRAP'\n{sql}\nGFS_CLONE_BOOTSTRAP\n",
+            "{MANAGEMENT_SEARCH_PATH_PIN} psql -h {host} -p {port} -U {user} -d {db} -v ON_ERROR_STOP=1 <<'GFS_CLONE_BOOTSTRAP'\n{sql}\nGFS_CLONE_BOOTSTRAP\n",
             host = local.host,
             port = local.port,
             user = user,
@@ -1112,7 +1124,7 @@ impl ContainerProvider for PostgresqlProvider {
         // host load -- replaying then fails with "connection refused". Poll a real
         // SELECT 1 (same creds as the replay, via the sidecar's PGPASSWORD).
         let wait_clone = format!(
-            "for i in $(seq 1 120); do if PGCONNECT_TIMEOUT=5 psql -h {host} -p {port} -U {user} -d {db} -c 'SELECT 1' >/dev/null 2>&1; then break; fi; sleep 1; done",
+            "for i in $(seq 1 120); do if {MANAGEMENT_SEARCH_PATH_PIN} PGCONNECT_TIMEOUT=5 psql -h {host} -p {port} -U {user} -d {db} -c 'SELECT 1' >/dev/null 2>&1; then break; fi; sleep 1; done",
             host = local.host,
             port = local.port,
             user = user,
@@ -1160,10 +1172,31 @@ impl ContainerProvider for PostgresqlProvider {
         sql: &str,
         database: Option<&str>,
     ) -> std::result::Result<String, ProviderError> {
-        let (body, db) = query_body_and_database(sql, database)?;
+        const DELIM: &str = "GFS_SQL_EOF";
+        let body = gfs_domain::utils::shell::sql_heredoc_body(DELIM, sql)?;
+        // Target an explicit database when given (`gfs query --database`), else the
+        // container's configured POSTGRES_DB.
+        let db = match database.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(name) => gfs_domain::utils::shell::shell_single_quote(name),
+            None => r#""$POSTGRES_DB""#.to_string(),
+        };
         Ok(format!(
-            r#"PGPASSWORD="${{POSTGRES_PASSWORD:-postgres}}" psql -h 127.0.0.1 -U "${{POSTGRES_USER:-postgres}}" -d {db} -v ON_ERROR_STOP=1 -c "{body}""#
+            r#"{MANAGEMENT_PASSWORD_FILE} psql -h 127.0.0.1 -U "$POSTGRES_USER" -d {db} -v ON_ERROR_STOP=1 -c "{body}""#
         ))
+    }
+
+    fn query_in_instance_stdin_command(
+        &self,
+        sql: &str,
+        database: Option<&str>,
+    ) -> std::result::Result<StdinCommand, ProviderError> {
+        if sql.trim().is_empty() {
+            return Err(ProviderError::InvalidParams("empty SQL".into()));
+        }
+        Ok(StdinCommand {
+            command: Self::psql_stdin_instance_command(database),
+            stdin: sql.to_string(),
+        })
     }
 
     /// Authenticates the way [`DatabaseProvider::query_client_command`]'s
@@ -1172,25 +1205,31 @@ impl ContainerProvider for PostgresqlProvider {
     /// so it works whether pg_hba trusts loopback or requires a password.
     /// It is a real login (session_user is the role): unlike `SET ROLE`, the
     /// SQL cannot `RESET ROLE` back to the administrative user. `-w` turns a
-    /// rejected password into an error instead of a prompt.
-    fn query_in_instance_command_as(
+    /// rejected password into an error instead of a prompt. The password is
+    /// the first line of stdin, read into `PGPASSWORD`, and psql reads the SQL
+    /// from the rest: neither is ever an argument of the exec.
+    fn query_in_instance_stdin_command_as(
         &self,
         sql: &str,
         database: Option<&str>,
         login: &RoleLogin<'_>,
-    ) -> std::result::Result<String, ProviderError> {
-        let (username, password) = login.shell_quoted()?;
-        let (body, db) = query_body_and_database(sql, database)?;
-        Ok(format!(
-            r#"PGPASSWORD={password} psql -w -h 127.0.0.1 -U {username} -d {db} -v ON_ERROR_STOP=1 -c "{body}""#
-        ))
+    ) -> std::result::Result<StdinCommand, ProviderError> {
+        let username = login.shell_quoted_username()?;
+        let stdin = login.stdin_with(sql)?;
+        let db = instance_database_argument(database);
+        Ok(StdinCommand {
+            command: format!(
+                r#"IFS= read -r PGPASSWORD && export PGPASSWORD && psql -w -h 127.0.0.1 -U {username} -d {db} -v ON_ERROR_STOP=1 -f -"#
+            ),
+            stdin,
+        })
     }
 
     fn schema_extraction_spec(
         &self,
         params: &ConnectionParams,
     ) -> std::result::Result<Option<SchemaExtractionSpec>, ProviderError> {
-        let (user, password, db) = conn_creds(params);
+        let (user, password, db) = conn_creds(params)?;
         let queries = self.schema_extraction_queries();
         let schemas_q = queries
             .get("schemas")
@@ -1216,25 +1255,26 @@ impl ContainerProvider for PostgresqlProvider {
         // while keeping metadata-driven `schema show`/`schema diff` working.
         let command = format!(
             r#"echo "GFS_SCHEMA_VERSION"
-PGPASSWORD="{password}" psql -h {host} -p {port} -U {user} -d {db} -t -A -c "SELECT version();"
+{pin} {password_file} psql -h {host} -p {port} -U {user} -d {db} -t -A -c "SELECT version();"
 echo "GFS_SCHEMA_SCHEMAS"
-PGPASSWORD="{password}" psql -h {host} -p {port} -U {user} -d {db} -t -A -c "$(cat <<'SCHEMAS_EOF'
+{pin} {password_file} psql -h {host} -p {port} -U {user} -d {db} -t -A -c "$(cat <<'SCHEMAS_EOF'
 {schemas_query}
 SCHEMAS_EOF
 )"
 echo "GFS_SCHEMA_TABLES"
-PGPASSWORD="{password}" psql -h {host} -p {port} -U {user} -d {db} -t -A -c "$(cat <<'TABLES_EOF'
+{pin} {password_file} psql -h {host} -p {port} -U {user} -d {db} -t -A -c "$(cat <<'TABLES_EOF'
 {tables_query}
 TABLES_EOF
 )"
 echo "GFS_SCHEMA_COLUMNS"
-PGPASSWORD="{password}" psql -h {host} -p {port} -U {user} -d {db} -t -A -c "$(cat <<'COLUMNS_EOF'
+{pin} {password_file} psql -h {host} -p {port} -U {user} -d {db} -t -A -c "$(cat <<'COLUMNS_EOF'
 {columns_query}
 COLUMNS_EOF
 )"
 echo "GFS_SCHEMA_DDL"
-PGPASSWORD="{password}" pg_dump -h {host} -p {port} -U {user} -d {db} --schema-only --no-owner --no-privileges || true"#,
-            password = password,
+{password_file} pg_dump -h {host} -p {port} -U {user} -d {db} --schema-only --no-owner --no-privileges || true"#,
+            pin = MANAGEMENT_SEARCH_PATH_PIN,
+            password_file = MANAGEMENT_PASSWORD_FILE,
             host = params.host,
             port = params.port,
             user = user,
@@ -1621,15 +1661,34 @@ mod tests {
     use super::*;
 
     #[test]
-    fn standalone_query_runs_as_the_administrative_user() {
+    fn query_as_a_role_logs_in_with_that_roles_password_read_from_stdin() {
         let command = PostgresqlProvider::new()
-            .query_in_instance_command("select 1", None)
+            .query_in_instance_stdin_command_as("select 1", None, &OWNER)
             .expect("command");
         assert!(
-            command.contains(r#"-U "${POSTGRES_USER:-postgres}""#),
-            "{command}"
+            command.command.starts_with(
+                "IFS= read -r PGPASSWORD && export PGPASSWORD && psql -w -h 127.0.0.1 -U 'owner' "
+            ),
+            "{command:?}"
         );
-        assert!(command.contains("PGPASSWORD="), "{command}");
+        assert!(command.command.ends_with(" -f -"), "{command:?}");
+        assert_eq!(command.stdin, "s3cret\nselect 1");
+        for leaked in ["s3cret", "select 1"] {
+            assert!(
+                !command.command.contains(leaked),
+                "{leaked} is in the exec arguments: {command:?}"
+            );
+        }
+        for admin in ["POSTGRES_USER", "POSTGRES_PASSWORD", "pgpass"] {
+            assert!(
+                !command.command.contains(admin),
+                "never the admin ({admin}): {command:?}"
+            );
+        }
+        assert!(
+            command.command.contains(r#"-d "$POSTGRES_DB""#),
+            "{command:?}"
+        );
     }
 
     const OWNER: RoleLogin<'static> = RoleLogin {
@@ -1638,43 +1697,20 @@ mod tests {
     };
 
     #[test]
-    fn query_as_a_role_logs_in_with_that_roles_password_over_loopback() {
-        let command = PostgresqlProvider::new()
-            .query_in_instance_command_as("select 1", None, &OWNER)
-            .expect("command");
-        assert!(
-            command.starts_with("PGPASSWORD='s3cret' psql -w -h 127.0.0.1 -U 'owner' "),
-            "{command}"
-        );
-        assert!(
-            !command.contains("POSTGRES_USER"),
-            "never the admin: {command}"
-        );
-        assert!(
-            !command.contains("POSTGRES_PASSWORD"),
-            "never the admin's password: {command}"
-        );
-        assert!(
-            command.contains(r#"-d "${POSTGRES_DB:-postgres}""#),
-            "{command}"
-        );
-    }
-
-    #[test]
     fn query_as_a_role_quotes_the_login_and_targets_the_given_database() {
         let login = RoleLogin {
             username: "o'wner",
             password: "pa'ss",
         };
         let command = PostgresqlProvider::new()
-            .query_in_instance_command_as("select 1", Some("app"), &login)
+            .query_in_instance_stdin_command_as("select 1", Some("app"), &login)
             .expect("command");
-        assert!(command.contains(r#"-U 'o'\''wner' "#), "{command}");
         assert!(
-            command.starts_with(r#"PGPASSWORD='pa'\''ss' "#),
-            "{command}"
+            command.command.contains(r#"-U 'o'\''wner' "#),
+            "{command:?}"
         );
-        assert!(command.contains("-d 'app' "), "{command}");
+        assert!(command.command.contains("-d 'app' "), "{command:?}");
+        assert_eq!(command.stdin, "pa'ss\nselect 1");
     }
 
     #[test]
@@ -1684,21 +1720,117 @@ mod tests {
             password: "x",
         };
         let error = PostgresqlProvider::new()
-            .query_in_instance_command_as("select 1", None, &login)
+            .query_in_instance_stdin_command_as("select 1", None, &login)
             .expect_err("an empty role is refused");
         assert!(matches!(error, ProviderError::InvalidParams(_)), "{error}");
     }
 
     #[test]
-    fn connection_string_uses_defaults() {
+    fn connection_string_defaults_the_user_and_the_database_but_never_the_password() {
         let provider = PostgresqlProvider::new();
         let params = ConnectionParams {
             host: "localhost".to_string(),
             port: 5432,
-            env: vec![],
+            env: vec![("POSTGRES_PASSWORD".to_string(), "secret".to_string())],
         };
         let s = provider.connection_string(&params).unwrap();
-        assert_eq!(s, "postgresql://postgres:postgres@localhost:5432/postgres");
+        assert_eq!(s, "postgresql://postgres:secret@localhost:5432/postgres");
+    }
+
+    #[test]
+    fn a_missing_or_empty_password_is_an_error_not_the_default_password() {
+        let provider = PostgresqlProvider::new();
+        for env in [
+            vec![],
+            vec![("POSTGRES_PASSWORD".to_string(), String::new())],
+        ] {
+            let params = ConnectionParams {
+                host: "localhost".to_string(),
+                port: 5432,
+                env,
+            };
+            assert!(matches!(
+                provider.connection_string(&params),
+                Err(ProviderError::MissingEnvVar(name)) if name == "POSTGRES_PASSWORD"
+            ));
+            assert!(matches!(
+                provider.export_spec(&params, "sql"),
+                Err(ProviderError::MissingEnvVar(_))
+            ));
+            assert!(matches!(
+                provider.import_spec(&params, "sql", "dump.sql"),
+                Err(ProviderError::MissingEnvVar(_))
+            ));
+            assert!(matches!(
+                provider.schema_extraction_spec(&params),
+                Err(ProviderError::MissingEnvVar(_))
+            ));
+            assert!(matches!(
+                provider.clone_bootstrap_spec(&params, &sample_remote()),
+                Err(ProviderError::MissingEnvVar(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn no_provider_command_falls_back_to_a_default_user_database_or_password() {
+        let source = include_str!("postgresql.rs");
+        let production = &source[..source.find("#[cfg(test)]\nmod tests").unwrap()];
+        let fallback = [":-", "postgres"].concat();
+
+        let offending: Vec<&str> = production
+            .lines()
+            .filter(|line| line.contains(&fallback))
+            .collect();
+
+        assert!(offending.is_empty(), "{offending:#?}");
+        assert!(!production.contains("PGPASSWORD=\"$"));
+        assert!(!production.contains("unwrap_or(DEFAULT_PASSWORD)"));
+    }
+
+    #[test]
+    fn every_in_instance_login_reads_the_mounted_password_file() {
+        use gfs_domain::utils::pgpass::{MANAGEMENT_PGPASS_PATH, PGPASSFILE_ENV};
+
+        assert_eq!(
+            MANAGEMENT_PASSWORD_FILE,
+            format!("{PGPASSFILE_ENV}={MANAGEMENT_PGPASS_PATH}")
+        );
+        let provider = PostgresqlProvider::new();
+        let params = ConnectionParams {
+            host: "127.0.0.1".to_string(),
+            port: 5432,
+            env: vec![("POSTGRES_PASSWORD".to_string(), "secret".to_string())],
+        };
+        let mut commands = vec![
+            provider
+                .query_in_instance_command("SELECT 1;", None)
+                .unwrap(),
+            PostgresqlProvider::psql_stdin_instance_command(None),
+            provider.psql_inline_instance_command("SELECT 1").unwrap(),
+            provider.management_sql_command("SELECT 1;").unwrap(),
+            provider.management_tuples_command("SELECT 1;").unwrap(),
+            PostgresqlProvider::management_stdin_command("SELECT 1;".to_string()).command,
+            provider
+                .schema_extraction_spec(&params)
+                .unwrap()
+                .unwrap()
+                .command,
+        ];
+        commands.extend(provider.prepare_for_snapshot(&params).unwrap());
+        commands.push(provider.container_startup_probes()[1].to_string());
+
+        for command in commands {
+            let logins =
+                command.matches("psql -h ").count() + command.matches("pg_dump -h ").count();
+            assert!(logins > 0, "{command}");
+            assert_eq!(
+                command.matches(MANAGEMENT_PASSWORD_FILE).count(),
+                logins,
+                "{command}"
+            );
+            assert!(!command.contains("PGPASSWORD"), "{command}");
+        }
     }
 
     #[test]
@@ -1791,12 +1923,15 @@ mod tests {
         let params = ConnectionParams {
             host: "localhost".to_string(),
             port: 5432,
-            env: vec![],
+            env: vec![("POSTGRES_PASSWORD".to_string(), "secret".to_string())],
         };
         let commands = provider.prepare_for_snapshot(&params).unwrap();
         assert_eq!(commands.len(), 1);
         let cmd = &commands[0];
-        assert!(cmd.contains("PGPASSWORD="), "uses password from env");
+        assert!(
+            cmd.contains("PGPASSFILE=/run/guepard/pg/pgpass") && !cmd.contains("PGPASSWORD"),
+            "uses the mounted password file"
+        );
         assert!(
             cmd.contains("-h 127.0.0.1"),
             "uses TCP to avoid peer auth in docker exec"
@@ -1853,7 +1988,7 @@ mod tests {
         let params = ConnectionParams {
             host: "172.17.0.2".into(),
             port: 5432,
-            env: vec![],
+            env: vec![("POSTGRES_PASSWORD".to_string(), "secret".to_string())],
         };
         let spec = provider.export_spec(&params, "custom").unwrap();
         assert!(spec.command.contains("--format=custom"));
@@ -1886,7 +2021,7 @@ mod tests {
         let params = ConnectionParams {
             host: "172.17.0.2".into(),
             port: 5432,
-            env: vec![],
+            env: vec![("POSTGRES_PASSWORD".to_string(), "secret".to_string())],
         };
         let spec = provider
             .import_spec(&params, "custom", "import.dump")
@@ -1953,8 +2088,8 @@ mod tests {
             .query_in_instance_command("SELECT 1;", None)
             .expect("query command");
         assert!(cmd.contains("127.0.0.1"));
-        assert!(cmd.contains("POSTGRES_USER:-postgres"));
-        assert!(cmd.contains(r#"-d "${POSTGRES_DB:-postgres}""#));
+        assert!(cmd.contains(r#"-U "$POSTGRES_USER""#));
+        assert!(cmd.contains(r#"-d "$POSTGRES_DB""#));
         assert!(cmd.contains("GFS_SQL_EOF"));
         assert!(cmd.contains("SELECT 1;"));
 
@@ -1974,53 +2109,664 @@ mod tests {
         );
     }
 
-    #[test]
-    fn management_ddl_pins_search_path_off_public() {
-        use gfs_domain::model::db_user::{
-            GrantSpec, GrantableObject, Privilege, RolePreset, RoleSpec,
-        };
+    const CLIENT_TOOLS_AND_SQL_BUILDERS: &[&str] = &[
+        "psql",
+        "pg_dump",
+        "pg_restore",
+        "query_in_instance_command",
+        "management_sql_command",
+        "management_tuples_command",
+        "management_stdin_command",
+    ];
+
+    const EXEMPT_FROM_THE_PIN: &[(&str, &str)] = &[
+        (
+            "query_in_instance_command",
+            "customer /query: the customer's SQL resolves names through the customer's own search path",
+        ),
+        (
+            "query_in_instance_stdin_command",
+            "customer /query with its SQL on stdin: same search path as the customer's own session",
+        ),
+        (
+            "query_in_instance_stdin_command_as",
+            "customer /query logged in as the customer's own role, SQL and password on stdin: that role's own search path",
+        ),
+        (
+            "psql_stdin_instance_command",
+            "the psql of the customer /query on stdin; management SQL on stdin goes through pinned_instance_psql",
+        ),
+        (
+            "query_client_command",
+            "the customer's interactive terminal, opened with the customer's credentials",
+        ),
+        (
+            "import_spec",
+            "data steps: a customer SQL file through psql -f, pg_restore, and a \\copy into the customer's schema",
+        ),
+        (
+            "export_spec",
+            "data step: pg_dump, which empties its own search path before it reads",
+        ),
+        (
+            "supported_export_formats",
+            "format descriptions shown to the user, no command",
+        ),
+        (
+            "supported_import_formats",
+            "format descriptions shown to the user, no command",
+        ),
+    ];
+
+    const EXEMPT_STEPS_OF_PRIVILEGED_BUILDERS: &[(&str, &str, usize, &str)] = &[
+        (
+            "clone_bootstrap_spec",
+            "pg_dump -h ",
+            1,
+            "data step: dumps the DDL of the remote source; pg_dump empties its own search path",
+        ),
+        (
+            "schema_extraction_spec",
+            "pg_dump -h ",
+            1,
+            "data step: dumps the DDL of the database; pg_dump empties its own search path",
+        ),
+    ];
+
+    const PIN_TEST_ROLE: &str = "pin_app";
+    const PIN_TEST_OWNER: &str = "pin_owner";
+    const PIN_TEST_TABLE: &str = "pin_probe";
+
+    fn pin_test_local_params() -> ConnectionParams {
+        ConnectionParams {
+            host: "127.0.0.1".into(),
+            port: 5432,
+            env: vec![
+                ("POSTGRES_USER".into(), "postgres".into()),
+                ("POSTGRES_PASSWORD".into(), "postgres".into()),
+                ("POSTGRES_DB".into(), "postgres".into()),
+            ],
+        }
+    }
+
+    fn pin_test_remote() -> RemoteSource {
+        RemoteSource {
+            host: "gfs-pin-source".into(),
+            port: 5432,
+            dbname: "app".into(),
+            user: "reader".into(),
+            password: "source-pw".into(),
+            schemas: vec!["shop".into()],
+            sslmode: None,
+        }
+    }
+
+    fn pin_test_table() -> GrantableObject {
+        GrantableObject::Table {
+            schema: "public".into(),
+            name: PIN_TEST_TABLE.into(),
+        }
+    }
+
+    struct BuiltCommand {
+        shell: String,
+        stdin: Option<String>,
+    }
+
+    impl From<String> for BuiltCommand {
+        fn from(shell: String) -> Self {
+            Self { shell, stdin: None }
+        }
+    }
+
+    impl From<StdinCommand> for BuiltCommand {
+        fn from(built: StdinCommand) -> Self {
+            Self {
+                shell: built.command,
+                stdin: Some(built.stdin),
+            }
+        }
+    }
+
+    fn built<T: Into<BuiltCommand>>(commands: impl IntoIterator<Item = T>) -> Vec<BuiltCommand> {
+        commands.into_iter().map(Into::into).collect()
+    }
+
+    fn privileged_commands() -> Vec<(&'static str, Vec<BuiltCommand>)> {
         let provider = PostgresqlProvider::new();
-        const PIN: &str = r#"PGOPTIONS="-c search_path=pg_catalog,pg_temp""#;
+        let local = pin_test_local_params();
+        let owner = Some(PIN_TEST_OWNER);
+        vec![
+            (
+                "container_startup_probes",
+                built(
+                    provider
+                        .container_startup_probes()
+                        .iter()
+                        .map(|probe| probe.to_string()),
+                ),
+            ),
+            (
+                "pinned_instance_psql",
+                built([PostgresqlProvider::pinned_instance_psql(
+                    "",
+                    "-c 'SELECT 1;'",
+                )]),
+            ),
+            (
+                "management_sql_command",
+                built([provider.management_sql_command("SELECT 1;").unwrap()]),
+            ),
+            (
+                "management_tuples_command",
+                built([provider.management_tuples_command("SELECT 1;").unwrap()]),
+            ),
+            (
+                "management_stdin_command",
+                built([PostgresqlProvider::management_stdin_command(
+                    "SELECT 1;".into(),
+                )]),
+            ),
+            (
+                "psql_inline_instance_command",
+                built([provider.psql_inline_instance_command("SELECT 1").unwrap()]),
+            ),
+            (
+                "bootstrap_deploy_env_command",
+                built([provider
+                    .bootstrap_deploy_env_command(&DeployEnvSpec {
+                        owner: PIN_TEST_OWNER.into(),
+                        owner_password: "owner-pw".into(),
+                        group: "pin_group".into(),
+                        database: "postgres".into(),
+                    })
+                    .unwrap()]),
+            ),
+            (
+                "create_role_command",
+                built([provider
+                    .create_role_command(&RoleSpec {
+                        username: PIN_TEST_ROLE.into(),
+                        password: "pw".into(),
+                        preset: Some(RolePreset::Readwrite),
+                        default_privileges_owner: owner.map(str::to_string),
+                    })
+                    .unwrap()]),
+            ),
+            (
+                "alter_password_command",
+                built([provider
+                    .alter_password_command(PIN_TEST_ROLE, "new-pw")
+                    .unwrap()]),
+            ),
+            (
+                "apply_preset_command",
+                built([provider
+                    .apply_preset_command(PIN_TEST_ROLE, RolePreset::Readonly, owner)
+                    .unwrap()]),
+            ),
+            (
+                "grant_command",
+                built([
+                    provider
+                        .grant_command(&GrantSpec {
+                            role: PIN_TEST_ROLE.into(),
+                            object: pin_test_table(),
+                            privileges: vec![Privilege::Select],
+                            with_grant_option: false,
+                            apply_to_future: None,
+                        })
+                        .unwrap(),
+                    provider
+                        .grant_command(&GrantSpec {
+                            role: PIN_TEST_ROLE.into(),
+                            object: GrantableObject::Database,
+                            privileges: vec![Privilege::Connect],
+                            with_grant_option: false,
+                            apply_to_future: None,
+                        })
+                        .unwrap(),
+                ]),
+            ),
+            (
+                "list_roles_command",
+                built([provider.list_roles_command().unwrap()]),
+            ),
+            (
+                "user_verifier_command",
+                built([provider.user_verifier_command(PIN_TEST_ROLE).unwrap()]),
+            ),
+            (
+                "list_privileges_command",
+                built([provider.list_privileges_command(PIN_TEST_ROLE).unwrap()]),
+            ),
+            (
+                "revoke_command",
+                built([provider
+                    .revoke_command(&RevokeSpec {
+                        role: PIN_TEST_ROLE.into(),
+                        object: pin_test_table(),
+                        privileges: vec![Privilege::Select],
+                        cascade: false,
+                    })
+                    .unwrap()]),
+            ),
+            (
+                "terminate_user_sessions_command",
+                built([provider
+                    .terminate_user_sessions_command(PIN_TEST_ROLE)
+                    .unwrap()]),
+            ),
+            (
+                "disable_login_command",
+                built([provider.disable_login_command(PIN_TEST_ROLE).unwrap()]),
+            ),
+            (
+                "quarantine_role_command",
+                built([provider
+                    .quarantine_role_command(PIN_TEST_ROLE, "quarantine-pw")
+                    .unwrap()]),
+            ),
+            (
+                "drop_role_command",
+                built([provider.drop_role_command(PIN_TEST_ROLE, owner).unwrap()]),
+            ),
+            (
+                "prepare_for_snapshot",
+                built(provider.prepare_for_snapshot(&local).unwrap()),
+            ),
+            (
+                "schema_extraction_spec",
+                built([provider
+                    .schema_extraction_spec(&local)
+                    .unwrap()
+                    .unwrap()
+                    .command]),
+            ),
+            (
+                "clone_bootstrap_spec",
+                built([provider
+                    .clone_bootstrap_spec(&local, &pin_test_remote())
+                    .unwrap()
+                    .command]),
+            ),
+            (
+                "lazy_clone_detach_in_instance_commands",
+                built(provider.lazy_clone_detach_in_instance_commands().unwrap()),
+            ),
+        ]
+    }
 
-        // Every privileged DDL builder runs its psql session with search_path
-        // pinned to pg_catalog so a client-created object in `public` cannot
-        // shadow an unqualified name the statement resolves (CVE-2018-1058).
-        let create = provider
-            .create_role_command(&RoleSpec {
-                username: "app_rw".into(),
-                password: "pw".into(),
-                preset: Some(RolePreset::Readwrite),
-                default_privileges_owner: None,
+    fn exempt_commands() -> Vec<(&'static str, Vec<String>)> {
+        let provider = PostgresqlProvider::new();
+        let local = pin_test_local_params();
+        vec![
+            (
+                "query_in_instance_command",
+                vec![
+                    provider
+                        .query_in_instance_command("SELECT 1;", None)
+                        .unwrap(),
+                    provider
+                        .query_in_instance_command("SELECT 1;", Some("app"))
+                        .unwrap(),
+                ],
+            ),
+            (
+                "query_in_instance_stdin_command",
+                vec![
+                    provider
+                        .query_in_instance_stdin_command("SELECT 1;", None)
+                        .unwrap()
+                        .command,
+                    provider
+                        .query_in_instance_stdin_command("SELECT 1;", Some("app"))
+                        .unwrap()
+                        .command,
+                ],
+            ),
+            (
+                "query_in_instance_stdin_command_as",
+                vec![
+                    provider
+                        .query_in_instance_stdin_command_as("SELECT 1;", None, &OWNER)
+                        .unwrap()
+                        .command,
+                    provider
+                        .query_in_instance_stdin_command_as("SELECT 1;", Some("app"), &OWNER)
+                        .unwrap()
+                        .command,
+                ],
+            ),
+            (
+                "psql_stdin_instance_command",
+                vec![PostgresqlProvider::psql_stdin_instance_command(None)],
+            ),
+            (
+                "import_spec",
+                ["sql", "custom", "csv"]
+                    .iter()
+                    .map(|format| provider.import_spec(&local, format, "in").unwrap().command)
+                    .collect(),
+            ),
+            (
+                "export_spec",
+                ["sql", "custom", "schema"]
+                    .iter()
+                    .map(|format| provider.export_spec(&local, format).unwrap().command)
+                    .collect(),
+            ),
+        ]
+    }
+
+    fn psql_invocations(command: &str) -> usize {
+        command.matches("psql -").count()
+    }
+
+    fn psql_invocations_started_without_the_pin(command: &str) -> usize {
+        command
+            .lines()
+            .map(|line| {
+                line.match_indices("psql -")
+                    .filter(|(at, _)| !line[..*at].contains(MANAGEMENT_SEARCH_PATH_PIN))
+                    .count()
             })
-            .expect("create");
-        assert!(create.contains(PIN), "create_role pins search_path");
+            .sum()
+    }
 
-        let alter = provider
-            .alter_password_command("app_rw", "new")
-            .expect("alter");
-        assert!(alter.contains(PIN), "alter_password pins search_path");
+    fn declared_function_name(code: &str) -> Option<String> {
+        let after_fn = [
+            "pub(crate) async fn ",
+            "pub async fn ",
+            "pub(crate) fn ",
+            "pub fn ",
+            "async fn ",
+            "fn ",
+        ]
+        .iter()
+        .find_map(|prefix| code.strip_prefix(prefix))?;
+        let name: String = after_fn
+            .chars()
+            .take_while(|c| c.is_alphanumeric() || *c == '_')
+            .collect();
+        (!name.is_empty()).then_some(name)
+    }
 
-        let drop = provider.drop_role_command("app_rw", None).expect("drop");
-        assert!(drop.contains(PIN), "drop_role pins search_path");
+    fn code_lines_naming(source: &str, tokens: &[&str]) -> Vec<(String, String)> {
+        let non_test_source = source.split("#[cfg(test)]").next().unwrap_or(source);
+        let mut function = String::from("<module>");
+        let mut named = Vec::new();
+        for line in non_test_source.lines() {
+            let code = line.trim_start();
+            if line.starts_with('}') {
+                function = String::from("<module>");
+                continue;
+            }
+            if code.starts_with("//") {
+                continue;
+            }
+            if let Some(name) = declared_function_name(code) {
+                function = name;
+            }
+            if tokens.iter().any(|token| code.contains(token)) {
+                named.push((function.clone(), code.to_string()));
+            }
+        }
+        named
+    }
 
-        let preset = provider
-            .apply_preset_command("app_rw", RolePreset::Readonly, Some("owner"))
-            .expect("preset");
-        assert!(preset.contains(PIN), "apply_preset pins search_path");
+    fn pin_violations_of_built_commands() -> Vec<String> {
+        let mut violations = Vec::new();
+        for (builder, commands) in privileged_commands() {
+            let exempt_steps: Vec<_> = EXEMPT_STEPS_OF_PRIVILEGED_BUILDERS
+                .iter()
+                .filter(|(of, ..)| *of == builder)
+                .collect();
+            if commands
+                .iter()
+                .map(|c| psql_invocations(&c.shell))
+                .sum::<usize>()
+                == 0
+            {
+                violations.push(format!(
+                    "{builder}: listed as privileged but starts no psql"
+                ));
+            }
+            for built in &commands {
+                let command = &built.shell;
+                let reads_stdin = command.contains(" -f -");
+                let carries_stdin = built.stdin.as_deref().is_some_and(|sql| !sql.is_empty());
+                if reads_stdin != carries_stdin {
+                    violations.push(format!(
+                        "{builder}: psql reads stdin: {reads_stdin}, SQL supplied on stdin: {carries_stdin}"
+                    ));
+                }
+                let pins = command.matches(MANAGEMENT_SEARCH_PATH_PIN).count();
+                let unpinned = psql_invocations_started_without_the_pin(command);
+                if unpinned > 0 || pins != psql_invocations(command) {
+                    violations.push(format!(
+                        "{builder}: {} psql for {pins} pin(s), {unpinned} started without the pin",
+                        psql_invocations(command)
+                    ));
+                }
+                for tool in ["pg_dump -h ", "pg_restore -h "] {
+                    let expected = exempt_steps
+                        .iter()
+                        .filter(|(_, step, ..)| *step == tool)
+                        .map(|(_, _, count, _)| *count)
+                        .sum::<usize>();
+                    if command.matches(tool).count() != expected {
+                        violations.push(format!(
+                            "{builder}: {} `{tool}` step(s), {expected} exempted with a reason",
+                            command.matches(tool).count()
+                        ));
+                    }
+                }
+            }
+        }
+        for (builder, commands) in exempt_commands() {
+            if commands
+                .iter()
+                .any(|c| c.contains(MANAGEMENT_SEARCH_PATH_PIN))
+            {
+                violations.push(format!(
+                    "{builder}: exempt because it runs customer SQL, yet it pins the search path"
+                ));
+            }
+        }
+        violations
+    }
 
-        let grant = provider
-            .grant_command(&GrantSpec {
-                role: "app_rw".into(),
-                object: GrantableObject::Table {
-                    schema: "public".into(),
-                    name: "t".into(),
-                },
-                privileges: vec![Privilege::Select],
-                with_grant_option: false,
-                apply_to_future: None,
+    fn pin_violations_of_the_provider_source(source: &str) -> Vec<String> {
+        let privileged: Vec<&str> = privileged_commands()
+            .iter()
+            .map(|(name, _)| *name)
+            .collect();
+        let exempt: Vec<&str> = EXEMPT_FROM_THE_PIN.iter().map(|(name, _)| *name).collect();
+        let named = code_lines_naming(source, CLIENT_TOOLS_AND_SQL_BUILDERS);
+        let mut violations = Vec::new();
+        for (function, code) in &named {
+            if !privileged.contains(&function.as_str()) && !exempt.contains(&function.as_str()) {
+                violations.push(format!(
+                    "{function}: neither a listed privileged builder nor an exemption: {code}"
+                ));
+            }
+        }
+        for listed in privileged.iter().chain(exempt.iter()) {
+            if !named.iter().any(|(function, _)| function == listed) {
+                violations.push(format!(
+                    "{listed}: listed but absent from the provider source"
+                ));
+            }
+            if privileged.contains(listed) && exempt.contains(listed) {
+                violations.push(format!("{listed}: both privileged and exempt"));
+            }
+        }
+        for (name, reason) in EXEMPT_FROM_THE_PIN {
+            if reason.trim().is_empty() {
+                violations.push(format!("{name}: exemption without a reason"));
+            }
+        }
+        for (builder, step, _, reason) in EXEMPT_STEPS_OF_PRIVILEGED_BUILDERS {
+            if reason.trim().is_empty() || !privileged.contains(builder) {
+                violations.push(format!(
+                    "{builder}: `{step}` exempted without a reason or a builder"
+                ));
+            }
+        }
+        violations
+    }
+
+    fn pin_violations_of_the_cli_source(source: &str) -> Vec<String> {
+        let pinned_psql = "{MANAGEMENT_SEARCH_PATH_PIN} psql ";
+        code_lines_naming(source, &["psql", "pg_dump", "pg_restore"])
+            .into_iter()
+            .filter(|(function, code)| {
+                function != "source_sql_command"
+                    || code.matches("psql ").count() != code.matches(pinned_psql).count()
             })
-            .expect("grant");
-        assert!(grant.contains(PIN), "grant pins search_path");
+            .map(|(function, code)| {
+                format!("cmd_source.rs {function}: psql without the pin: {code}")
+            })
+            .collect()
+    }
+
+    #[test]
+    fn every_privileged_psql_is_pinned() {
+        let mut violations = pin_violations_of_built_commands();
+        violations.extend(pin_violations_of_the_provider_source(include_str!(
+            "postgresql.rs"
+        )));
+        violations.extend(pin_violations_of_the_cli_source(include_str!(
+            "../../../applications/cli/src/commands/cmd_source.rs"
+        )));
+        assert!(violations.is_empty(), "\n{}", violations.join("\n"));
+    }
+
+    #[test]
+    fn writes_the_privileged_commands_the_live_pin_test_runs() {
+        let Some(directory) = std::env::var_os("GFS_PIN_COMMANDS_DIR") else {
+            return;
+        };
+        let directory = std::path::PathBuf::from(directory);
+        let write_command = |name: &str, command: BuiltCommand| {
+            std::fs::write(directory.join(format!("{name}.sh")), command.shell).unwrap();
+            if let Some(stdin) = command.stdin {
+                std::fs::write(directory.join(format!("{name}.stdin")), stdin).unwrap();
+            }
+        };
+        let mut position = 0;
+        for (builder, commands) in privileged_commands() {
+            for command in commands {
+                position += 1;
+                write_command(&format!("{position:02}-{builder}"), command);
+            }
+        }
+        let provider = PostgresqlProvider::new();
+        let customer_sql = "SELECT left(rolname, 3) FROM pg_roles LIMIT 1;";
+        write_command(
+            "customer-query",
+            provider
+                .query_in_instance_command(customer_sql, None)
+                .unwrap()
+                .into(),
+        );
+        write_command(
+            "customer-query-on-stdin",
+            provider
+                .query_in_instance_stdin_command(customer_sql, None)
+                .unwrap()
+                .into(),
+        );
+        std::fs::write(directory.join("pin.txt"), MANAGEMENT_SEARCH_PATH_PIN).unwrap();
+    }
+
+    #[test]
+    fn the_source_scan_flags_a_client_tool_outside_the_listed_builders() {
+        let provider_source = "impl P {\n    fn new_report_command(&self) -> String {\n        format!(\"psql -c 'SELECT 1'\")\n    }\n}\n";
+        let cli_source = "async fn run_other_sql() {\n    let cmd = \"psql -U postgres\";\n}\n";
+
+        let provider_violations = pin_violations_of_the_provider_source(provider_source);
+        let cli_violations = pin_violations_of_the_cli_source(cli_source);
+
+        assert!(
+            provider_violations
+                .iter()
+                .any(|v| v.starts_with("new_report_command:")),
+            "{provider_violations:?}"
+        );
+        assert_eq!(cli_violations.len(), 1, "{cli_violations:?}");
+    }
+
+    #[test]
+    fn no_secret_or_caller_sql_reaches_an_exec_command_line() {
+        use gfs_domain::model::db_user::{DeployEnvSpec, RoleSpec};
+        const PASSWORD: &str = "pw-SECRET-7f3a";
+        const LITERAL: &str = "customer-literal-91c2";
+        let provider = PostgresqlProvider::new();
+        let role = RoleSpec {
+            username: "app_rw".into(),
+            password: PASSWORD.into(),
+            preset: None,
+            default_privileges_owner: None,
+        };
+        let deploy = DeployEnvSpec {
+            owner: "owner".into(),
+            owner_password: PASSWORD.into(),
+            group: "developers".into(),
+            database: "postgres".into(),
+        };
+        let built = [
+            ("create_role", provider.create_role_command(&role).unwrap()),
+            (
+                "alter_password",
+                provider.alter_password_command("app_rw", PASSWORD).unwrap(),
+            ),
+            (
+                "quarantine_role",
+                provider
+                    .quarantine_role_command("app_rw", PASSWORD)
+                    .unwrap(),
+            ),
+            (
+                "bootstrap_deploy_env",
+                provider.bootstrap_deploy_env_command(&deploy).unwrap(),
+            ),
+        ];
+        for (name, command) in &built {
+            for secret in [PASSWORD, "SCRAM-SHA-256$"] {
+                assert!(
+                    !command.command.contains(secret),
+                    "{name}: `{secret}` is in the exec arguments, which the cluster audit records and ships"
+                );
+            }
+            assert!(
+                command.stdin.contains("SCRAM-SHA-256$"),
+                "{name}: the verifier travels on stdin"
+            );
+            assert!(
+                command.command.contains(" -f -"),
+                "{name}: psql reads stdin"
+            );
+        }
+        let query = provider
+            .query_in_instance_stdin_command(&format!("SELECT '{LITERAL}'"), None)
+            .unwrap();
+        assert!(
+            !query.command.contains(LITERAL),
+            "customer SQL stays off the command line"
+        );
+        assert!(query.stdin.contains(LITERAL));
+        let params = ConnectionParams {
+            host: "127.0.0.1".into(),
+            port: 5432,
+            env: vec![("POSTGRES_PASSWORD".into(), PASSWORD.into())],
+        };
+        let extraction = provider.schema_extraction_spec(&params).unwrap().unwrap();
+        assert!(
+            !extraction.command.contains(PASSWORD),
+            "schema extraction reads the password inside the container"
+        );
     }
 
     #[test]
@@ -2033,7 +2779,7 @@ mod tests {
             preset: Some(RolePreset::Readwrite),
             default_privileges_owner: None,
         };
-        let cmd = provider.create_role_command(&spec).expect("cmd");
+        let cmd = provider.create_role_command(&spec).expect("cmd").stdin;
         assert!(
             cmd.contains(r#"CREATE ROLE "app_rw" WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE"#)
         );
@@ -2073,7 +2819,7 @@ mod tests {
             preset: Some(RolePreset::Readonly),
             default_privileges_owner: Some("owner".into()),
         };
-        let cmd = provider.create_role_command(&spec).expect("cmd");
+        let cmd = provider.create_role_command(&spec).expect("cmd").stdin;
         assert!(
             cmd.contains(
                 r#"ALTER DEFAULT PRIVILEGES FOR ROLE "owner" IN SCHEMA public GRANT SELECT ON TABLES TO "gfs_readonly""#
@@ -2090,7 +2836,7 @@ mod tests {
             default_privileges_owner: None,
             ..spec
         };
-        let cmd_none = provider.create_role_command(&spec_none).expect("cmd");
+        let cmd_none = provider.create_role_command(&spec_none).expect("cmd").stdin;
         assert!(
             !cmd_none.contains("FOR ROLE"),
             "single-node preset must not name a deploy owner; got:\n{cmd_none}"
@@ -2206,7 +2952,10 @@ mod tests {
             "must not fall back to CURRENT_USER when the owner is known"
         );
         assert!(provider.drop_role_command("bad name", None).is_err());
-        let alter = provider.alter_password_command("app_ro", "new'pw").unwrap();
+        let alter = provider
+            .alter_password_command("app_ro", "new'pw")
+            .unwrap()
+            .stdin;
         assert_password_hashed(&alter, r#"ALTER ROLE "app_ro" WITH PASSWORD '"#, "new'pw");
     }
 
@@ -2215,7 +2964,8 @@ mod tests {
         let provider = PostgresqlProvider::new();
         let cmd = provider
             .quarantine_role_command("app_stale", "thrown'away")
-            .unwrap();
+            .unwrap()
+            .stdin;
         assert!(
             cmd.contains(r#"ALTER ROLE "app_stale" NOLOGIN;"#),
             "quarantine must disable login (the airtight, cluster-wide access denial)"
@@ -2251,11 +3001,13 @@ mod tests {
             group: "developers".into(),
             database: "appdb".into(),
         };
-        let cmd = provider.bootstrap_deploy_env_command(&spec).unwrap();
+        let built = provider.bootstrap_deploy_env_command(&spec).unwrap();
+        let cmd = &built.stdin;
+        let shell = &built.command;
         // group NOLOGIN + least-privileged owner; identifiers quoted, password escaped.
         assert!(cmd.contains(r#"CREATE ROLE "developers" NOLOGIN;"#));
         assert_password_hashed(
-            &cmd,
+            cmd,
             r#"CREATE ROLE "app_owner" WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE PASSWORD '"#,
             "s3cret'pw",
         );
@@ -2280,19 +3032,28 @@ mod tests {
         // management super confined to loopback: pg_hba rewrite (loopback allow +
         // non-loopback reject for ${POSTGRES_USER}) ahead of the catch-all, then
         // reload — fail-closed under `set -e`.
-        assert!(cmd.starts_with("set -e"), "bootstrap must be fail-closed");
-        assert!(cmd.contains("pg_hba.conf"), "must rewrite pg_hba");
+        assert!(shell.starts_with("set -e"), "bootstrap must be fail-closed");
         assert!(
-            cmd.contains(r#"host all "%s" all reject"#)
-                && cmd.contains(r#""${POSTGRES_USER:-postgres}""#),
+            shell.contains("SHOW hba_file"),
+            "must rewrite the pg_hba file the server reads"
+        );
+        assert!(
+            shell.contains(r#"host all "%s" all reject"#)
+                && shell.contains(r#"ADMIN="$POSTGRES_USER""#),
             "management role must be rejected off-loopback"
         );
         assert!(
-            cmd.contains(r#"host all "%s" 127.0.0.1/32 trust"#),
-            "management role must stay allowed on loopback"
+            shell.contains(r#"local all "%s" scram-sha-256"#)
+                && shell.contains(r#"host all "%s" 127.0.0.1/32 scram-sha-256"#)
+                && shell.contains(r#"host all "%s" ::1/128 scram-sha-256"#),
+            "management role must stay allowed on loopback, with its password"
         );
         assert!(
-            cmd.contains("pg_reload_conf()"),
+            !shell.contains(" trust"),
+            "no pg_hba rule may trust a connection"
+        );
+        assert!(
+            shell.contains("pg_reload_conf()"),
             "pg_hba change must be reloaded"
         );
     }
@@ -2372,7 +3133,7 @@ mod tests {
         let params = ConnectionParams {
             host: "172.17.0.2".into(),
             port: 5432,
-            env: vec![],
+            env: vec![("POSTGRES_PASSWORD".to_string(), "secret".to_string())],
         };
         let result = provider.export_spec(&params, "csv");
         assert!(matches!(result, Err(ProviderError::UnsupportedFormat(_))));
@@ -2408,7 +3169,7 @@ mod tests {
         let params = ConnectionParams {
             host: "localhost".into(),
             port: 5432,
-            env: vec![],
+            env: vec![("POSTGRES_PASSWORD".to_string(), "secret".to_string())],
         };
         let spec = provider
             .import_spec(&params, "sql", "demo-small-en-20170815.sql")
@@ -2423,7 +3184,7 @@ mod tests {
         let params = ConnectionParams {
             host: "172.17.0.2".into(),
             port: 5432,
-            env: vec![],
+            env: vec![("POSTGRES_PASSWORD".to_string(), "secret".to_string())],
         };
         let result = provider.import_spec(&params, "unknown", "file.sql");
         assert!(matches!(result, Err(ProviderError::UnsupportedFormat(_))));
@@ -2435,7 +3196,7 @@ mod tests {
         let params = ConnectionParams {
             host: "172.17.0.2".into(),
             port: 5432,
-            env: vec![],
+            env: vec![("POSTGRES_PASSWORD".to_string(), "secret".to_string())],
         };
         let spec = provider.export_spec(&params, "sql").unwrap();
         assert_eq!(spec.definition.image, provider.definition().image);
@@ -2474,7 +3235,8 @@ mod tests {
         // pushdown/batching knobs: use_remote_estimate + fetch_size).
         assert!(sql.contains(
             "OPTIONS (host 'rds.example.com', port '5432', dbname 'shop',\n           \
-             use_remote_estimate 'true', fetch_size '10000')"
+             use_remote_estimate 'true', fetch_size '10000',\n           \
+             options '-c search_path=pg_catalog,pg_temp')"
         ));
         assert!(sql.contains("OPTIONS (user 'reader', password 'p@ss')"));
         // Requested schemas become an array literal driving the per-schema import.
@@ -2778,88 +3540,574 @@ mod tests {
     }
 
     #[test]
-    fn public_grant_matrix_is_per_verb_and_withholds_delete_on_clone_source() {
-        // The copy-on-read planner hook does bookkeeping writes on what the caller
-        // experiences as a plain SELECT, so a non-superuser tenant needs them. The
-        // grants are per VERB, not per table, and that is load-bearing:
-        // `gfs.clone_source` is referenced by eight ON DELETE CASCADE foreign keys,
-        // so granting DELETE there lets a tenant empty `drift_state` and
-        // `source_table_baseline` -- tables the change deliberately leaves
-        // read-only. Measured both ways with a row present beforehand.
-        let grants: Vec<&str> = GFS_SCHEMA_SQL
-            .lines()
-            .map(str::trim)
-            .filter(|l| l.starts_with("GRANT ") && l.contains("TO PUBLIC"))
+    fn gfs_definer_owns_every_security_definer_and_trigger_function() {
+        let statements: Vec<String> = GFS_SCHEMA_SQL
+            .split("CREATE FUNCTION ")
+            .skip(1)
+            .map(|chunk| chunk.split("$$").next().unwrap_or_default().to_string())
             .collect();
         assert!(
-            !grants.is_empty(),
-            "no PUBLIC grants found -- has schema.sql moved? a silently empty \
-             matrix is exactly the failure this test exists to catch"
+            !statements.is_empty(),
+            "no CREATE FUNCTION found -- has schema.sql moved?"
         );
-        let all = grants.join("\n");
-
-        // The hook's own writes must be granted...
-        for (verbs, table) in [
-            ("UPDATE", "gfs.clone_stats"),
-            ("DELETE", "gfs.cached"),
-            ("INSERT, DELETE", "gfs.copy_queue"),
-            ("INSERT, UPDATE", "gfs.cached_predicate"),
-            ("INSERT, UPDATE", "gfs.copy_watermark"),
-        ] {
+        let privileged: Vec<String> = statements
+            .iter()
+            .filter(|header| {
+                header.contains("SECURITY DEFINER") || header.contains("RETURNS trigger")
+            })
+            .map(|header| {
+                header
+                    .split('(')
+                    .next()
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string()
+            })
+            .collect();
+        assert!(
+            privileged.iter().any(|name| name == "gfs.note_tombstone"),
+            "the tombstone trigger must be found: {privileged:?}"
+        );
+        for name in &privileged {
+            let reassigned = GFS_SCHEMA_SQL.lines().map(str::trim).any(|line| {
+                line.starts_with(&format!("ALTER FUNCTION {name}("))
+                    && line.ends_with("OWNER TO gfs_definer;")
+            });
             assert!(
-                all.lines().any(|l| l.contains(verbs) && l.contains(table)),
-                "missing `GRANT {verbs} ON {table} TO PUBLIC`; without it a \
-                 non-superuser read through the planner hook fails.\n{all}"
+                reassigned,
+                "{name} is SECURITY DEFINER or a trigger and must be owned by gfs_definer, never by the superuser that created the extension"
             );
         }
+    }
 
-        for (verb, table) in [
-            ("UPDATE", "gfs.clone_source"),
-            ("INSERT", "gfs.cached"),
-            ("INSERT", "gfs.tombstone"),
-        ] {
+    #[test]
+    fn tombstone_trigger_reads_only_the_key_columns() {
+        let body = GFS_SCHEMA_SQL
+            .split("CREATE FUNCTION gfs.note_tombstone()")
+            .nth(1)
+            .and_then(|rest| rest.split("END $$;").next())
+            .expect("gfs.note_tombstone must be defined in schema.sql");
+        assert!(
+            !body.contains("to_jsonb(OLD)"),
+            "converting the whole deleted row runs every column's cast or output function:\n{body}"
+        );
+        assert!(
+            body.contains("indisprimary"),
+            "the key columns come from the primary key:\n{body}"
+        );
+    }
+
+    fn function_headers<'a>(sql: &'a str, marker: &str) -> Vec<(String, &'a str)> {
+        sql.split(marker)
+            .skip(1)
+            .map(|chunk| {
+                let name = chunk
+                    .split('(')
+                    .next()
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string();
+                let header = chunk.split(" AS $").next().unwrap_or_default();
+                (name, header)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn every_gfs_and_gfs_sync_function_pins_search_path() {
+        let headers: Vec<(String, &str)> = function_headers(GFS_SCHEMA_SQL, "CREATE FUNCTION gfs.")
+            .into_iter()
+            .chain(function_headers(
+                CLONE_BOOTSTRAP_TMPL,
+                "CREATE OR REPLACE FUNCTION gfs_sync.",
+            ))
+            .collect();
+        assert!(
+            headers.len() >= 43,
+            "expected every gfs and gfs_sync function, found {}",
+            headers.len()
+        );
+        for (name, header) in headers {
             assert!(
-                !all.lines().any(|l| {
-                    let Some((granted, rest)) = l.split_once(" ON ") else {
-                        return false;
-                    };
-                    let tables = rest.trim_end_matches(" TO PUBLIC;");
-                    granted.contains(verb) && tables.split(", ").any(|t| t.trim() == table)
-                }),
-                "`{verb}` on {table} goes through a SECURITY DEFINER function; \
-                 granting it to PUBLIC lets a reader forge coverage.\n{all}"
+                header.contains("SET search_path = pg_catalog, pg_temp"),
+                "{name} must resolve names only in pg_catalog and pg_temp; a function without the pin runs a planted public shadow"
             );
         }
+    }
 
-        // ...and the cascade must stay shut.
-        for line in all.lines() {
-            if line.contains("gfs.clone_source") {
-                assert!(
-                    !line.contains("DELETE") && !line.contains("ALL"),
-                    "DELETE on gfs.clone_source cascades through eight FKs and \
-                     empties drift_state and source_table_baseline: {line}"
-                );
+    #[test]
+    fn dblink_is_called_schema_qualified_and_installed_in_gfs_ext() {
+        for (file, sql) in [
+            ("schema.sql", GFS_SCHEMA_SQL),
+            ("clone_bootstrap.sql", CLONE_BOOTSTRAP_TMPL),
+        ] {
+            for (offset, _) in sql.match_indices("dblink") {
+                let before = &sql[..offset];
+                let after = &sql[offset + "dblink".len()..];
+                let is_call = after.starts_with('(')
+                    || after.split('(').next().is_some_and(|rest| {
+                        rest.starts_with('_') && !rest.contains(char::is_whitespace)
+                    });
+                if is_call && !before.ends_with('_') {
+                    assert!(
+                        before.ends_with("gfs_ext."),
+                        "{file}: unqualified dblink call at byte {offset}; under the pinned path it resolves nowhere, and on public it can be shadowed"
+                    );
+                }
             }
         }
+        for ext in ["postgres_fdw", "dblink"] {
+            assert!(
+                CLONE_BOOTSTRAP_TMPL.contains(&format!(
+                    "CREATE EXTENSION IF NOT EXISTS {ext} SCHEMA gfs_ext;"
+                )),
+                "{ext} must be installed in gfs_ext"
+            );
+        }
         assert!(
-            !all.contains("GRANT ALL"),
-            "a blanket GRANT ALL defeats the per-verb narrowing:\n{all}"
+            CLONE_BOOTSTRAP_TMPL.contains("CREATE EXTENSION IF NOT EXISTS %I SCHEMA %I"),
+            "mirrored extensions must name their schema: under the pinned path the default target is pg_catalog"
         );
+        assert!(
+            CLONE_BOOTSTRAP_TMPL.contains("options '-c search_path=pg_catalog,pg_temp'"),
+            "the source session must deparse types under the same path as the clone"
+        );
+    }
 
-        // Read access the hook needs in order to plan at all.
+    fn public_grants() -> Vec<&'static str> {
+        GFS_SCHEMA_SQL
+            .lines()
+            .map(str::trim)
+            .filter(|line| line.starts_with("GRANT ") && line.contains("TO PUBLIC"))
+            .collect()
+    }
+
+    #[test]
+    fn public_reads_the_gfs_catalog_but_writes_no_gfs_table() {
+        let grants = public_grants();
         assert!(
-            all.contains("GRANT USAGE ON SCHEMA gfs TO PUBLIC"),
-            "USAGE on schema gfs is required before any of the above matters"
+            grants.contains(&"GRANT USAGE ON SCHEMA gfs TO PUBLIC;"),
+            "the planner hook reads the catalog for every reader: {grants:?}"
         );
-        for t in [
+        for table in [
             "gfs.clone_source",
             "gfs.drift_state",
             "gfs.source_table_baseline",
         ] {
             assert!(
-                all.lines()
-                    .any(|l| l.starts_with("GRANT SELECT") && l.contains(t)),
-                "missing SELECT on {t}"
+                grants
+                    .iter()
+                    .any(|line| line.starts_with("GRANT SELECT ON ") && line.contains(table)),
+                "missing SELECT on {table}: {grants:?}"
+            );
+        }
+        for line in &grants {
+            let verbs = line.split(" ON ").next().unwrap_or_default();
+            for verb in ["INSERT", "UPDATE", "DELETE", "TRUNCATE", "ALL"] {
+                assert!(
+                    !verbs.contains(verb),
+                    "a reader that writes gfs tables can enqueue superuser upkeep or forge coverage: {line}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn bookkeeping_functions_are_owned_by_gfs_definer_and_refuse_upkeep_kinds() {
+        for function in [
+            "gfs.bump_federate(regclass)",
+            "gfs.record_fetch(regclass, bigint)",
+            "gfs.enqueue_copy(regclass, text, bigint, bigint)",
+            "gfs.enqueue_partial(regclass, text)",
+            "gfs.note_pred_seen(regclass, text)",
+            "gfs.note_pred_result(regclass, text, boolean)",
+        ] {
+            assert!(
+                GFS_SCHEMA_SQL
+                    .contains(&format!("ALTER FUNCTION {function} OWNER TO gfs_definer;")),
+                "{function} writes on behalf of a reader and must run as gfs_definer"
+            );
+        }
+        assert!(
+            GFS_SCHEMA_SQL
+                .contains("REVOKE EXECUTE ON FUNCTION gfs.note_copy(regclass) FROM PUBLIC;"),
+            "note_copy probes the source and must not be callable by a reader"
+        );
+        assert!(
+            !GFS_SCHEMA_SQL
+                .contains("ALTER FUNCTION gfs.note_copy(regclass) OWNER TO gfs_definer;"),
+            "note_copy uses the source server, which gfs_definer must not reach"
+        );
+        let revoke = GFS_SCHEMA_SQL
+            .split("REVOKE EXECUTE ON FUNCTION gfs.bump_federate(regclass)")
+            .nth(1)
+            .and_then(|rest| rest.split(';').next())
+            .map(|rest| format!("gfs.bump_federate(regclass){rest}"))
+            .expect("the bookkeeping functions must be revoked from PUBLIC");
+        assert!(revoke.trim_end().ends_with("FROM PUBLIC"), "{revoke}");
+        for function in [
+            "gfs.bump_federate(regclass)",
+            "gfs.record_fetch(regclass, bigint)",
+            "gfs.enqueue_copy(regclass, text, bigint, bigint)",
+            "gfs.enqueue_partial(regclass, text)",
+            "gfs.note_pred_seen(regclass, text)",
+            "gfs.note_pred_result(regclass, text, boolean)",
+        ] {
+            assert!(
+                revoke.contains(function),
+                "{function} must not be callable by a reader, who could forge coverage or enqueue upkeep: {revoke}"
+            );
+        }
+        let enqueue = GFS_SCHEMA_SQL
+            .split("CREATE FUNCTION gfs.enqueue_copy(")
+            .nth(1)
+            .and_then(|rest| rest.split("END $$;").next())
+            .expect("gfs.enqueue_copy must be defined");
+        assert!(
+            enqueue.contains("IF p_kind NOT IN ('whole', 'time', 'resync', 'driftcheck') THEN"),
+            "a query may only enqueue the kinds the router enqueues; schemafix alters the table:\n{enqueue}"
+        );
+    }
+
+    const GFS_CATALOG_RS: &str = include_str!("../../../extensions/gfs/src/catalog.rs");
+    const GFS_HYDRATE_RS: &str = include_str!("../../../extensions/gfs/src/hydrate.rs");
+
+    fn function_body<'a>(sql: &'a str, header: &str) -> &'a str {
+        let rest = sql
+            .split(header)
+            .nth(1)
+            .unwrap_or_else(|| panic!("{header} must be defined"));
+        ["\n$fn$", "END $$", "\n$$;"]
+            .iter()
+            .filter_map(|end| rest.find(end))
+            .min()
+            .map_or(rest, |end| &rest[..end])
+    }
+
+    #[test]
+    fn every_foreign_import_hands_the_shadow_schema_to_gfs_shadow() {
+        assert!(
+            GFS_SCHEMA_SQL.contains("CREATE ROLE gfs_shadow NOLOGIN NOSUPERUSER NOINHERIT"),
+            "gfs_shadow must be created by the extension"
+        );
+        assert!(
+            GFS_SCHEMA_SQL.contains(
+                "REVOKE EXECUTE ON FUNCTION gfs.hand_shadow_to_gfs_shadow(text) FROM PUBLIC;"
+            ),
+            "a reader must not reassign shadow objects"
+        );
+        let mut imports = 0;
+        for (file, sql) in [
+            ("schema.sql", GFS_SCHEMA_SQL),
+            ("clone_bootstrap.sql", CLONE_BOOTSTRAP_TMPL),
+        ] {
+            for (offset, _) in sql.match_indices("EXECUTE format('IMPORT FOREIGN SCHEMA") {
+                imports += 1;
+                let rest = &sql[offset..];
+                let body_end = ["\n$fn$", "END $$", "\n$$;"]
+                    .iter()
+                    .filter_map(|end| rest.find(end))
+                    .min()
+                    .unwrap_or(rest.len());
+                assert!(
+                    rest[..body_end].contains("gfs.hand_shadow_to_gfs_shadow("),
+                    "{file}: a foreign import at byte {offset} leaves its shadow objects owned by the superuser"
+                );
+            }
+        }
+        assert_eq!(
+            imports, 3,
+            "import_schema, adopt_source_tables and repair_schema"
+        );
+    }
+
+    #[test]
+    fn superuser_functions_read_customer_rows_only_as_the_table_owner() {
+        for direct in [
+            "EXECUTE format('SELECT count(*) FROM %s', src)",
+            "EXECUTE format('SELECT count(*) FROM %s', source_ref)",
+            "EXECUTE format('INSERT INTO %s (%s) %sSELECT",
+        ] {
+            assert!(
+                !GFS_SCHEMA_SQL.contains(direct),
+                "`{direct}` reads customer rows as the superuser"
+            );
+        }
+        for (header, helper) in [
+            (
+                "CREATE FUNCTION gfs.verify_source_rows(",
+                "gfs.count_as_table_owner(",
+            ),
+            (
+                "CREATE FUNCTION gfs.register_clone(",
+                "gfs.count_as_table_owner(",
+            ),
+            ("CREATE FUNCTION gfs.warm(", "gfs.exec_as_table_owner("),
+        ] {
+            assert!(
+                function_body(GFS_SCHEMA_SQL, header).contains(helper),
+                "{header} must read through {helper}"
+            );
+        }
+        let calibrate = function_body(GFS_SCHEMA_SQL, "CREATE FUNCTION gfs.calibrate(");
+        assert!(
+            !calibrate.contains("EXECUTE format("),
+            "calibrate probes the source rows; every probe goes through the owner:\n{calibrate}"
+        );
+        assert!(
+            GFS_SCHEMA_SQL.contains(
+                "REVOKE EXECUTE ON FUNCTION gfs.count_as_table_owner(oid, regclass) FROM PUBLIC;"
+            ),
+            "a reader must not count as the table owner"
+        );
+    }
+
+    #[test]
+    fn mirror_extensions_creates_only_trusted_contrib_extensions() {
+        let mirror = function_body(
+            CLONE_BOOTSTRAP_TMPL,
+            "CREATE OR REPLACE FUNCTION gfs_sync.mirror_extensions(",
+        );
+        let list = mirror
+            .split("WHERE r.extname IN (")
+            .nth(1)
+            .and_then(|rest| rest.split(')').next())
+            .expect("mirror_extensions must filter on a literal list");
+        for allowed in ["'pg_trgm'", "'citext'", "'hstore'", "'uuid-ossp'"] {
+            assert!(list.contains(allowed), "{allowed} is trusted: {list}");
+        }
+        for refused in [
+            "dblink",
+            "postgres_fdw",
+            "file_fdw",
+            "pageinspect",
+            "adminpack",
+            "plpython3u",
+            "plperlu",
+        ] {
+            assert!(
+                !list.contains(&format!("'{refused}'")),
+                "{refused} needs a superuser to be safe and must not be mirrored: {list}"
+            );
+        }
+    }
+
+    #[test]
+    fn gfs_definer_cannot_reach_the_source_server() {
+        for (file, sql) in [
+            ("schema.sql", GFS_SCHEMA_SQL),
+            ("clone_bootstrap.sql", CLONE_BOOTSTRAP_TMPL),
+        ] {
+            assert!(
+                !sql.lines()
+                    .any(|line| line.contains("FOREIGN SERVER") && line.contains("gfs_definer")),
+                "{file}: an owner cast runs as gfs_definer and must not reach dblink (round-6 T-A)"
+            );
+        }
+    }
+
+    #[test]
+    fn the_extension_owner_context_runs_statements_only_on_gfs_relations() {
+        let mut statements = 0;
+        for (file, source) in [
+            ("catalog.rs", GFS_CATALOG_RS),
+            ("hydrate.rs", GFS_HYDRATE_RS),
+        ] {
+            for marker in [
+                "execute_as_extension_owner(&format!(",
+                "crate::identity::as_extension_owner,",
+            ] {
+                for (offset, _) in source.match_indices(marker) {
+                    let literal = source[offset..]
+                        .split('"')
+                        .nth(1)
+                        .unwrap_or_default()
+                        .trim_start();
+                    statements += 1;
+                    assert!(
+                        [
+                            "UPDATE gfs.",
+                            "INSERT INTO gfs.",
+                            "DELETE FROM gfs.",
+                            "SELECT gfs."
+                        ]
+                        .iter()
+                        .any(|prefix| literal.starts_with(prefix)),
+                        "{file}: the superuser context must touch only gfs relations: {literal}"
+                    );
+                }
+            }
+        }
+        assert!(
+            statements >= 6,
+            "found only {statements} extension-owner statements"
+        );
+    }
+
+    const GFS_WORKER_RS: &str = include_str!("../../../extensions/gfs/src/worker.rs");
+    const GFS_PUSHDOWN_RS: &str = include_str!("../../../extensions/gfs/src/pushdown.rs");
+
+    #[test]
+    fn predicates_are_never_dollar_quoted_or_quoted_by_hand() {
+        for (file, source) in [
+            ("hydrate.rs", GFS_HYDRATE_RS),
+            ("catalog.rs", GFS_CATALOG_RS),
+            ("worker.rs", GFS_WORKER_RS),
+            ("pushdown.rs", GFS_PUSHDOWN_RS),
+        ] {
+            assert!(
+                !source.contains("$gfsq$"),
+                "{file}: a literal containing the dollar tag closes the quote and runs as SQL"
+            );
+        }
+        for (file, source) in [
+            ("catalog.rs", GFS_CATALOG_RS),
+            ("pushdown.rs", GFS_PUSHDOWN_RS),
+        ] {
+            assert!(
+                !source.contains("replace('\\'', \"''\")"),
+                "{file}: hand quoting breaks under standard_conforming_strings = off; pass a parameter"
+            );
+            assert!(
+                !source.contains("deparse_expression"),
+                "{file}: a deparsed predicate is SQL text; store typed terms"
+            );
+        }
+        assert!(
+            GFS_WORKER_RS.contains("crate::predicate::render(relid, &pred)"),
+            "the worker must rebuild the claimed predicate from its terms"
+        );
+    }
+
+    #[test]
+    fn queued_predicates_are_checked_as_typed_terms_at_enqueue() {
+        for header in [
+            "CREATE FUNCTION gfs.enqueue_partial(",
+            "CREATE FUNCTION gfs.note_pred_seen(",
+        ] {
+            let body = GFS_SCHEMA_SQL
+                .split(header)
+                .nth(1)
+                .and_then(|rest| rest.split("\n$$;").next())
+                .unwrap_or_else(|| panic!("{header} must be defined"));
+            assert!(
+                body.contains("SELECT gfs.check_predicate(p_relid::oid, p_pred);"),
+                "{header} must refuse a predicate that is not typed terms"
+            );
+        }
+        assert!(
+            GFS_SCHEMA_SQL
+                .contains("REVOKE EXECUTE ON FUNCTION gfs.check_predicate(oid, text) FROM PUBLIC;")
+                && GFS_SCHEMA_SQL.contains(
+                    "GRANT EXECUTE ON FUNCTION gfs.check_predicate(oid, text) TO gfs_definer;"
+                ),
+            "check_predicate is called by the gfs_definer functions only"
+        );
+        assert!(
+            GFS_SCHEMA_SQL
+                .contains("COMMENT ON COLUMN gfs.cached_predicate.pred IS 'Typed predicate terms"),
+            "the stored predicate is documented as terms, never SQL"
+        );
+    }
+
+    const GFS_UPGRADE_SQL: &str = include_str!("../../../extensions/gfs/src/sql/upgrade_0_5_4.sql");
+
+    fn statement_blocks<'a>(sql: &'a str, marker: &str, tag: &str) -> Vec<&'a str> {
+        sql.match_indices(marker)
+            .filter(|(offset, _)| *offset == 0 || sql[..*offset].ends_with('\n'))
+            .map(|(offset, _)| {
+                let rest = &sql[offset..];
+                let dollar = rest.find(tag);
+                let c_body = rest.find("AS 'MODULE_PATHNAME'");
+                let end = match (dollar, c_body) {
+                    (_, Some(c)) if dollar.is_none_or(|d| c < d) => {
+                        rest[c..].find(';').map(|e| c + e + 1)
+                    }
+                    (Some(d), _) => rest[d + tag.len()..]
+                        .find(tag)
+                        .map(|close| d + tag.len() + close)
+                        .and_then(|close| rest[close..].find(';').map(|e| close + e + 1)),
+                    _ => None,
+                };
+                &rest[..end.unwrap_or(rest.len())]
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_upgrade_names_the_library_because_it_runs_outside_create_extension() {
+        assert!(
+            !GFS_UPGRADE_SQL.contains("MODULE_PATHNAME"),
+            "MODULE_PATHNAME is substituted only inside an extension script"
+        );
+        assert!(GFS_UPGRADE_SQL.contains("AS '$libdir/gfs'"));
+    }
+
+    #[test]
+    fn the_upgrade_carries_every_current_gfs_and_gfs_sync_function() {
+        let functions = statement_blocks(GFS_SCHEMA_SQL, "CREATE FUNCTION gfs.", "$$");
+        assert!(
+            functions.len() >= 40,
+            "found only {} gfs functions",
+            functions.len()
+        );
+        for block in functions {
+            let replaced = block
+                .replacen("CREATE FUNCTION", "CREATE OR REPLACE FUNCTION", 1)
+                .replace("AS 'MODULE_PATHNAME'", "AS '$libdir/gfs'");
+            assert!(
+                GFS_UPGRADE_SQL.contains(&replaced),
+                "upgrade_0_5_4.sql is stale for {}; run crates/extensions/gfs/gen_upgrade_sql.py",
+                block.lines().next().unwrap_or_default()
+            );
+        }
+        for block in statement_blocks(
+            CLONE_BOOTSTRAP_TMPL,
+            "CREATE OR REPLACE FUNCTION gfs_sync.",
+            "$fn$",
+        ) {
+            assert!(
+                GFS_UPGRADE_SQL.contains(block),
+                "upgrade_0_5_4.sql is stale for {}; run crates/extensions/gfs/gen_upgrade_sql.py",
+                block.lines().next().unwrap_or_default()
+            );
+        }
+        for step in [
+            "REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON ALL TABLES IN SCHEMA gfs FROM PUBLIC;",
+            "EXECUTE pg_catalog.format('ALTER EXTENSION %I SET SCHEMA gfs_ext', ext);",
+            "PERFORM gfs.hand_shadow_to_gfs_shadow(shadow);",
+            "DELETE FROM gfs.cached_predicate WHERE pred NOT LIKE '{%';",
+        ] {
+            assert!(
+                GFS_UPGRADE_SQL.contains(step),
+                "the upgrade must run `{step}`"
+            );
+        }
+    }
+
+    #[test]
+    fn upkeep_alters_and_truncates_customer_tables_only_as_their_owner() {
+        assert!(
+            GFS_SCHEMA_SQL.contains(
+                "REVOKE EXECUTE ON FUNCTION gfs.exec_as_table_owner(oid, text) FROM PUBLIC;"
+            ),
+            "a reader must not run statements as the table owner"
+        );
+        for function in ["gfs.resync_table(", "gfs.repair_schema(", "gfs.freeze_run("] {
+            let body = GFS_SCHEMA_SQL
+                .split(&format!("CREATE FUNCTION {function}"))
+                .nth(1)
+                .and_then(|rest| rest.split("\n$$;").next())
+                .unwrap_or_else(|| panic!("{function} must be defined"));
+            for direct in ["EXECUTE format('TRUNCATE", "EXECUTE format('ALTER TABLE"] {
+                assert!(
+                    !body.contains(direct),
+                    "{function} runs {direct} as the superuser; an owner trigger, default or CHECK then runs as the superuser"
+                );
+            }
+            assert!(
+                body.contains("gfs.exec_as_table_owner("),
+                "{function} must go through gfs.exec_as_table_owner"
             );
         }
     }
@@ -3125,6 +4373,10 @@ mod tests {
             &cn,
             "-e",
             "POSTGRES_PASSWORD=x",
+            "-e",
+            "POSTGRES_USER=postgres",
+            "-e",
+            "POSTGRES_DB=postgres",
             "postgres:17",
         ]);
         assert!(
@@ -3266,6 +4518,10 @@ mod tests {
             &cn,
             "-e",
             "POSTGRES_PASSWORD=postgres",
+            "-e",
+            "POSTGRES_USER=postgres",
+            "-e",
+            "POSTGRES_DB=postgres",
             "postgres:17",
         ]);
         assert!(
@@ -3312,19 +4568,15 @@ mod tests {
         );
 
         // A management-pinned session reports its locked-down search_path.
-        let show_pinned = PostgresqlProvider::pin_mgmt_search_path(
-            provider
-                .query_in_instance_command("SHOW search_path;", None)
-                .unwrap(),
-        );
+        let show_pinned = provider
+            .management_sql_command("SHOW search_path;")
+            .unwrap();
         let show_pinned_out = exec_shell(&cn, &show_pinned);
 
         // Unqualified resolution of the planted object across both paths.
         let sel = "SELECT evil();";
         let customer = provider.query_in_instance_command(sel, None).unwrap();
-        let mgmt = PostgresqlProvider::pin_mgmt_search_path(
-            provider.query_in_instance_command(sel, None).unwrap(),
-        );
+        let mgmt = provider.management_sql_command(sel).unwrap();
         let customer_out = exec_shell(&cn, &customer);
         let mgmt_out = exec_shell(&cn, &mgmt);
 
