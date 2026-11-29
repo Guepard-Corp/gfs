@@ -27,7 +27,7 @@
 //! Module map:
 //!   • [`route`]    — classify each base scan, decide local / hydrate / federate
 //!   • [`keyrange`] — extract [lo,hi] range-key bounds + const/operator decoding
-//!   • [`pushdown`] — deparse a scan's pushable restriction into a remote WHERE
+//!   • [`pushdown`] — a scan's pushable restriction as typed predicate terms ([`predicate`])
 //!   • [`federate`] — swap clone RTEs to their foreign tables (postgres_fdw pushdown)
 //!   • [`catalog`]  — SPI catalog lookups / mutators + the prod-protection throttle
 //!   • [`hydrate`]  — the hydration engine (single-statement + parallel dblink fan)
@@ -49,6 +49,7 @@ mod hydrate;
 mod identity;
 mod keyrange;
 mod model;
+mod predicate;
 mod pushdown;
 mod route;
 mod worker;

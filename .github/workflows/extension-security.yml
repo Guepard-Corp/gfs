@@ -1,0 +1,62 @@
+name: Extension security regression
+
+on:
+  pull_request:
+    paths:
+      - "crates/extensions/gfs/**"
+      - "crates/adapters/db-providers/src/clone_bootstrap.sql"
+      - ".github/workflows/extension-security.yml"
+  push:
+    branches: [main]
+    paths:
+      - "crates/extensions/gfs/**"
+      - "crates/adapters/db-providers/src/clone_bootstrap.sql"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: extension-security-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  regression:
+    name: PostgreSQL ${{ matrix.pg }}
+    environment: ${{ github.event_name == 'pull_request' && 'pr-validation' || '' }}
+    runs-on: ${{ fromJSON(vars.RUNNER_AMD64 || '"ubuntu-24.04"') }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        pg: [16, 17, 18]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check the upgrade migration is generated from the current sources
+        run: python3 crates/extensions/gfs/gen_upgrade_sql.py --check
+
+      - name: Build the extension image
+        run: docker build --build-arg PG_MAJOR=${{ matrix.pg }} -t gfs-postgres:ci-${{ matrix.pg }} crates/extensions/gfs
+
+      - name: Build the v0.5.3 image the upgrade starts from
+        run: |
+          git worktree add /tmp/gfs-v0.5.3 v0.5.3
+          docker build --build-arg PG_MAJOR=${{ matrix.pg }} -t gfs-postgres:v0.5.3-${{ matrix.pg }} /tmp/gfs-v0.5.3/crates/extensions/gfs
+
+      - name: Run the security regression scripts
+        env:
+          GFS_IMAGE: gfs-postgres:ci-${{ matrix.pg }}
+          SRC_IMAGE: postgres:${{ matrix.pg }}
+          OLD_IMAGE: gfs-postgres:v0.5.3-${{ matrix.pg }}
+        run: |
+          status=0
+          for script in definer_privilege hydrate_privilege search_path upkeep_owner shadow_owner typed_predicate upgrade; do
+            echo "::group::${script}_test.sh"
+            crates/extensions/gfs/${script}_test.sh || status=1
+            echo "::endgroup::"
+          done
+          exit $status

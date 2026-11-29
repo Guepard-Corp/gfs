@@ -24,6 +24,14 @@ use gfs_domain::ports::compute::{
     InstanceConnectionInfo, InstanceId, InstanceState, InstanceStatus, LogEntry, LogStream,
     LogsOptions, Result, RuntimeDescriptor, StartOptions,
 };
+use gfs_domain::utils::pg_hba::{
+    LOCAL_LOGIN_RULES, REMOTE_LOGIN_RULE, SEALED_HBA_DIR, SEALED_HBA_FILE, SEALED_HBA_PATH,
+    hba_file_content,
+};
+use gfs_domain::utils::pgpass::{
+    MANAGEMENT_PGPASS_DIR, MANAGEMENT_PGPASS_FILE, MANAGEMENT_PGPASS_PATH, PGPASSFILE_ENV,
+    POSTGRES_PASSWORD_ENV, pgpass_line,
+};
 use tracing::instrument;
 
 use crate::error::{classify, classify_with_mount_path};
@@ -53,6 +61,36 @@ fn tar_link_target_is_safe(target: &Path) -> bool {
                 std::path::Component::Normal(_) | std::path::Component::CurDir
             )
         })
+}
+
+const RUN_AS_ENV: &str = "GFS_RUN_AS";
+const RUN_AS_IMAGE_LABEL: &str = "run.guepard.gfs.run_as";
+const ROOT_USER: &str = "0:0";
+
+#[derive(Debug, PartialEq, Eq)]
+struct ContainerIdentity {
+    start_user: Option<String>,
+    run_as: Option<String>,
+}
+
+fn container_identity(user: Option<String>, image_drops_to_run_as: bool) -> ContainerIdentity {
+    match user {
+        Some(run_as) if image_drops_to_run_as && !is_root_user(&run_as) => ContainerIdentity {
+            start_user: Some(ROOT_USER.to_string()),
+            run_as: Some(run_as),
+        },
+        start_user => ContainerIdentity {
+            start_user,
+            run_as: None,
+        },
+    }
+}
+
+fn run_as_from_env(env: &[String]) -> Option<String> {
+    env.iter()
+        .find_map(|entry| entry.strip_prefix(RUN_AS_ENV)?.strip_prefix('='))
+        .filter(|run_as| !run_as.is_empty())
+        .map(str::to_string)
 }
 
 /// Host path string suitable for Docker bind mounts. Verbatim Windows paths
@@ -159,6 +197,112 @@ fn container_user(
 fn is_root_user(user: &str) -> bool {
     let uid = user.split(':').next().unwrap_or(user).trim();
     uid == "0" || uid.eq_ignore_ascii_case("root")
+}
+
+const INSTANCE_RUN_DIR: &str = "gfs-run";
+const PGPASS_HOST_DIR: &str = "pg";
+const HBA_HOST_DIR: &str = "hba";
+
+fn is_postgres_image(image: &str) -> bool {
+    image.to_ascii_lowercase().contains("postgres")
+}
+
+fn management_password(env: &[gfs_domain::ports::compute::EnvVar]) -> Option<&str> {
+    env.iter()
+        .find(|var| var.name == POSTGRES_PASSWORD_ENV)
+        .and_then(|var| var.default.as_deref())
+}
+
+fn instance_run_dir(host_data_dir: Option<&Path>) -> Result<PathBuf> {
+    let host_data_dir = host_data_dir.ok_or_else(|| {
+        ComputeError::Internal(
+            "a PostgreSQL database needs a host data directory: its management password file \
+             is kept beside it"
+                .to_string(),
+        )
+    })?;
+    let data_dir = resolve_host_bind_path(host_data_dir)?;
+    data_dir
+        .parent()
+        .map(|workspace| workspace.join(INSTANCE_RUN_DIR))
+        .ok_or_else(|| {
+            ComputeError::Internal(
+                "the host data directory has no parent to hold the management password file"
+                    .to_string(),
+            )
+        })
+}
+
+fn is_host_data_mount(mount: &bollard::models::MountPoint) -> bool {
+    let is_engine_volume = mount.typ == Some(bollard::models::MountPointTypeEnum::VOLUME);
+    let holds_run_files = mount.source.as_deref().is_some_and(|source| {
+        Path::new(source)
+            .components()
+            .any(|part| part.as_os_str() == INSTANCE_RUN_DIR)
+    });
+    !is_engine_volume && !holds_run_files
+}
+
+fn create_private_dir(dir: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+fn replace_owner_read_only_file(path: &Path, content: &[u8]) -> std::io::Result<()> {
+    let staging = path.with_extension("staging");
+    match std::fs::remove_file(&staging) {
+        Ok(()) => {}
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o400);
+    }
+    let mut file = options.open(&staging)?;
+    file.write_all(content)?;
+    file.sync_all()?;
+    std::fs::rename(&staging, path)
+}
+
+fn write_management_password_file(run_dir: &Path, password: Option<&str>) -> Result<PathBuf> {
+    let password_dir = run_dir.join(PGPASS_HOST_DIR);
+    create_private_dir(&password_dir).map_err(ComputeError::Io)?;
+    let line = password.and_then(pgpass_line).unwrap_or_default();
+    replace_owner_read_only_file(&password_dir.join(MANAGEMENT_PGPASS_FILE), line.as_bytes())
+        .map_err(ComputeError::Io)?;
+    Ok(password_dir)
+}
+
+fn make_readable_by_the_server_user(path: &Path, mode: u32) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))?;
+    }
+    #[cfg(not(unix))]
+    let _ = (path, mode);
+    Ok(())
+}
+
+fn write_sealed_hba_file(run_dir: &Path) -> Result<PathBuf> {
+    let hba_dir = run_dir.join(HBA_HOST_DIR);
+    let hba_file = hba_dir.join(SEALED_HBA_FILE);
+    let rules = [&LOCAL_LOGIN_RULES[..], &[REMOTE_LOGIN_RULE]].concat();
+    std::fs::create_dir_all(&hba_dir)
+        .and_then(|()| make_readable_by_the_server_user(&hba_dir, 0o755))
+        .and_then(|()| std::fs::write(&hba_file, hba_file_content(&rules)))
+        .and_then(|()| make_readable_by_the_server_user(&hba_file, 0o644))
+        .map_err(ComputeError::Io)?;
+    Ok(hba_dir)
 }
 
 fn pgdata_redirect(
@@ -362,6 +506,18 @@ impl DockerCompute {
         }
     }
 
+    fn format_read_only_bind_spec(
+        is_podman: bool,
+        host_path: &str,
+        container_path: &str,
+    ) -> String {
+        if is_podman {
+            format!("{}:{}:ro,Z,U", host_path, container_path)
+        } else {
+            format!("{}:{}:ro", host_path, container_path)
+        }
+    }
+
     /// Whether this engine presents a host bind mount to the container as
     /// root-owned, so the database's unprivileged uid cannot `chmod` the mount
     /// root.
@@ -503,6 +659,7 @@ impl DockerCompute {
             .as_deref()
             .unwrap_or_default()
             .iter()
+            .filter(|m| is_host_data_mount(m))
             .find_map(|m| match (m.source.as_deref(), m.destination.as_deref()) {
                 (Some(source), Some(destination)) if !source.is_empty() => {
                     Some((source.to_owned(), destination.to_owned()))
@@ -514,7 +671,7 @@ impl DockerCompute {
         };
 
         let inside = self
-            .run_exec_command(id, &format!("ls -A {destination} | wc -l"), None)
+            .run_exec_command(id, &format!("ls -A {destination} | wc -l"), None, None)
             .await
             .ok()
             .and_then(|out| out.stdout.trim().parse::<usize>().ok())
@@ -661,7 +818,7 @@ impl Compute for DockerCompute {
         let has_bind = definition.host_data_dir.is_some();
         let container_data_dir = definition.data_dir.to_string_lossy().into_owned();
 
-        let env: Vec<String> = definition
+        let mut env: Vec<String> = definition
             .env
             .iter()
             .map(|e| {
@@ -696,6 +853,7 @@ impl Compute for DockerCompute {
             port_bindings.insert(key, Some(vec![binding]));
         }
 
+        let mut args = definition.args.clone();
         let mut binds = Vec::new();
         if let Some(ref host_data) = definition.host_data_dir {
             let host_path = host_path_for_docker_bind(&resolve_host_bind_path(host_data)?);
@@ -705,6 +863,25 @@ impl Compute for DockerCompute {
                 &container_data_dir,
             ));
         }
+        if is_postgres_image(&definition.image) {
+            let run_dir = instance_run_dir(definition.host_data_dir.as_deref())?;
+            let password_dir =
+                write_management_password_file(&run_dir, management_password(&definition.env))?;
+            binds.push(Self::format_read_only_bind_spec(
+                is_podman,
+                &host_path_for_docker_bind(&password_dir),
+                MANAGEMENT_PGPASS_DIR,
+            ));
+            env.push(format!("{PGPASSFILE_ENV}={MANAGEMENT_PGPASS_PATH}"));
+            let hba_dir = write_sealed_hba_file(&run_dir)?;
+            binds.push(Self::format_bind_spec(
+                is_podman,
+                &host_path_for_docker_bind(&hba_dir),
+                SEALED_HBA_DIR,
+            ));
+            args.push("-c".to_string());
+            args.push(format!("hba_file={SEALED_HBA_PATH}"));
+        }
 
         let host_config = bollard::service::HostConfig {
             binds: if binds.is_empty() { None } else { Some(binds) },
@@ -712,6 +889,20 @@ impl Compute for DockerCompute {
             extra_hosts: Some(vec![HOST_ALIAS.to_string()]),
             ..Default::default()
         };
+
+        let identity = container_identity(
+            container_user(root_owned_bind_root, has_bind, definition.user.as_deref()),
+            self.image_drops_to_run_as(&definition.image).await,
+        );
+        let env: Vec<String> = env
+            .into_iter()
+            .chain(
+                identity
+                    .run_as
+                    .iter()
+                    .map(|run_as| format!("{RUN_AS_ENV}={run_as}")),
+            )
+            .collect();
 
         let config = bollard::models::ContainerCreateBody {
             image: Some(definition.image.clone()),
@@ -724,12 +915,8 @@ impl Compute for DockerCompute {
                     .collect(),
             ),
             host_config: Some(host_config),
-            user: container_user(root_owned_bind_root, has_bind, definition.user.as_deref()),
-            cmd: if definition.args.is_empty() {
-                None
-            } else {
-                Some(definition.args.clone())
-            },
+            user: identity.start_user,
+            cmd: if args.is_empty() { None } else { Some(args) },
             labels: if definition.labels.is_empty() {
                 None
             } else {
@@ -893,7 +1080,7 @@ impl Compute for DockerCompute {
             if cmd.trim().is_empty() {
                 continue;
             }
-            let out = self.run_exec_command(id, cmd, Some("0:0")).await?;
+            let out = self.run_exec_command(id, cmd, Some("0:0"), None).await?;
             if out.exit_code != 0 {
                 return Err(ComputeError::Internal(format!(
                     "prepare_for_snapshot command failed (exit {}): {}\nstderr: {}",
@@ -911,7 +1098,9 @@ impl Compute for DockerCompute {
             // on the host. Ensure they are host-readable before filesystem snapshot.
             let escaped = data_mount.replace('\'', "'\"'\"'");
             let chmod_cmd = format!("chmod -R a+rX '{}'", escaped);
-            let out = self.run_exec_command(id, &chmod_cmd, Some("0:0")).await?;
+            let out = self
+                .run_exec_command(id, &chmod_cmd, Some("0:0"), None)
+                .await?;
             if out.exit_code != 0 {
                 return Err(ComputeError::Internal(format!(
                     "prepare_for_snapshot chmod failed (exit {}): {}\nstderr: {}",
@@ -940,7 +1129,18 @@ impl Compute for DockerCompute {
     }
 
     async fn exec(&self, id: &InstanceId, command: &str, user: Option<&str>) -> Result<ExecOutput> {
-        self.run_exec_command(id, command, user).await
+        self.run_exec_command(id, command, user, None).await
+    }
+
+    #[instrument(skip(self, command, stdin))]
+    async fn exec_with_stdin(
+        &self,
+        id: &InstanceId,
+        command: &str,
+        stdin: &[u8],
+        user: Option<&str>,
+    ) -> Result<ExecOutput> {
+        self.run_exec_command(id, command, user, Some(stdin)).await
     }
 
     #[instrument(skip(self))]
@@ -1656,11 +1856,27 @@ impl Compute for DockerCompute {
 // ---------------------------------------------------------------------------
 
 impl DockerCompute {
+    async fn image_drops_to_run_as(&self, image: &str) -> bool {
+        self.docker
+            .inspect_image(image)
+            .await
+            .ok()
+            .and_then(|inspected| inspected.config)
+            .and_then(|config| config.labels)
+            .is_some_and(|labels| labels.contains_key(RUN_AS_IMAGE_LABEL))
+    }
+
+    async fn run_as_user(&self, id: &InstanceId) -> Option<String> {
+        let inspected = self.docker.inspect_container(&id.0, None).await.ok()?;
+        run_as_from_env(&inspected.config?.env?)
+    }
+
     async fn run_exec_command(
         &self,
         id: &InstanceId,
         cmd: &str,
         user: Option<&str>,
+        stdin: Option<&[u8]>,
     ) -> Result<ExecOutput> {
         // Per-stream capture ceiling. Sized to hold large schema-extraction output
         // (metadata JSON + `pg_dump` DDL for big databases, run via `exec` during
@@ -1669,11 +1885,16 @@ impl DockerCompute {
         // buffered unbounded.
         const MAX_CAPTURE_BYTES: usize = 64 * 1024 * 1024;
 
+        let user = match user {
+            Some(explicit) => Some(explicit.to_string()),
+            None => self.run_as_user(id).await,
+        };
         let opts = bollard::exec::CreateExecOptions {
             cmd: Some(vec!["sh".into(), "-c".into(), cmd.to_string()]),
+            attach_stdin: Some(stdin.is_some()),
             attach_stdout: Some(true),
             attach_stderr: Some(true),
-            user: user.map(|u| u.to_string()),
+            user,
             ..Default::default()
         };
         let exec = self
@@ -1692,7 +1913,12 @@ impl DockerCompute {
             .await
             .map_err(|e| classify(&id.0, e))?
         {
-            bollard::exec::StartExecResults::Attached { output, .. } => {
+            bollard::exec::StartExecResults::Attached { output, mut input } => {
+                if let Some(bytes) = stdin {
+                    use tokio::io::AsyncWriteExt;
+                    input.write_all(bytes).await.map_err(ComputeError::Io)?;
+                    input.shutdown().await.map_err(ComputeError::Io)?;
+                }
                 let mut output = output;
                 while let Some(item) = output.next().await {
                     let f = item.map_err(|e| classify(&id.0, e))?;
@@ -1821,6 +2047,60 @@ mod tar_safety_tests {
     fn parent_dir_component_is_unsafe() {
         assert!(!tar_link_target_is_safe(Path::new("../escape")));
         assert!(!tar_link_target_is_safe(Path::new("a/../../b")));
+    }
+}
+
+#[cfg(test)]
+mod container_identity_tests {
+    use super::{ContainerIdentity, container_identity, run_as_from_env};
+
+    #[test]
+    fn an_unprivileged_user_starts_as_root_and_is_handed_over_when_the_image_drops_to_it() {
+        assert_eq!(
+            container_identity(Some("501:20".to_string()), true),
+            ContainerIdentity {
+                start_user: Some("0:0".to_string()),
+                run_as: Some("501:20".to_string()),
+            }
+        );
+    }
+
+    #[test]
+    fn the_user_is_kept_when_the_image_does_not_drop_to_it() {
+        assert_eq!(
+            container_identity(Some("501:20".to_string()), false),
+            ContainerIdentity {
+                start_user: Some("501:20".to_string()),
+                run_as: None,
+            }
+        );
+    }
+
+    #[test]
+    fn root_and_the_image_default_user_are_kept() {
+        for user in [Some("0:0".to_string()), Some("root".to_string()), None] {
+            assert_eq!(
+                container_identity(user.clone(), true),
+                ContainerIdentity {
+                    start_user: user,
+                    run_as: None,
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn run_as_is_read_from_the_container_environment() {
+        let env = |entries: &[&str]| entries.iter().map(|e| e.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            run_as_from_env(&env(&["PGDATA=/data", "GFS_RUN_AS=501:20"])),
+            Some("501:20".to_string())
+        );
+        assert_eq!(run_as_from_env(&env(&["GFS_RUN_AS="])), None);
+        assert_eq!(
+            run_as_from_env(&env(&["GFS_RUN_AS_OTHER=1", "PGDATA=/data"])),
+            None
+        );
     }
 }
 
@@ -2101,5 +2381,203 @@ mod host_path_tests {
         let formatted = DockerCompute::format_connection_error(&err);
         assert!(formatted.contains("Original error"));
         assert!(formatted.contains("connection refused"));
+    }
+}
+
+#[cfg(test)]
+mod management_password_file_tests {
+    use std::path::Path;
+
+    use gfs_domain::ports::compute::{ComputeError, EnvVar};
+
+    use super::{
+        DockerCompute, instance_run_dir, is_host_data_mount, is_postgres_image,
+        management_password, write_management_password_file, write_sealed_hba_file,
+    };
+
+    fn env_var(name: &str, value: Option<&str>) -> EnvVar {
+        EnvVar {
+            name: name.to_string(),
+            default: value.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn the_run_directory_sits_beside_the_data_directory_not_inside_it() {
+        let workspace = tempfile::tempdir().unwrap();
+        let data_dir = workspace.path().join("data");
+        std::fs::create_dir(&data_dir).unwrap();
+
+        let run_dir = instance_run_dir(Some(&data_dir)).unwrap();
+
+        assert_eq!(
+            run_dir,
+            workspace.path().canonicalize().unwrap().join("gfs-run")
+        );
+        assert!(!run_dir.starts_with(data_dir.canonicalize().unwrap()));
+    }
+
+    #[test]
+    fn a_postgres_database_without_a_host_data_directory_is_refused() {
+        let error = instance_run_dir(None).unwrap_err();
+
+        assert!(matches!(error, ComputeError::Internal(_)));
+    }
+
+    #[test]
+    fn the_password_file_holds_the_escaped_password() {
+        let run_dir = tempfile::tempdir().unwrap();
+
+        let password_dir = write_management_password_file(run_dir.path(), Some(r"a:b\c")).unwrap();
+
+        assert_eq!(password_dir, run_dir.path().join("pg"));
+        assert_eq!(
+            std::fs::read_to_string(password_dir.join("pgpass")).unwrap(),
+            "*:*:*:*:a\\:b\\\\c\n"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_password_file_is_readable_by_its_owner_only() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let run_dir = tempfile::tempdir().unwrap();
+
+        let password_dir = write_management_password_file(run_dir.path(), Some("pw")).unwrap();
+
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&password_dir.join("pgpass")), 0o400);
+        assert_eq!(mode(&password_dir), 0o700);
+    }
+
+    #[test]
+    fn a_new_password_replaces_the_read_only_file() {
+        let run_dir = tempfile::tempdir().unwrap();
+        write_management_password_file(run_dir.path(), Some("first")).unwrap();
+
+        let password_dir = write_management_password_file(run_dir.path(), Some("second")).unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(password_dir.join("pgpass")).unwrap(),
+            "*:*:*:*:second\n"
+        );
+        assert_eq!(std::fs::read_dir(&password_dir).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn a_database_without_a_password_gets_an_empty_file() {
+        let run_dir = tempfile::tempdir().unwrap();
+
+        let password_dir = write_management_password_file(run_dir.path(), None).unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(password_dir.join("pgpass")).unwrap(),
+            ""
+        );
+    }
+
+    #[test]
+    fn the_sealed_hba_file_asks_every_login_for_a_scram_password() {
+        let run_dir = tempfile::tempdir().unwrap();
+
+        let hba_dir = write_sealed_hba_file(run_dir.path()).unwrap();
+
+        assert_eq!(hba_dir, run_dir.path().join("hba"));
+        let rendered = std::fs::read_to_string(hba_dir.join("pg_hba.conf")).unwrap();
+        assert_eq!(
+            rendered,
+            "local all all scram-sha-256\n\
+             host all all 127.0.0.1/32 scram-sha-256\n\
+             host all all ::1/128 scram-sha-256\n\
+             host all all all scram-sha-256\n"
+        );
+        assert!(!rendered.contains("trust"));
+    }
+
+    #[test]
+    fn a_new_container_starts_from_the_sealed_rules_again() {
+        let run_dir = tempfile::tempdir().unwrap();
+        let hba_dir = write_sealed_hba_file(run_dir.path()).unwrap();
+        std::fs::write(hba_dir.join("pg_hba.conf"), "host all all all trust\n").unwrap();
+
+        write_sealed_hba_file(run_dir.path()).unwrap();
+
+        let rendered = std::fs::read_to_string(hba_dir.join("pg_hba.conf")).unwrap();
+        assert!(!rendered.contains("trust"));
+        assert_eq!(rendered.lines().count(), 4);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_sealed_hba_file_is_readable_by_the_server_user() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let run_dir = tempfile::tempdir().unwrap();
+
+        let hba_dir = write_sealed_hba_file(run_dir.path()).unwrap();
+
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&hba_dir), 0o755);
+        assert_eq!(mode(&hba_dir.join("pg_hba.conf")), 0o644);
+    }
+
+    #[test]
+    fn the_management_password_is_the_postgres_password_of_the_definition() {
+        let env = [
+            env_var("POSTGRES_USER", Some("gfs_super")),
+            env_var("POSTGRES_PASSWORD", Some("pw")),
+        ];
+
+        assert_eq!(management_password(&env), Some("pw"));
+        assert_eq!(management_password(&env[..1]), None);
+    }
+
+    #[test]
+    fn only_postgres_images_get_the_password_file() {
+        assert!(is_postgres_image("gfs-postgres:17"));
+        assert!(is_postgres_image("ghcr.io/guepard/GFS-Postgres:16"));
+        assert!(!is_postgres_image("mysql:8"));
+        assert!(!is_postgres_image("clickhouse/clickhouse-server:24"));
+    }
+
+    #[test]
+    fn the_shared_mount_check_looks_at_the_data_bind_only() {
+        let mount = |typ, source: &str| bollard::models::MountPoint {
+            typ: Some(typ),
+            source: Some(source.to_string()),
+            ..Default::default()
+        };
+        let bind = bollard::models::MountPointTypeEnum::BIND;
+        let volume = bollard::models::MountPointTypeEnum::VOLUME;
+
+        assert!(is_host_data_mount(&mount(
+            bind,
+            "/repo/.gfs/workspaces/main/0/data"
+        )));
+        assert!(!is_host_data_mount(&mount(
+            bind,
+            "/repo/.gfs/workspaces/main/0/gfs-run/pg"
+        )));
+        assert!(!is_host_data_mount(&mount(
+            bind,
+            "/repo/.gfs/workspaces/main/0/gfs-run/hba"
+        )));
+        assert!(!is_host_data_mount(&mount(
+            volume,
+            "/var/lib/docker/volumes/abc/_data"
+        )));
+    }
+
+    #[test]
+    fn the_password_directory_is_bound_read_only() {
+        assert_eq!(
+            DockerCompute::format_read_only_bind_spec(false, "/host/pg", "/run/guepard/pg"),
+            "/host/pg:/run/guepard/pg:ro"
+        );
+        assert_eq!(
+            DockerCompute::format_read_only_bind_spec(true, "/host/pg", "/run/guepard/pg"),
+            "/host/pg:/run/guepard/pg:ro,Z,U"
+        );
     }
 }

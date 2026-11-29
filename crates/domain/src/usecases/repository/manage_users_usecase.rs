@@ -16,7 +16,7 @@ use crate::model::db_user::{
     RevokeSpec, RoleInfo, RolePreset, RoleSpec,
 };
 use crate::ports::compute::{Compute, ExecOutput, InstanceId};
-use crate::ports::database_provider::{DatabaseProvider, DatabaseProviderRegistry};
+use crate::ports::database_provider::{DatabaseProvider, DatabaseProviderRegistry, StdinCommand};
 
 #[derive(Debug, Error)]
 pub enum ManageUsersError {
@@ -116,6 +116,22 @@ impl<R: DatabaseProviderRegistry> ManageUsersUseCase<R> {
             .map_err(|e| ManageUsersError::Compute(e.to_string()))
     }
 
+    async fn run_with_stdin(
+        &self,
+        container: &str,
+        command: &StdinCommand,
+    ) -> Result<ExecOutput, ManageUsersError> {
+        self.compute
+            .exec_with_stdin(
+                &InstanceId(container.to_string()),
+                &command.command,
+                command.stdin.as_bytes(),
+                None,
+            )
+            .await
+            .map_err(|e| ManageUsersError::Compute(e.to_string()))
+    }
+
     /// Create a login role (optionally with a preset).
     pub async fn create_role(&self, path: &Path, spec: &RoleSpec) -> Result<(), ManageUsersError> {
         require_password(&spec.password)?;
@@ -124,7 +140,7 @@ impl<R: DatabaseProviderRegistry> ManageUsersUseCase<R> {
         let command = provider
             .create_role_command(spec)
             .map_err(map_provider_err)?;
-        expect_success(self.run(&container, &command).await?)
+        expect_success(self.run_with_stdin(&container, &command).await?)
     }
 
     /// Set / rotate a role's password.
@@ -140,7 +156,7 @@ impl<R: DatabaseProviderRegistry> ManageUsersUseCase<R> {
         let command = provider
             .alter_password_command(username, password)
             .map_err(map_provider_err)?;
-        expect_success(self.run(&container, &command).await?)?;
+        expect_success(self.run_with_stdin(&container, &command).await?)?;
         // Immediate revocation: kill any session still authenticated with the OLD
         // password so a rotation takes effect at once, not only when that session
         // disconnects. Best-effort — a terminate failure must not fail the rotation,
@@ -174,7 +190,7 @@ impl<R: DatabaseProviderRegistry> ManageUsersUseCase<R> {
         let command = provider
             .alter_password_command(owner, password)
             .map_err(map_provider_err)?;
-        expect_success(self.run(&container, &command).await?)
+        expect_success(self.run_with_stdin(&container, &command).await?)
     }
 
     /// Drop a role.
@@ -268,7 +284,7 @@ impl<R: DatabaseProviderRegistry> ManageUsersUseCase<R> {
         let command = provider
             .quarantine_role_command(username, new_password)
             .map_err(map_provider_err)?;
-        expect_success(self.run(&container, &command).await?)
+        expect_success(self.run_with_stdin(&container, &command).await?)
     }
 
     /// Apply a role preset to an existing role.
@@ -305,7 +321,7 @@ impl<R: DatabaseProviderRegistry> ManageUsersUseCase<R> {
         let command = provider
             .bootstrap_deploy_env_command(spec)
             .map_err(map_provider_err)?;
-        expect_success(self.run(&container, &command).await?)
+        expect_success(self.run_with_stdin(&container, &command).await?)
     }
 
     /// List login roles (never a password).
@@ -628,6 +644,7 @@ mod tests {
     #[derive(Default)]
     struct MockCompute {
         last_command: Mutex<Option<String>>,
+        last_stdin: Mutex<Option<String>>,
         stdout: String,
         stderr: String,
         exit_code: i32,
@@ -724,6 +741,16 @@ mod tests {
                 stderr: self.stderr.clone(),
             })
         }
+        async fn exec_with_stdin(
+            &self,
+            id: &InstanceId,
+            command: &str,
+            stdin: &[u8],
+            user: Option<&str>,
+        ) -> CResult<ExecOutput> {
+            *self.last_stdin.lock().unwrap() = Some(String::from_utf8_lossy(stdin).into_owned());
+            self.exec(id, command, user).await
+        }
     }
 
     fn running(id: &InstanceId) -> InstanceStatus {
@@ -786,17 +813,23 @@ mod tests {
         fn create_role_command(
             &self,
             spec: &RoleSpec,
-        ) -> std::result::Result<String, ProviderError> {
+        ) -> std::result::Result<StdinCommand, ProviderError> {
             self.guard()?;
-            Ok(format!("MOCK-CREATE:{}", spec.username))
+            Ok(StdinCommand {
+                command: format!("MOCK-CREATE:{}", spec.username),
+                stdin: format!("MOCK-SECRET:{}", spec.password),
+            })
         }
         fn alter_password_command(
             &self,
             username: &str,
-            _: &str,
-        ) -> std::result::Result<String, ProviderError> {
+            password: &str,
+        ) -> std::result::Result<StdinCommand, ProviderError> {
             self.guard()?;
-            Ok(format!("MOCK-ALTER:{username}"))
+            Ok(StdinCommand {
+                command: format!("MOCK-ALTER:{username}"),
+                stdin: format!("MOCK-SECRET:{password}"),
+            })
         }
         fn drop_role_command(
             &self,
@@ -826,9 +859,12 @@ mod tests {
         fn bootstrap_deploy_env_command(
             &self,
             spec: &DeployEnvSpec,
-        ) -> std::result::Result<String, ProviderError> {
+        ) -> std::result::Result<StdinCommand, ProviderError> {
             self.guard()?;
-            Ok(format!("MOCK-DEPLOYENV:{}:{}", spec.owner, spec.group))
+            Ok(StdinCommand {
+                command: format!("MOCK-DEPLOYENV:{}:{}", spec.owner, spec.group),
+                stdin: format!("MOCK-SECRET:{}", spec.owner_password),
+            })
         }
 
         fn grant_command(&self, spec: &GrantSpec) -> std::result::Result<String, ProviderError> {
@@ -952,6 +988,11 @@ mod tests {
             compute.last_command.lock().unwrap().clone(),
             Some("MOCK-CREATE:alice".into())
         );
+        assert_eq!(
+            compute.last_stdin.lock().unwrap().clone(),
+            Some("MOCK-SECRET:pw".into()),
+            "the password travels on stdin, never in the command"
+        );
     }
 
     fn deploy_env_spec(owner_password: &str) -> DeployEnvSpec {
@@ -973,6 +1014,10 @@ mod tests {
         assert_eq!(
             compute.last_command.lock().unwrap().clone(),
             Some("MOCK-DEPLOYENV:app_owner:developers".into())
+        );
+        assert_eq!(
+            compute.last_stdin.lock().unwrap().clone(),
+            Some("MOCK-SECRET:pw".into())
         );
     }
 

@@ -94,13 +94,18 @@ impl<R: DatabaseProviderRegistry> ExecuteQueryUseCase<R> {
             .map_err(|e| ExecuteQueryError::Unsupported(e.to_string()))?;
 
         let command = container
-            .query_in_instance_command(sql, database)
+            .query_in_instance_stdin_command(sql, database)
             .map_err(|e| ExecuteQueryError::Unsupported(e.to_string()))?;
 
         let instance_id = InstanceId(container_name);
         let output = self
             .compute
-            .exec(&instance_id, &command, None)
+            .exec_with_stdin(
+                &instance_id,
+                &command.command,
+                command.stdin.as_bytes(),
+                None,
+            )
             .await
             .map_err(|e| ExecuteQueryError::Compute(e.to_string()))?;
 
@@ -141,13 +146,14 @@ mod tests {
     use crate::ports::database_provider::{
         ConnectionParams, ContainerProvider, DatabaseProvider, DatabaseProviderRegistry,
         InMemoryDatabaseProviderRegistry, ProviderError, Result as RegistryResult, SIGTERM,
-        SupportedFeature,
+        StdinCommand, SupportedFeature,
     };
     use tempfile::TempDir;
 
     #[derive(Default)]
     struct QueryMockCompute {
         last_command: Mutex<Option<String>>,
+        last_stdin: Mutex<Option<String>>,
         stdout: String,
         exit_code: i32,
         stderr: String,
@@ -297,6 +303,16 @@ mod tests {
                 stderr: self.stderr.clone(),
             })
         }
+        async fn exec_with_stdin(
+            &self,
+            id: &InstanceId,
+            command: &str,
+            stdin: &[u8],
+            user: Option<&str>,
+        ) -> crate::ports::compute::Result<ExecOutput> {
+            *self.last_stdin.lock().unwrap() = Some(String::from_utf8_lossy(stdin).into_owned());
+            self.exec(id, command, user).await
+        }
     }
 
     struct MockQueryProvider;
@@ -361,15 +377,19 @@ mod tests {
         fn prepare_for_snapshot(&self, _: &ConnectionParams) -> RegistryResult<Vec<String>> {
             Ok(vec![])
         }
-        fn query_in_instance_command(
+        fn query_in_instance_stdin_command(
             &self,
             sql: &str,
             database: Option<&str>,
-        ) -> std::result::Result<String, ProviderError> {
-            match database {
-                Some(db) => Ok(format!("mock-exec-query[{db}]: {sql}")),
-                None => Ok(format!("mock-exec-query: {sql}")),
-            }
+        ) -> std::result::Result<StdinCommand, ProviderError> {
+            let command = match database {
+                Some(db) => format!("mock-exec-query[{db}]"),
+                None => "mock-exec-query".to_string(),
+            };
+            Ok(StdinCommand {
+                command,
+                stdin: sql.to_string(),
+            })
         }
     }
 
@@ -419,8 +439,12 @@ mod tests {
         assert!(out.stdout.contains("(1 row)"));
 
         let cmd = compute.last_command.lock().unwrap().clone().unwrap();
-        assert!(cmd.contains("mock-exec-query: SELECT 1"));
-        assert!(!cmd.contains("Command::new"));
+        assert_eq!(cmd, "mock-exec-query");
+        assert_eq!(
+            compute.last_stdin.lock().unwrap().clone().as_deref(),
+            Some("SELECT 1"),
+            "the caller's SQL travels on stdin, never in the command"
+        );
     }
 
     #[tokio::test]

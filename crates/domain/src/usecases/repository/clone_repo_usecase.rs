@@ -93,7 +93,7 @@ pub struct CloneRepoUseCase<R: DatabaseProviderRegistry> {
 /// The pid recorded is the WORKER's (`$!`), not the wrapping shell's. Recording
 /// `$$` named the shell that merely waits, so killing it reported the bootstrap
 /// gone while the real work carried on writing DDL.
-fn bootstrap_launch_script(dir: &str, body: &str) -> String {
+fn bootstrap_launch_script(dir: &str) -> String {
     let script = format!("{dir}/bootstrap.sh");
     let status = format!("{dir}/status");
     let log = format!("{dir}/bootstrap.log");
@@ -102,12 +102,11 @@ fn bootstrap_launch_script(dir: &str, body: &str) -> String {
         "mkdir -p {dir}\n\
          rm -f {status}\n\
          umask 077\n\
-         printf '%s' {b} > {script}\n\
+         cat > {script}\n\
          setsid sh -c 'sh {script} > {log} 2>&1 & echo $! > {pid}; wait $!; \
 rc=$?; rm -f {script}; echo $rc > {status}' \
            >/dev/null 2>&1 </dev/null &\n\
-         exit 0",
-        b = crate::utils::shell::shell_single_quote(body),
+         exit 0"
     )
 }
 
@@ -279,8 +278,11 @@ impl<R: DatabaseProviderRegistry> CloneRepoUseCase<R> {
         // string -- so it reports RUNNING forever and the "gone" branch never fires.
         let pid = format!("{dir}/pid");
 
-        let launch = bootstrap_launch_script(dir, &spec.command);
-        let launched = self.compute.exec(&instance_id, &launch, None).await?;
+        let launch = bootstrap_launch_script(dir);
+        let launched = self
+            .compute
+            .exec_with_stdin(&instance_id, &launch, spec.command.as_bytes(), None)
+            .await?;
         if launched.exit_code != 0 {
             return Err(CloneRepoError::TaskFailed {
                 exit_code: launched.exit_code,
@@ -435,14 +437,14 @@ mod tests {
     /// themselves. Behaviour is covered end-to-end on a cluster.
     /// Calls the SAME builder production uses. It previously kept its own copy of
     /// the format string, so it pinned the copy rather than the launcher.
-    fn launcher_for(dir: &str, body: &str) -> String {
-        super::bootstrap_launch_script(dir, body)
+    fn launcher_for(dir: &str) -> String {
+        super::bootstrap_launch_script(dir)
     }
 
     #[test]
     fn the_bootstrap_is_launched_detached_so_it_outlives_the_connection() {
         let dir = "/var/lib/postgresql/data/.gfs_bootstrap";
-        let cmd = launcher_for(dir, "echo hi");
+        let cmd = launcher_for(dir);
         // `setsid` is the whole point: without it the work dies with the exec
         // stream. Measured on a live cluster -- killing the daemon while the
         // bootstrap ran on the stream left it reaped part-way, with foreign tables
@@ -503,20 +505,15 @@ mod tests {
     }
 
     #[test]
-    fn a_body_with_quotes_survives_being_shipped_into_the_pod() {
-        // The bootstrap SQL is full of single quotes; the launcher embeds it in a
-        // single-quoted shell word, so the escaping has to hold or the script that
-        // lands in the pod is not the one we built.
-        let body = "psql -c 'SELECT ''a'' FROM t' && echo done";
-        let cmd = launcher_for("/d", body);
-        let quoted = crate::utils::shell::shell_single_quote(body);
+    fn the_bootstrap_body_arrives_on_stdin_never_in_the_launch_command() {
+        let cmd = launcher_for("/d");
         assert!(
-            cmd.contains(&quoted),
-            "body must be shell-quoted verbatim: {cmd}"
+            cmd.contains("cat > /d/bootstrap.sh"),
+            "the script carrying the source password must be written from stdin: {cmd}"
         );
         assert!(
-            !cmd.contains("SELECT ''a'' FROM t &&"),
-            "must not leak unquoted: {cmd}"
+            !cmd.contains("printf"),
+            "the body must not be embedded in the exec arguments, which the cluster audit records: {cmd}"
         );
     }
 }

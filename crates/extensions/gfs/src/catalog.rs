@@ -78,23 +78,23 @@ pub(crate) unsafe fn gfs_lookup_clone(relid: pg_sys::Oid) -> Option<CloneInfo> {
         "SELECT (SELECT pg_catalog.format('%I.%I', n.nspname, c.relname) FROM pg_catalog.pg_class c \
                   JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE c.oid = s.relid), \
                 s.source_ref, \
-                COALESCE((SELECT string_agg(quote_ident(attname), ', ' ORDER BY attnum) \
-                            FROM pg_attribute WHERE attrelid = s.relid AND attnum > 0 \
+                COALESCE((SELECT pg_catalog.string_agg(pg_catalog.quote_ident(attname), ', ' ORDER BY attnum) \
+                            FROM pg_catalog.pg_attribute WHERE attrelid = s.relid AND attnum > 0 \
                               AND NOT attisdropped AND attgenerated = ''), ''), \
                 s.chunk_kind, s.whole_cached::int::text, s.key_col, \
-                COALESCE((SELECT attnum FROM pg_attribute WHERE attrelid = s.relid \
+                COALESCE((SELECT attnum FROM pg_catalog.pg_attribute WHERE attrelid = s.relid \
                             AND attname = s.key_col), 0)::text, \
                 s.source_rows::text, s.row_bytes::text, s.access_count::text, \
                 x.net::text, x.source::text, x.negligible::text, x.ceiling::text, x.horizon::text, \
                 s.partial_rows::text, s.no_partial::int::text, \
                 x.partial_max_frac::text, x.promote_frac::text, x.max_partial_preds::text, \
-                COALESCE((SELECT t.typname FROM pg_attribute a JOIN pg_type t ON t.oid = a.atttypid \
+                COALESCE((SELECT t.typname FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_type t ON t.oid = a.atttypid \
                             WHERE a.attrelid = s.relid AND a.attname = s.key_col), ''), \
                 COALESCE((SELECT d.drifted FROM gfs.drift_state d WHERE d.relid = s.relid), false)::int::text, \
                 COALESCE((SELECT d.schema_drifted FROM gfs.drift_state d WHERE d.relid = s.relid), false)::int::text, \
                 COALESCE((SELECT m.frozen FROM gfs.clone_mode m LIMIT 1), false)::int::text \
            FROM gfs.clone_source s, gfs.cost x \
-          WHERE s.relid::oid = {} AND to_regclass(s.source_ref) IS NOT NULL",
+          WHERE s.relid::oid = {} AND pg_catalog.to_regclass(s.source_ref) IS NOT NULL",
         u32::from(relid)
     ))
     .unwrap();
@@ -356,49 +356,27 @@ pub(crate) unsafe fn gfs_is_covered(relid: pg_sys::Oid, lo: i64, hi: i64) -> boo
 /// copy is pending in the background (federate meanwhile); (false,false,false) ->
 /// a "seen once" second-chance marker (the next identical touch may partial-hydrate).
 pub(crate) unsafe fn gfs_pred_state(relid: pg_sys::Oid, pred: &str) -> Option<(bool, bool, bool)> {
-    if pg_sys::SPI_connect() != pg_sys::SPI_OK_CONNECT as i32 {
-        return None;
-    }
-    let q = CString::new(format!(
+    let pred = text_arg(pred)?;
+    let row = select_first_with_args(
         "SELECT complete::int::text, overflowed::int::text, queued::int::text \
-           FROM gfs.cached_predicate WHERE relid::oid = {} AND pred = '{}'",
-        u32::from(relid),
-        pred.replace('\'', "''")
-    ))
-    .unwrap();
-    let mut out = None;
-    if pg_sys::SPI_execute(q.as_ptr(), true, 1) == pg_sys::SPI_OK_SELECT as i32
-        && pg_sys::SPI_processed == 1
-    {
-        let tt = pg_sys::SPI_tuptable;
-        let row = *(*tt).vals;
-        let td = (*tt).tupdesc;
-        let c = spi_text(pg_sys::SPI_getvalue(row, td, 1)).as_deref() == Some("1");
-        let o = spi_text(pg_sys::SPI_getvalue(row, td, 2)).as_deref() == Some("1");
-        let q_ = spi_text(pg_sys::SPI_getvalue(row, td, 3)).as_deref() == Some("1");
-        out = Some((c, o, q_));
-    }
-    pg_sys::SPI_finish();
-    out
+           FROM gfs.cached_predicate WHERE relid = $1::pg_catalog.regclass AND pred = $2",
+        &[oid_arg(relid), pred.arg()],
+    )?;
+    let flag = |i: usize| row.get(i).and_then(|v| v.as_deref()) == Some("1");
+    Some((flag(0), flag(1), flag(2)))
 }
 
 /// Mark a (seen) predicate as QUEUED for an asynchronous partial copy. Idempotent:
 /// re-enqueueing a queued predicate is a no-op. The background worker will perform
 /// the capped, self-validating hydration and flip it to complete/overflowed.
 pub(crate) unsafe fn gfs_enqueue_partial(relid: pg_sys::Oid, pred: &str) {
-    if pg_sys::SPI_connect() != pg_sys::SPI_OK_CONNECT as i32 {
+    let Some(pred) = text_arg(pred) else {
         return;
-    }
-    let q = CString::new(format!(
-        "INSERT INTO gfs.cached_predicate(relid, pred, queued) VALUES ({}::oid::regclass, '{}', true) \
-         ON CONFLICT (relid, pred) DO UPDATE SET queued = true \
-           WHERE NOT gfs.cached_predicate.complete AND NOT gfs.cached_predicate.overflowed",
-        u32::from(relid),
-        pred.replace('\'', "''")
-    ))
-    .unwrap();
-    pg_sys::SPI_execute(q.as_ptr(), false, 0);
-    pg_sys::SPI_finish();
+    };
+    execute_with_args(
+        "SELECT gfs.enqueue_partial($1::pg_catalog.regclass, $2)",
+        &[oid_arg(relid), pred.arg()],
+    );
 }
 
 /// Pick ONE pending async partial copy for the background worker. A plain snapshot
@@ -441,18 +419,14 @@ pub(crate) unsafe fn gfs_claim_copy() -> Option<(pg_sys::Oid, String)> {
 /// Clear the queued flag for a predicate after its async copy has run (the copy
 /// itself set complete or overflowed). Runs in the worker's job transaction.
 pub(crate) unsafe fn gfs_clear_queued(relid: pg_sys::Oid, pred: &str) {
-    if pg_sys::SPI_connect() != pg_sys::SPI_OK_CONNECT as i32 {
+    let Some(pred) = text_arg(pred) else {
         return;
-    }
-    let q = CString::new(format!(
+    };
+    run_with_args(
         "UPDATE gfs.cached_predicate SET queued = false \
-           WHERE relid::oid = {} AND pred = '{}'",
-        u32::from(relid),
-        pred.replace('\'', "''")
-    ))
-    .unwrap();
-    pg_sys::SPI_execute(q.as_ptr(), false, 0);
-    pg_sys::SPI_finish();
+           WHERE relid = $1::pg_catalog.regclass AND pred = $2",
+        &[oid_arg(relid), pred.arg()],
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -465,20 +439,13 @@ pub(crate) unsafe fn gfs_clear_queued(relid: pg_sys::Oid, pred: &str) {
 /// Enqueue a typed async copy job. Idempotent on (relid, kind, lo, hi).
 #[allow(dead_code)]
 pub(crate) unsafe fn gfs_enqueue_copy(relid: pg_sys::Oid, kind: &str, lo: i64, hi: i64) {
-    if pg_sys::SPI_connect() != pg_sys::SPI_OK_CONNECT as i32 {
+    let Some(kind) = text_arg(kind) else {
         return;
-    }
-    let q = CString::new(format!(
-        "INSERT INTO gfs.copy_queue(relid, kind, lo, hi) \
-         VALUES ({}::oid::regclass, '{}', {}, {}) ON CONFLICT DO NOTHING",
-        u32::from(relid),
-        kind.replace('\'', "''"),
-        lo,
-        hi
-    ))
-    .unwrap();
-    pg_sys::SPI_execute(q.as_ptr(), false, 0);
-    pg_sys::SPI_finish();
+    };
+    execute_with_args(
+        "SELECT gfs.enqueue_copy($1::pg_catalog.regclass, $2, $3, $4)",
+        &[oid_arg(relid), kind.arg(), int8_arg(lo), int8_arg(hi)],
+    );
 }
 
 #[allow(dead_code)]
@@ -558,36 +525,26 @@ pub(crate) unsafe fn gfs_claim_copy_job() -> Option<(pg_sys::Oid, String, i64, i
 
 /// Remove a finished/aborted async copy job. Runs in the worker's job transaction.
 pub(crate) unsafe fn gfs_clear_copy_job(relid: pg_sys::Oid, kind: &str, lo: i64, hi: i64) {
-    if pg_sys::SPI_connect() != pg_sys::SPI_OK_CONNECT as i32 {
+    let Some(kind) = text_arg(kind) else {
         return;
-    }
-    let q = CString::new(format!(
-        "DELETE FROM gfs.copy_queue WHERE relid::oid = {} AND kind = '{}' AND lo = {} AND hi = {}",
-        u32::from(relid),
-        kind.replace('\'', "''"),
-        lo,
-        hi
-    ))
-    .unwrap();
-    pg_sys::SPI_execute(q.as_ptr(), false, 0);
-    pg_sys::SPI_finish();
+    };
+    run_with_args(
+        "DELETE FROM gfs.copy_queue \
+          WHERE relid = $1::pg_catalog.regclass AND kind = $2 AND lo = $3 AND hi = $4",
+        &[oid_arg(relid), kind.arg(), int8_arg(lo), int8_arg(hi)],
+    );
 }
 
 /// Record a predicate as SEEN (second-chance marker, complete=false) without
 /// contacting the source -- so its NEXT identical touch is eligible for partial.
 pub(crate) unsafe fn gfs_note_pred_seen(relid: pg_sys::Oid, pred: &str) {
-    if pg_sys::SPI_connect() != pg_sys::SPI_OK_CONNECT as i32 {
+    let Some(pred) = text_arg(pred) else {
         return;
-    }
-    let q = CString::new(format!(
-        "INSERT INTO gfs.cached_predicate(relid, pred) VALUES ({}::oid::regclass, '{}') \
-         ON CONFLICT DO NOTHING",
-        u32::from(relid),
-        pred.replace('\'', "''")
-    ))
-    .unwrap();
-    pg_sys::SPI_execute(q.as_ptr(), false, 0);
-    pg_sys::SPI_finish();
+    };
+    execute_with_args(
+        "SELECT gfs.note_pred_seen($1::pg_catalog.regclass, $2)",
+        &[oid_arg(relid), pred.arg()],
+    );
 }
 
 /// Count of fully-hydrated (complete) partial predicates for this table -- the
@@ -633,16 +590,148 @@ pub(crate) unsafe fn gfs_set_no_partial(relid: pg_sys::Oid) {
 /// can label it "federated" rather than "local" — it returned 0 hydrated rows but
 /// did contact the source).
 pub(crate) unsafe fn bump_federate(relid: pg_sys::Oid) {
+    execute_with_args(
+        "SELECT gfs.bump_federate($1::pg_catalog.regclass)",
+        &[oid_arg(relid)],
+    );
+}
+
+pub(crate) struct TextArg {
+    _source: CString,
+    datum: pg_sys::Datum,
+}
+
+impl TextArg {
+    pub(crate) fn arg(&self) -> (pg_sys::Oid, pg_sys::Datum) {
+        (pg_sys::TEXTOID, self.datum)
+    }
+}
+
+pub(crate) unsafe fn text_arg(value: &str) -> Option<TextArg> {
+    let source = CString::new(value).ok()?;
+    let datum = pg_sys::Datum::from(pg_sys::cstring_to_text(source.as_ptr()));
+    Some(TextArg {
+        _source: source,
+        datum,
+    })
+}
+
+pub(crate) fn oid_arg(oid: pg_sys::Oid) -> (pg_sys::Oid, pg_sys::Datum) {
+    (pg_sys::OIDOID, pg_sys::Datum::from(u32::from(oid)))
+}
+
+pub(crate) fn int8_arg(value: i64) -> (pg_sys::Oid, pg_sys::Datum) {
+    (pg_sys::INT8OID, pg_sys::Datum::from(value))
+}
+
+pub(crate) fn bool_arg(value: bool) -> (pg_sys::Oid, pg_sys::Datum) {
+    (pg_sys::BOOLOID, pg_sys::Datum::from(value))
+}
+
+pub(crate) unsafe fn execute_with_args(sql: &str, args: &[(pg_sys::Oid, pg_sys::Datum)]) {
+    execute_with_args_as(crate::identity::as_gfs_definer, sql, args);
+}
+
+unsafe fn execute_with_args_as(
+    enter: unsafe fn() -> Option<crate::identity::AsRole>,
+    sql: &str,
+    args: &[(pg_sys::Oid, pg_sys::Datum)],
+) {
+    let Ok(query) = CString::new(sql) else {
+        return;
+    };
     if pg_sys::SPI_connect() != pg_sys::SPI_OK_CONNECT as i32 {
         return;
     }
-    let q = CString::new(format!(
-        "UPDATE gfs.clone_stats SET federate_calls = federate_calls + 1 WHERE relid::oid = {}",
-        u32::from(relid)
-    ))
-    .unwrap();
-    pg_sys::SPI_execute(q.as_ptr(), false, 0);
+    let Some(as_role) = enter() else {
+        pg_sys::SPI_finish();
+        return;
+    };
+    let mut types: Vec<pg_sys::Oid> = args.iter().map(|(oid, _)| *oid).collect();
+    let mut values: Vec<pg_sys::Datum> = args.iter().map(|(_, datum)| *datum).collect();
+    pg_sys::SPI_execute_with_args(
+        query.as_ptr(),
+        args.len() as i32,
+        types.as_mut_ptr(),
+        values.as_mut_ptr(),
+        std::ptr::null(),
+        false,
+        0,
+    );
+    drop(as_role);
     pg_sys::SPI_finish();
+}
+
+unsafe fn run_with_args(sql: &str, args: &[(pg_sys::Oid, pg_sys::Datum)]) {
+    let Ok(query) = CString::new(sql) else {
+        return;
+    };
+    if pg_sys::SPI_connect() != pg_sys::SPI_OK_CONNECT as i32 {
+        return;
+    }
+    spi_with_args(&query, args, false, 0);
+    pg_sys::SPI_finish();
+}
+
+unsafe fn select_first_with_args(
+    sql: &str,
+    args: &[(pg_sys::Oid, pg_sys::Datum)],
+) -> Option<Vec<Option<String>>> {
+    let query = CString::new(sql).ok()?;
+    if pg_sys::SPI_connect() != pg_sys::SPI_OK_CONNECT as i32 {
+        return None;
+    }
+    let mut row = None;
+    if spi_with_args(&query, args, true, 1) == pg_sys::SPI_OK_SELECT as i32
+        && pg_sys::SPI_processed == 1
+    {
+        let table = pg_sys::SPI_tuptable;
+        let width = (*(*table).tupdesc).natts;
+        row = Some(
+            (1..=width)
+                .map(|i| spi_text(pg_sys::SPI_getvalue(*(*table).vals, (*table).tupdesc, i)))
+                .collect(),
+        );
+    }
+    pg_sys::SPI_finish();
+    row
+}
+
+unsafe fn spi_with_args(
+    query: &CString,
+    args: &[(pg_sys::Oid, pg_sys::Datum)],
+    read_only: bool,
+    count: i64,
+) -> i32 {
+    let mut types: Vec<pg_sys::Oid> = args.iter().map(|(oid, _)| *oid).collect();
+    let mut values: Vec<pg_sys::Datum> = args.iter().map(|(_, datum)| *datum).collect();
+    pg_sys::SPI_execute_with_args(
+        query.as_ptr(),
+        args.len() as i32,
+        types.as_mut_ptr(),
+        values.as_mut_ptr(),
+        std::ptr::null(),
+        read_only,
+        count as _,
+    )
+}
+
+pub(crate) unsafe fn refuse_predicate(relid: pg_sys::Oid, pred: &str) {
+    let Some(pred) = text_arg(pred) else {
+        return;
+    };
+    execute_with_args(
+        "SELECT gfs.note_pred_result($1::pg_catalog.regclass, $2, true)",
+        &[oid_arg(relid), pred.arg()],
+    );
+}
+
+pub(crate) unsafe fn note_copy(relid: pg_sys::Oid) {
+    execute_with_args_as(
+        crate::identity::as_extension_owner,
+        "SELECT gfs.note_copy($1::pg_catalog.regclass)",
+        &[oid_arg(relid)],
+    );
 }
 
 /// Prod-protection gate: before contacting the source, consume a rate-limit token;

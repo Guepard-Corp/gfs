@@ -1386,7 +1386,7 @@ dependencies = [
 
 [[package]]
 name = "gfs-cli"
-version = "0.5.3"
+version = "0.5.5"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1421,7 +1421,7 @@ dependencies = [
 
 [[package]]
 name = "gfs-compute-docker"
-version = "0.5.3"
+version = "0.5.5"
 dependencies = [
  "async-trait",
  "bollard",
@@ -1439,11 +1439,12 @@ dependencies = [
 
 [[package]]
 name = "gfs-compute-kubernetes"
-version = "0.5.3"
+version = "0.5.5"
 dependencies = [
  "anyhow",
  "async-trait",
  "chrono",
+ "gfs-db-providers",
  "gfs-domain",
  "gfs-storage-kubernetes",
  "k8s-openapi",
@@ -1451,6 +1452,7 @@ dependencies = [
  "rustls 0.23.40",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror 2.0.18",
  "tokio",
  "tokio-stream",
@@ -1459,7 +1461,7 @@ dependencies = [
 
 [[package]]
 name = "gfs-config"
-version = "0.5.3"
+version = "0.5.5"
 dependencies = [
  "anyhow",
  "serde",
@@ -1469,7 +1471,7 @@ dependencies = [
 
 [[package]]
 name = "gfs-console"
-version = "0.5.3"
+version = "0.5.5"
 dependencies = [
  "anyhow",
  "axum",
@@ -1491,7 +1493,7 @@ dependencies = [
 
 [[package]]
 name = "gfs-db-providers"
-version = "0.5.3"
+version = "0.5.5"
 dependencies = [
  "gfs-domain",
  "postgres-protocol",
@@ -1503,7 +1505,7 @@ dependencies = [
 
 [[package]]
 name = "gfs-domain"
-version = "0.5.3"
+version = "0.5.5"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1522,7 +1524,7 @@ dependencies = [
 
 [[package]]
 name = "gfs-mcp"
-version = "0.5.3"
+version = "0.5.5"
 dependencies = [
  "anyhow",
  "atty",
@@ -1551,7 +1553,7 @@ dependencies = [
 
 [[package]]
 name = "gfs-storage-apfs"
-version = "0.5.3"
+version = "0.5.5"
 dependencies = [
  "async-trait",
  "chrono",
@@ -1564,7 +1566,7 @@ dependencies = [
 
 [[package]]
 name = "gfs-storage-btrfs"
-version = "0.5.3"
+version = "0.5.5"
 dependencies = [
  "async-trait",
  "chrono",
@@ -1576,7 +1578,7 @@ dependencies = [
 
 [[package]]
 name = "gfs-storage-file"
-version = "0.5.3"
+version = "0.5.5"
 dependencies = [
  "async-trait",
  "chrono",
@@ -1589,7 +1591,7 @@ dependencies = [
 
 [[package]]
 name = "gfs-storage-kubernetes"
-version = "0.5.3"
+version = "0.5.5"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1605,7 +1607,7 @@ dependencies = [
 
 [[package]]
 name = "gfs-telemetry"
-version = "0.5.3"
+version = "0.5.5"
 dependencies = [
  "anyhow",
  "gfs-domain",
@@ -1618,7 +1620,7 @@ dependencies = [
 
 [[package]]
 name = "gfs-website"
-version = "0.5.3"
+version = "0.5.5"
 dependencies = [
  "console_error_panic_hook",
  "leptos",

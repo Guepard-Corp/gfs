@@ -162,6 +162,8 @@ unsafe fn try_drain_lock() -> bool {
     // with this setup transaction, persists for the worker's life).
     let to = CString::new("SET lock_timeout = '750ms'").unwrap();
     pg_sys::SPI_execute(to.as_ptr(), false, 0);
+    let path = CString::new("SET search_path = pg_catalog, pg_temp").unwrap();
+    pg_sys::SPI_execute(path.as_ptr(), false, 0);
     let q = CString::new(format!(
         "SELECT pg_try_advisory_lock({})::int::text",
         GFS_COPY_LOCK_KEY
@@ -223,6 +225,11 @@ unsafe fn drain_one() -> bool {
         return false; // queue empty
     };
     debug1!("gfs: claimed copy job: {} pred {}", relid_text(relid), pred);
+    let Some(where_sql) = crate::predicate::render(relid, &pred) else {
+        log!("gfs: refused a queued predicate that is not typed terms for {}", relid_text(relid));
+        crate::catalog::refuse_predicate(relid, &pred);
+        return true;
+    };
     if let Some(info) = gfs_lookup_clone(relid) {
         // #132: same rule for predicate partials -- a frozen clone copies nothing.
         if !info.whole_cached && !info.frozen {
@@ -239,7 +246,7 @@ unsafe fn drain_one() -> bool {
                 lo: 0,
                 hi: 0,
                 whole: false,
-                where_sql: pred.clone(),
+                where_sql,
                 pred_key: pred.clone(),
                 partial_cap: cap,
                 time_key: false,

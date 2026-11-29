@@ -20,6 +20,11 @@ use gfs_domain::ports::compute::{
     LogsOptions, NodeAllocation, PortMapping, Result, RuntimeDescriptor, StartOptions, VolumeSeed,
 };
 use gfs_domain::ports::storage::{CloneOptions, SnapshotId, StoragePort, VolumeId};
+use gfs_domain::utils::pg_hba::{LOCAL_LOGIN_RULES, SEALED_HBA_PATH};
+use gfs_domain::utils::pgpass::{
+    MANAGEMENT_PGPASS_DIR, MANAGEMENT_PGPASS_FILE, MANAGEMENT_PGPASS_PATH, PGPASSFILE_ENV,
+    POSTGRES_PASSWORD_ENV, pgpass_line,
+};
 use k8s_openapi::api::apps::v1::StatefulSet;
 use k8s_openapi::api::core::v1::{
     Container, EnvVarSource, Event, KeyToPath, PersistentVolumeClaim, PersistentVolumeClaimSpec,
@@ -130,6 +135,40 @@ fn tls_secret_volume(secret_name: &str) -> (Volume, VolumeMount) {
     let mount = VolumeMount {
         name: TLS_VOLUME.to_string(),
         mount_path: TLS_MOUNT_PATH.to_string(),
+        read_only: Some(true),
+        ..Default::default()
+    };
+    (volume, mount)
+}
+
+const PGPASS_VOLUME: &str = "gfs-pgpass";
+
+fn seal_hba_command() -> String {
+    let rules: String = LOCAL_LOGIN_RULES
+        .iter()
+        .map(|rule| format!("{rule}\\n"))
+        .collect();
+    format!("printf '{rules}' > {SEALED_HBA_PATH}")
+}
+
+fn pgpass_secret_volume(instance: &str) -> (Volume, VolumeMount) {
+    let volume = Volume {
+        name: PGPASS_VOLUME.to_string(),
+        secret: Some(SecretVolumeSource {
+            secret_name: Some(credentials_secret_name(instance)),
+            items: Some(vec![KeyToPath {
+                key: MANAGEMENT_PGPASS_FILE.to_string(),
+                path: MANAGEMENT_PGPASS_FILE.to_string(),
+                mode: Some(0o400),
+            }]),
+            default_mode: Some(0o400),
+            optional: Some(true),
+        }),
+        ..Default::default()
+    };
+    let mount = VolumeMount {
+        name: PGPASS_VOLUME.to_string(),
+        mount_path: MANAGEMENT_PGPASS_DIR.to_string(),
         read_only: Some(true),
         ..Default::default()
     };
@@ -794,10 +833,20 @@ fn credentials_secret_manifest(
     // Populate `data` directly (not the write-only `stringData`): server-side
     // apply then owns the exact field the read path consumes, with no
     // server-side conversion in between.
-    let data: BTreeMap<String, k8s_openapi::ByteString> = values
+    let mut data: BTreeMap<String, k8s_openapi::ByteString> = values
         .iter()
+        .filter(|(k, _)| k.as_str() != MANAGEMENT_PGPASS_FILE)
         .map(|(k, v)| (k.clone(), k8s_openapi::ByteString(v.clone().into_bytes())))
         .collect();
+    if let Some(line) = values
+        .get(POSTGRES_PASSWORD_ENV)
+        .and_then(|password| pgpass_line(password))
+    {
+        data.insert(
+            MANAGEMENT_PGPASS_FILE.to_string(),
+            k8s_openapi::ByteString(line.into_bytes()),
+        );
+    }
     Secret {
         metadata: ObjectMeta {
             name: Some(credentials_secret_name(instance)),
@@ -811,12 +860,111 @@ fn credentials_secret_manifest(
     }
 }
 
-/// Decode the UTF-8 entries of a credentials Secret.
+fn task_env_and_secret(
+    namespace: &str,
+    task: &str,
+    def: &ComputeDefinition,
+) -> (Vec<k8s_openapi::api::core::v1::EnvVar>, Option<Secret>) {
+    let mut secret_values: BTreeMap<String, k8s_openapi::ByteString> = BTreeMap::new();
+    let env = def
+        .env
+        .iter()
+        .map(|e| match &e.default {
+            Some(value) if is_credential_env_name(&e.name) => {
+                secret_values.insert(
+                    e.name.clone(),
+                    k8s_openapi::ByteString(value.clone().into_bytes()),
+                );
+                k8s_openapi::api::core::v1::EnvVar {
+                    name: e.name.clone(),
+                    value: None,
+                    value_from: Some(EnvVarSource {
+                        secret_key_ref: Some(SecretKeySelector {
+                            name: task.to_string(),
+                            key: e.name.clone(),
+                            optional: Some(false),
+                        }),
+                        ..Default::default()
+                    }),
+                }
+            }
+            _ => k8s_openapi::api::core::v1::EnvVar {
+                name: e.name.clone(),
+                value: e.default.clone(),
+                ..Default::default()
+            },
+        })
+        .collect();
+    let secret = (!secret_values.is_empty()).then(|| Secret {
+        metadata: ObjectMeta {
+            name: Some(task.to_string()),
+            namespace: Some(namespace.to_string()),
+            labels: Some(labels_for(task)),
+            ..Default::default()
+        },
+        data: Some(secret_values),
+        type_: Some("Opaque".to_string()),
+        ..Default::default()
+    });
+    (env, secret)
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct ManagementPassword(String);
+
+impl ManagementPassword {
+    pub fn new(password: impl Into<String>) -> Result<Self> {
+        let password = password.into();
+        if pgpass_line(&password).is_none() {
+            return Err(ComputeError::Internal(
+                "a management password must be non-empty and hold no line break".to_string(),
+            ));
+        }
+        Ok(Self(password))
+    }
+
+    fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for ManagementPassword {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ManagementPassword(<redacted>)")
+    }
+}
+
+fn credential_values_with_management_password(
+    adopted: Option<Secret>,
+    password: &ManagementPassword,
+) -> BTreeMap<String, String> {
+    let mut values = adopted.map(decode_secret_values).unwrap_or_default();
+    values.insert(
+        POSTGRES_PASSWORD_ENV.to_string(),
+        password.expose().to_string(),
+    );
+    values
+}
+
+fn pgpass_key_is_out_of_step(secret: &Secret) -> bool {
+    let entry = |key: &str| {
+        secret
+            .data
+            .as_ref()
+            .and_then(|data| data.get(key))
+            .and_then(|value| std::str::from_utf8(&value.0).ok())
+    };
+    let expected = entry(POSTGRES_PASSWORD_ENV).and_then(pgpass_line);
+    expected.as_deref() != entry(MANAGEMENT_PGPASS_FILE)
+}
+
+/// Decode the UTF-8 credential entries of a credentials Secret.
 fn decode_secret_values(secret: Secret) -> BTreeMap<String, String> {
     secret
         .data
         .unwrap_or_default()
         .into_iter()
+        .filter(|(k, _)| k != MANAGEMENT_PGPASS_FILE)
         .filter_map(|(k, v)| String::from_utf8(v.0).ok().map(|s| (k, s)))
         .collect()
 }
@@ -951,7 +1099,7 @@ impl KubernetesCompute {
         let svc_name = Self::svc_name(instance);
         let pvc_name = Self::pvc_name_for(instance, def);
 
-        let env = container_env_for(instance, def);
+        let mut env = container_env_for(instance, def);
 
         let container_ports: Vec<k8s_openapi::api::core::v1::ContainerPort> = def
             .ports
@@ -990,7 +1138,7 @@ impl KubernetesCompute {
         let mut init_containers: Vec<Container> = Vec::new();
 
         // Startup seal: boot Postgres with a node-controlled `hba_file`
-        // that trusts ONLY loopback, so NO network path (NodePort / hostPort /
+        // that admits ONLY loopback, with the password, so NO network path (NodePort / hostPort /
         // in-cluster ClusterIP) can authenticate with the credentials a snapshot
         // restore rolls back. The reconciler runs over the loopback exec seam while
         // sealed; the node opens external auth (appends `host all all all
@@ -1012,11 +1160,7 @@ impl KubernetesCompute {
                 name: "gfs-seal-hba".to_string(),
                 image: Some(def.image.clone()),
                 image_pull_policy: Some("IfNotPresent".to_string()),
-                command: Some(vec![
-                    "sh".to_string(),
-                    "-c".to_string(),
-                    "printf 'local all all trust\\nhost all all 127.0.0.1/32 trust\\nhost all all ::1/128 trust\\n' > /gfs-hba/pg_hba.conf".to_string(),
-                ]),
+                command: Some(vec!["sh".to_string(), "-c".to_string(), seal_hba_command()]),
                 volume_mounts: Some(vec![VolumeMount {
                     name: "gfs-hba".to_string(),
                     mount_path: "/gfs-hba".to_string(),
@@ -1026,6 +1170,14 @@ impl KubernetesCompute {
             });
             args.push("-c".to_string());
             args.push("hba_file=/gfs-hba/pg_hba.conf".to_string());
+            let (volume, mount) = pgpass_secret_volume(instance);
+            volumes.push(volume);
+            mounts.push(mount);
+            env.push(k8s_openapi::api::core::v1::EnvVar {
+                name: PGPASSFILE_ENV.to_string(),
+                value: Some(MANAGEMENT_PGPASS_PATH.to_string()),
+                ..Default::default()
+            });
             if let Some(secret_name) = tls_secret {
                 let (volume, mount) = tls_secret_volume(secret_name);
                 volumes.push(volume);
@@ -1295,6 +1447,7 @@ impl KubernetesCompute {
     }
 
     async fn ensure_statefulset(&self, instance: &str, def: &ComputeDefinition) -> Result<()> {
+        self.bring_pgpass_key_in_step(instance).await?;
         let api = self.api_statefulsets();
         let sts = self.statefulset_manifest(instance, def);
         let pp = PatchParams::apply("gfs").force();
@@ -1566,6 +1719,49 @@ impl KubernetesCompute {
             .await
             .map_err(|e| {
                 ComputeError::Internal(format!("k8s credentials secret apply failed: {e}"))
+            })?;
+        Ok(())
+    }
+
+    pub async fn replace_management_password(
+        &self,
+        instance: &str,
+        password: &ManagementPassword,
+    ) -> Result<()> {
+        let api = self.api_secrets();
+        let name = credentials_secret_name(instance);
+        let adopted = api.get_opt(&name).await.map_err(|e| {
+            ComputeError::Internal(format!("k8s credentials secret get failed: {e}"))
+        })?;
+        let values = credential_values_with_management_password(adopted, password);
+        let manifest = credentials_secret_manifest(&self.namespace, instance, &values);
+        let pp = PatchParams::apply("gfs").force();
+        api.patch(&name, &pp, &Patch::Apply(&manifest))
+            .await
+            .map_err(|e| {
+                ComputeError::Internal(format!(
+                    "k8s credentials secret management password apply failed: {e}"
+                ))
+            })?;
+        Ok(())
+    }
+
+    async fn bring_pgpass_key_in_step(&self, instance: &str) -> Result<()> {
+        let api = self.api_secrets();
+        let name = credentials_secret_name(instance);
+        let secret = api.get_opt(&name).await.map_err(|e| {
+            ComputeError::Internal(format!("k8s credentials secret get failed: {e}"))
+        })?;
+        let Some(secret) = secret.filter(pgpass_key_is_out_of_step) else {
+            return Ok(());
+        };
+        let values = decode_secret_values(secret);
+        let manifest = credentials_secret_manifest(&self.namespace, instance, &values);
+        let pp = PatchParams::apply("gfs").force();
+        api.patch(&name, &pp, &Patch::Apply(&manifest))
+            .await
+            .map_err(|e| {
+                ComputeError::Internal(format!("k8s credentials secret pgpass apply failed: {e}"))
             })?;
         Ok(())
     }
@@ -2192,88 +2388,17 @@ impl Compute for KubernetesCompute {
         command: &str,
         _user: Option<&str>,
     ) -> Result<ExecOutput> {
-        let pod = self.wait_ready_pod_name(&id.0).await?;
-        let pods = self.api_pods();
-        let ap = AttachParams::default()
-            .container("db")
-            .stderr(true)
-            .stdout(true)
-            .stdin(false)
-            .tty(false);
-        // The kubelet stream can still reject the WebSocket upgrade (400) for a
-        // moment after the pod reports Ready; retry transient upgrade failures.
-        let mut attached = {
-            let mut attempt = 0;
-            loop {
-                match pods
-                    .exec(
-                        &pod,
-                        vec!["/bin/sh".to_string(), "-c".to_string(), command.to_string()],
-                        &ap,
-                    )
-                    .await
-                {
-                    Ok(a) => break a,
-                    Err(e) if attempt < 5 => {
-                        attempt += 1;
-                        // Exponential backoff (200ms, 400ms, 800ms, …) instead of a
-                        // flat 2s. The upgrade rejection right after a pod reports
-                        // Ready is almost always transient and clears in well under
-                        // a second, so a short first retry avoids adding a fixed ~2s
-                        // tail to the common case while still backing off if the
-                        // failure genuinely persists.
-                        let backoff = std::time::Duration::from_millis(200u64 << (attempt - 1));
-                        tokio::time::sleep(backoff).await;
-                        tracing::debug!("k8s exec upgrade retry {attempt}/5 in {backoff:?}: {e}");
-                    }
-                    Err(e) => {
-                        return Err(ComputeError::Internal(format!("k8s exec failed: {e}")));
-                    }
-                }
-            }
-        };
+        self.exec_impl(id, command, None).await
+    }
 
-        // Take the status channel BEFORE draining stdout/stderr; the kubelet sends
-        // the exec `Status` (carrying the real exit code) on the v4 error channel
-        // when the process exits. Awaited after the streams are fully read.
-        let status_fut = attached.take_status();
-
-        let mut stdout = String::new();
-        let mut stderr = String::new();
-        if let Some(mut reader) = attached.stdout() {
-            let mut buf = Vec::new();
-            use tokio::io::AsyncReadExt;
-            reader
-                .read_to_end(&mut buf)
-                .await
-                .map_err(ComputeError::Io)?;
-            stdout = String::from_utf8_lossy(&buf).into_owned();
-        }
-        if let Some(mut reader) = attached.stderr() {
-            let mut buf = Vec::new();
-            use tokio::io::AsyncReadExt;
-            reader
-                .read_to_end(&mut buf)
-                .await
-                .map_err(ComputeError::Io)?;
-            stderr = String::from_utf8_lossy(&buf).into_owned();
-        }
-
-        // Recover the command's real exit code from the exec status channel (see
-        // `exit_code_from_exec_status`). Without it the caller (e.g. `gfs query`)
-        // can't tell a failed SQL statement from an empty result.
-        let exit_code = match status_fut {
-            Some(fut) => exit_code_from_exec_status(fut.await),
-            // No status channel at all (should not happen for a normal exec) —
-            // treat as failure rather than a silent success.
-            None => 1,
-        };
-
-        Ok(ExecOutput {
-            exit_code,
-            stdout,
-            stderr,
-        })
+    async fn exec_with_stdin(
+        &self,
+        id: &InstanceId,
+        command: &str,
+        stdin: &[u8],
+        _user: Option<&str>,
+    ) -> Result<ExecOutput> {
+        self.exec_impl(id, command, Some(stdin)).await
     }
 
     async fn describe_runtime(&self) -> Result<RuntimeDescriptor> {
@@ -2385,6 +2510,105 @@ impl Compute for KubernetesCompute {
 }
 
 impl KubernetesCompute {
+    async fn exec_impl(
+        &self,
+        id: &InstanceId,
+        command: &str,
+        stdin: Option<&[u8]>,
+    ) -> Result<ExecOutput> {
+        let pod = self.wait_ready_pod_name(&id.0).await?;
+        let pods = self.api_pods();
+        let ap = AttachParams::default()
+            .container("db")
+            .stderr(true)
+            .stdout(true)
+            .stdin(stdin.is_some())
+            .tty(false);
+        // The kubelet stream can still reject the WebSocket upgrade (400) for a
+        // moment after the pod reports Ready; retry transient upgrade failures.
+        let mut attached = {
+            let mut attempt = 0;
+            loop {
+                match pods
+                    .exec(
+                        &pod,
+                        vec!["/bin/sh".to_string(), "-c".to_string(), command.to_string()],
+                        &ap,
+                    )
+                    .await
+                {
+                    Ok(a) => break a,
+                    Err(e) if attempt < 5 => {
+                        attempt += 1;
+                        // Exponential backoff (200ms, 400ms, 800ms, …) instead of a
+                        // flat 2s. The upgrade rejection right after a pod reports
+                        // Ready is almost always transient and clears in well under
+                        // a second, so a short first retry avoids adding a fixed ~2s
+                        // tail to the common case while still backing off if the
+                        // failure genuinely persists.
+                        let backoff = std::time::Duration::from_millis(200u64 << (attempt - 1));
+                        tokio::time::sleep(backoff).await;
+                        tracing::debug!("k8s exec upgrade retry {attempt}/5 in {backoff:?}: {e}");
+                    }
+                    Err(e) => {
+                        return Err(ComputeError::Internal(format!("k8s exec failed: {e}")));
+                    }
+                }
+            }
+        };
+
+        // Take the status channel BEFORE draining stdout/stderr; the kubelet sends
+        // the exec `Status` (carrying the real exit code) on the v4 error channel
+        // when the process exits. Awaited after the streams are fully read.
+        let status_fut = attached.take_status();
+
+        if let Some(bytes) = stdin {
+            use tokio::io::AsyncWriteExt;
+            let Some(mut writer) = attached.stdin() else {
+                return Err(ComputeError::Internal("k8s exec opened no stdin".into()));
+            };
+            writer.write_all(bytes).await.map_err(ComputeError::Io)?;
+            writer.shutdown().await.map_err(ComputeError::Io)?;
+        }
+
+        let mut stdout = String::new();
+        let mut stderr = String::new();
+        if let Some(mut reader) = attached.stdout() {
+            let mut buf = Vec::new();
+            use tokio::io::AsyncReadExt;
+            reader
+                .read_to_end(&mut buf)
+                .await
+                .map_err(ComputeError::Io)?;
+            stdout = String::from_utf8_lossy(&buf).into_owned();
+        }
+        if let Some(mut reader) = attached.stderr() {
+            let mut buf = Vec::new();
+            use tokio::io::AsyncReadExt;
+            reader
+                .read_to_end(&mut buf)
+                .await
+                .map_err(ComputeError::Io)?;
+            stderr = String::from_utf8_lossy(&buf).into_owned();
+        }
+
+        // Recover the command's real exit code from the exec status channel (see
+        // `exit_code_from_exec_status`). Without it the caller (e.g. `gfs query`)
+        // can't tell a failed SQL statement from an empty result.
+        let exit_code = match status_fut {
+            Some(fut) => exit_code_from_exec_status(fut.await),
+            // No status channel at all (should not happen for a normal exec) —
+            // treat as failure rather than a silent success.
+            None => 1,
+        };
+
+        Ok(ExecOutput {
+            exit_code,
+            stdout,
+            stderr,
+        })
+    }
+
     /// Shared body of [`Compute::run_task`].
     async fn run_task_impl(
         &self,
@@ -2396,15 +2620,16 @@ impl KubernetesCompute {
         let name = ensure_dns_label(&format!("gfs-task-{}", now_suffix()));
         let labels = labels_for(&name);
 
-        let mut env: Vec<k8s_openapi::api::core::v1::EnvVar> = definition
-            .env
-            .iter()
-            .map(|e| k8s_openapi::api::core::v1::EnvVar {
-                name: e.name.clone(),
-                value: e.default.clone(),
-                ..Default::default()
-            })
-            .collect();
+        let (mut env, task_secret) = task_env_and_secret(&self.namespace, &name, definition);
+        let secrets = self.api_secrets();
+        if let Some(secret) = &task_secret {
+            secrets
+                .create(&PostParams::default(), secret)
+                .await
+                .map_err(|e| {
+                    ComputeError::Internal(format!("k8s task secret create failed: {e}"))
+                })?;
+        }
 
         if let Some(id) = linked_to {
             // Provide task-side hints (optional) – callers typically also use get_task_connection_info.
@@ -2445,9 +2670,14 @@ impl KubernetesCompute {
             ..Default::default()
         };
 
-        pods.create(&PostParams::default(), &pod)
-            .await
-            .map_err(|e| ComputeError::Internal(format!("k8s task pod create failed: {e}")))?;
+        if let Err(e) = pods.create(&PostParams::default(), &pod).await {
+            if task_secret.is_some() {
+                let _ = secrets.delete(&name, &DeleteParams::default()).await;
+            }
+            return Err(ComputeError::Internal(format!(
+                "k8s task pod create failed: {e}"
+            )));
+        }
 
         // Wait for completion by polling phase. Track the terminal phase and the
         // container's terminated exit code so callers (schema extraction, export)
@@ -2496,6 +2726,9 @@ impl KubernetesCompute {
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         let stdout = fetch_task_pod_logs(&pods, &name).await;
         let _ = pods.delete(&name, &DeleteParams::default()).await;
+        if task_secret.is_some() {
+            let _ = secrets.delete(&name, &DeleteParams::default()).await;
+        }
 
         // Surface a poll failure now that the task pod is gone.
         if let Some(e) = poll_err {
@@ -2739,6 +2972,40 @@ mod tests {
         assert_eq!(
             values.get("POSTGRES_PASSWORD").map(String::as_str),
             Some("s3cret")
+        );
+    }
+
+    #[test]
+    fn a_task_pod_reads_its_passwords_from_a_task_secret_never_a_literal() {
+        let def = definition_with_env(vec![
+            env_var("PGPASSWORD", Some("pw-SECRET")),
+            env_var("PGSSLMODE", Some("require")),
+        ]);
+        let (env, secret) = task_env_and_secret("ns", "gfs-task-1", &def);
+        let password = env.iter().find(|v| v.name == "PGPASSWORD").unwrap();
+        assert!(
+            password.value.is_none(),
+            "the password must not be a Pod env literal"
+        );
+        let reference = password
+            .value_from
+            .as_ref()
+            .and_then(|v| v.secret_key_ref.as_ref())
+            .expect("a secretKeyRef");
+        assert_eq!(reference.name, "gfs-task-1");
+        assert_eq!(reference.key, "PGPASSWORD");
+        let sslmode = env.iter().find(|v| v.name == "PGSSLMODE").unwrap();
+        assert_eq!(sslmode.value.as_deref(), Some("require"));
+        let secret = secret.expect("a task secret");
+        assert_eq!(secret.metadata.name.as_deref(), Some("gfs-task-1"));
+        assert_eq!(
+            secret.data.unwrap().get("PGPASSWORD").map(|b| b.0.clone()),
+            Some(b"pw-SECRET".to_vec())
+        );
+        assert!(
+            task_env_and_secret("ns", "t", &definition_with_env(vec![]))
+                .1
+                .is_none()
         );
     }
 
@@ -3181,6 +3448,306 @@ mod tests {
             .unwrap_or_default()
             .iter()
             .find(|m| m.name == TLS_VOLUME)
+    }
+
+    fn seal_init_container(pod: &PodSpec) -> &Container {
+        pod.init_containers
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .find(|c| c.name == "gfs-seal-hba")
+            .expect("seal init container")
+    }
+
+    #[test]
+    fn the_seal_asks_every_local_login_for_a_scram_password() {
+        let pod = pod_spec_with_tls("guepard/gfs-postgres:17", None);
+
+        assert_eq!(
+            seal_init_container(&pod).command,
+            Some(vec![
+                "sh".to_string(),
+                "-c".to_string(),
+                "printf 'local all all scram-sha-256\\nhost all all 127.0.0.1/32 \
+                 scram-sha-256\\nhost all all ::1/128 scram-sha-256\\n' > /gfs-hba/pg_hba.conf"
+                    .to_string(),
+            ])
+        );
+    }
+
+    #[test]
+    fn the_file_the_seal_renders_holds_three_scram_lines_and_no_trust() {
+        let dir = tempfile::tempdir().unwrap();
+        let rendered = dir.path().join("pg_hba.conf");
+        let command =
+            seal_hba_command().replace("/gfs-hba/pg_hba.conf", rendered.to_str().unwrap());
+
+        let status = std::process::Command::new("sh")
+            .args(["-c", &command])
+            .status()
+            .unwrap();
+
+        assert!(status.success());
+        assert_eq!(
+            std::fs::read_to_string(&rendered).unwrap(),
+            "local all all scram-sha-256\n\
+             host all all 127.0.0.1/32 scram-sha-256\n\
+             host all all ::1/128 scram-sha-256\n"
+        );
+    }
+
+    #[test]
+    fn the_server_reads_the_sealed_file() {
+        let pod = pod_spec_with_tls("guepard/gfs-postgres:17", None);
+
+        let args = pod.containers[0].args.clone().unwrap();
+        assert!(
+            args.windows(2)
+                .any(|pair| pair == ["-c", "hba_file=/gfs-hba/pg_hba.conf"])
+        );
+    }
+
+    fn pgpass_mount_of(container: &Container) -> Option<&VolumeMount> {
+        container
+            .volume_mounts
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .find(|m| m.name == PGPASS_VOLUME)
+    }
+
+    #[test]
+    fn the_management_password_file_is_mounted_read_only_from_the_credentials_secret() {
+        let pod = pod_spec_with_tls("guepard/gfs-postgres:17", None);
+
+        let mount = pgpass_mount_of(&pod.containers[0]).expect("pgpass mount");
+        assert_eq!(mount.mount_path, "/run/guepard/pg");
+        assert_eq!(mount.read_only, Some(true));
+        assert_eq!(
+            mount.sub_path, None,
+            "a subPath mount never sees a rotation"
+        );
+
+        let volume = pod
+            .volumes
+            .unwrap()
+            .into_iter()
+            .find(|v| v.name == PGPASS_VOLUME)
+            .expect("pgpass volume");
+        let secret = volume.secret.expect("secret volume");
+        assert_eq!(secret.secret_name.as_deref(), Some("gfs-pg-1-credentials"));
+        assert_eq!(secret.default_mode, Some(0o400));
+        assert_eq!(
+            secret.optional,
+            Some(true),
+            "an instance deployed before the key existed must still schedule"
+        );
+        let items: Vec<(String, String, Option<i32>)> = secret
+            .items
+            .unwrap()
+            .into_iter()
+            .map(|i| (i.key, i.path, i.mode))
+            .collect();
+        assert_eq!(
+            items,
+            vec![("pgpass".into(), "pgpass".into(), Some(0o400))],
+            "only the pgpass key is projected, at /run/guepard/pg/pgpass, owner-read only"
+        );
+    }
+
+    #[test]
+    fn the_database_container_reads_the_password_file_through_pgpassfile() {
+        let pod = pod_spec_with_tls("guepard/gfs-postgres:17", None);
+
+        let env = pod.containers[0].env.clone().unwrap();
+        let pgpassfile = env
+            .iter()
+            .find(|e| e.name == "PGPASSFILE")
+            .expect("PGPASSFILE");
+        assert_eq!(pgpassfile.value.as_deref(), Some("/run/guepard/pg/pgpass"));
+        assert!(
+            env.iter()
+                .filter(|e| e.name.contains("PASSWORD"))
+                .all(|e| e.value.is_none()),
+            "the password itself is never a literal env value"
+        );
+    }
+
+    #[test]
+    fn the_password_file_reaches_only_the_server_not_the_hba_seal_init_container() {
+        let pod = pod_spec_with_tls("guepard/gfs-postgres:17", None);
+
+        let init_containers = pod.init_containers.unwrap();
+        assert!(!init_containers.is_empty());
+        assert!(
+            init_containers.iter().all(|c| pgpass_mount_of(c).is_none()),
+            "the init container only writes pg_hba.conf"
+        );
+        assert!(
+            init_containers.iter().all(|c| c.env.is_none()),
+            "the init container gets no credential env"
+        );
+    }
+
+    #[test]
+    fn a_non_postgres_image_mounts_no_password_file() {
+        let pod = pod_spec_with_tls("mysql:8", None);
+
+        assert!(pgpass_mount_of(&pod.containers[0]).is_none());
+        assert!(pod.volumes.unwrap().iter().all(|v| v.name != PGPASS_VOLUME));
+        assert!(
+            pod.containers[0]
+                .env
+                .clone()
+                .unwrap_or_default()
+                .iter()
+                .all(|e| e.name != "PGPASSFILE")
+        );
+    }
+
+    fn secret_entry(secret: &Secret, key: &str) -> Option<String> {
+        secret
+            .data
+            .as_ref()
+            .and_then(|data| data.get(key))
+            .map(|value| String::from_utf8(value.0.clone()).unwrap())
+    }
+
+    #[test]
+    fn the_credentials_secret_carries_a_pgpass_key_escaped_for_libpq() {
+        let values = BTreeMap::from([("POSTGRES_PASSWORD".to_string(), r"a:b\c".to_string())]);
+        let secret = credentials_secret_manifest("gfs", "gfs-pg-1", &values);
+
+        assert_eq!(
+            secret_entry(&secret, "pgpass").as_deref(),
+            Some("*:*:*:*:a\\:b\\\\c\n")
+        );
+        assert_eq!(
+            secret_entry(&secret, "POSTGRES_PASSWORD").as_deref(),
+            Some(r"a:b\c")
+        );
+    }
+
+    #[test]
+    fn adopting_a_secret_rewrites_pgpass_from_the_password_not_from_a_stale_copy() {
+        let adopted = BTreeMap::from([
+            ("POSTGRES_PASSWORD".to_string(), "rotated".to_string()),
+            ("pgpass".to_string(), "*:*:*:*:stale\n".to_string()),
+        ]);
+        let secret = credentials_secret_manifest("gfs", "gfs-pg-2", &adopted);
+
+        assert_eq!(
+            secret_entry(&secret, "pgpass").as_deref(),
+            Some("*:*:*:*:rotated\n")
+        );
+    }
+
+    #[test]
+    fn a_supplied_management_password_replaces_the_adopted_one_and_its_pgpass() {
+        let adopted = credentials_secret_manifest(
+            "gfs",
+            "gfs-clone-1",
+            &BTreeMap::from([
+                ("POSTGRES_PASSWORD".to_string(), "source-pw".to_string()),
+                ("REPLICATION_PASSWORD".to_string(), "kept".to_string()),
+            ]),
+        );
+        let fresh = ManagementPassword::new(r"fresh:pw\1").unwrap();
+
+        let values = credential_values_with_management_password(Some(adopted), &fresh);
+        let secret = credentials_secret_manifest("gfs", "gfs-clone-1", &values);
+
+        assert_eq!(
+            secret_entry(&secret, "POSTGRES_PASSWORD").as_deref(),
+            Some(r"fresh:pw\1")
+        );
+        assert_eq!(
+            secret_entry(&secret, "pgpass").as_deref(),
+            Some("*:*:*:*:fresh\\:pw\\\\1\n")
+        );
+        assert_eq!(
+            secret_entry(&secret, "REPLICATION_PASSWORD").as_deref(),
+            Some("kept")
+        );
+        assert!(!pgpass_key_is_out_of_step(&secret));
+        let rendered = format!("{secret:?}");
+        assert!(!rendered.contains("source-pw"));
+    }
+
+    #[test]
+    fn a_supplied_management_password_creates_the_secret_of_a_target_that_has_none() {
+        let fresh = ManagementPassword::new("fresh-pw").unwrap();
+
+        let values = credential_values_with_management_password(None, &fresh);
+
+        assert_eq!(
+            values,
+            BTreeMap::from([("POSTGRES_PASSWORD".to_string(), "fresh-pw".to_string())])
+        );
+    }
+
+    #[test]
+    fn a_management_password_never_shows_in_debug_output() {
+        let password = ManagementPassword::new("s3cret-value").unwrap();
+
+        let rendered = format!("{password:?} {:?}", Some(&password));
+
+        assert!(!rendered.contains("s3cret-value"));
+        assert!(rendered.contains("<redacted>"));
+    }
+
+    #[test]
+    fn a_management_password_that_pgpass_cannot_hold_is_refused_without_echoing_it() {
+        for unusable in ["", "first\nsecond", "first\rsecond"] {
+            let message = ManagementPassword::new(unusable).unwrap_err().to_string();
+
+            assert!(!message.contains("first") && !message.contains("second"));
+        }
+    }
+
+    #[test]
+    fn a_secret_written_before_the_pgpass_key_existed_is_out_of_step() {
+        let values = BTreeMap::from([("POSTGRES_PASSWORD".to_string(), "pw".to_string())]);
+        let current = credentials_secret_manifest("gfs", "gfs-pg-1", &values);
+        let mut written_by_an_older_release = current.clone();
+        written_by_an_older_release
+            .data
+            .as_mut()
+            .unwrap()
+            .remove("pgpass");
+        let mut rotated_without_its_file = current.clone();
+        rotated_without_its_file.data.as_mut().unwrap().insert(
+            "POSTGRES_PASSWORD".to_string(),
+            k8s_openapi::ByteString(b"rotated".to_vec()),
+        );
+
+        assert!(!pgpass_key_is_out_of_step(&current));
+        assert!(pgpass_key_is_out_of_step(&written_by_an_older_release));
+        assert!(pgpass_key_is_out_of_step(&rotated_without_its_file));
+    }
+
+    #[test]
+    fn a_secret_without_a_postgres_password_is_never_out_of_step() {
+        let values = BTreeMap::from([("MYSQL_ROOT_PASSWORD".to_string(), "pw".to_string())]);
+        let secret = credentials_secret_manifest("gfs", "gfs-my-1", &values);
+
+        assert!(!pgpass_key_is_out_of_step(&secret));
+    }
+
+    #[test]
+    fn a_secret_without_a_postgres_password_has_no_pgpass_key() {
+        let values = BTreeMap::from([("MYSQL_ROOT_PASSWORD".to_string(), "pw".to_string())]);
+        let secret = credentials_secret_manifest("gfs", "gfs-my-1", &values);
+
+        assert_eq!(secret_entry(&secret, "pgpass"), None);
+    }
+
+    #[test]
+    fn the_pgpass_key_is_not_read_back_as_a_deploy_credential() {
+        let values = BTreeMap::from([("POSTGRES_PASSWORD".to_string(), "pw".to_string())]);
+        let secret = credentials_secret_manifest("gfs", "gfs-pg-1", &values);
+
+        assert_eq!(decode_secret_values(secret), values);
     }
 
     #[test]
