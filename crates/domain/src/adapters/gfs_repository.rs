@@ -455,8 +455,32 @@ fn set_workspace_dir_permissions(path: &Path) -> std::io::Result<()> {
         }
     }
     #[cfg(not(unix))]
-    {
-        let _ = path;
+    clear_read_only(path)?;
+    Ok(())
+}
+
+/// Clear the read-only attribute of `path` and of everything under it. A
+/// snapshot is made read-only on Windows (`attrib +R`), and a workspace restored
+/// from one keeps that attribute, so a database could not write to it. Links
+/// are left alone: their target is not part of the workspace.
+#[cfg(not(unix))]
+fn clear_read_only(path: &Path) -> std::io::Result<()> {
+    let metadata = fs::symlink_metadata(path)?;
+    if metadata.file_type().is_symlink() {
+        return Ok(());
+    }
+    if metadata.is_dir() {
+        for entry in fs::read_dir(path)? {
+            clear_read_only(&entry?.path())?;
+        }
+    }
+    let mut permissions = metadata.permissions();
+    if permissions.readonly() {
+        // On Windows this clears the read-only attribute only; it grants no one
+        // a permission, unlike the Unix mode bits the lint warns about.
+        #[allow(clippy::permissions_set_readonly_false)]
+        permissions.set_readonly(false);
+        fs::set_permissions(path, permissions)?;
     }
     Ok(())
 }
@@ -940,6 +964,34 @@ impl Repository for GfsRepository {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A workspace restored from a read-only snapshot is writable again, files
+    /// and folders at any depth.
+    #[cfg(windows)]
+    #[test]
+    fn a_restored_workspace_is_writable_on_windows() {
+        let workspace = tempfile::tempdir().unwrap();
+        let nested = workspace.path().join("base").join("1");
+        fs::create_dir_all(&nested).unwrap();
+        let file = nested.join("data.db");
+        fs::write(&file, b"rows").unwrap();
+        for path in [&file, &nested, &workspace.path().join("base")] {
+            let mut permissions = fs::metadata(path).unwrap().permissions();
+            permissions.set_readonly(true);
+            fs::set_permissions(path, permissions).unwrap();
+        }
+
+        set_workspace_dir_permissions(workspace.path()).unwrap();
+
+        for path in [&file, &nested, &workspace.path().join("base")] {
+            assert!(
+                !fs::metadata(path).unwrap().permissions().readonly(),
+                "{} is still read-only",
+                path.display()
+            );
+        }
+        fs::write(&file, b"more rows").unwrap();
+    }
 
     use std::fs;
     use tempfile::TempDir;
