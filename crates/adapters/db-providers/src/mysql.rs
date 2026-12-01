@@ -1,5 +1,6 @@
 //! MySQL provider: compute definition, connection string, and related behaviour.
 
+use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -153,7 +154,7 @@ impl DatabaseProvider for MysqlProvider {
     fn query_client_command(
         &self,
         params: &ConnectionParams,
-        _query: Option<&str>,
+        query: Option<&str>,
     ) -> std::result::Result<std::process::Command, ProviderError> {
         let password = params
             .get_env(ENV_ROOT_PASSWORD)
@@ -161,12 +162,14 @@ impl DatabaseProvider for MysqlProvider {
         let db = params.get_env(ENV_DATABASE).unwrap_or(DEFAULT_DB);
 
         // A script on stdin runs in batch mode and stops at the first failing
-        // statement, so `query` needs no flag of its own.
+        // statement, so `query` needs no flag of its own, beyond the output
+        // format below.
         let mut cmd = std::process::Command::new("mysql");
         cmd.env("MYSQL_PWD", password);
         cmd.arg("-h").arg(&params.host);
         cmd.arg("-P").arg(params.port.to_string());
         cmd.arg("-u").arg("root");
+        cmd.args(table_output_flag(query, std::io::stdout().is_terminal()));
         cmd.arg(db);
 
         Ok(cmd)
@@ -270,6 +273,13 @@ impl DatabaseProvider for MysqlProvider {
     fn container(&self) -> Option<&dyn ContainerProvider> {
         Some(self)
     }
+}
+
+/// `mysql -e` printed a table on a terminal and tab-separated rows when piped.
+/// A script on stdin always runs in batch mode, which is tab-separated, so ask
+/// for the table wherever `-e` gave one.
+fn table_output_flag(query: Option<&str>, stdout_is_terminal: bool) -> Option<&'static str> {
+    (query.is_some() && stdout_is_terminal).then_some("-t")
 }
 
 impl ContainerProvider for MysqlProvider {
@@ -879,6 +889,15 @@ mod tests {
         };
         let spec = provider.export_spec(&params, "sql").unwrap();
         assert_eq!(spec.definition.image, provider.definition().image);
+    }
+
+    #[test]
+    fn a_script_on_stdin_prints_a_table_on_a_terminal_as_dash_e_did() {
+        assert_eq!(table_output_flag(Some("select 1"), true), Some("-t"));
+        // Piped, `-e` printed tab-separated rows, and so does a script.
+        assert_eq!(table_output_flag(Some("select 1"), false), None);
+        // An interactive session formats its own output.
+        assert_eq!(table_output_flag(None, true), None);
     }
 
     #[test]
