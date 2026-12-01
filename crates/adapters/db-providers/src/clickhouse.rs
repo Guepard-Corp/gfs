@@ -7,7 +7,7 @@ use gfs_domain::ports::compute::{ComputeDefinition, EnvVar, PortMapping};
 use gfs_domain::ports::database_provider::{
     ConnectionParams, ContainerProvider, DataFormat, DatabaseProvider, DatabaseProviderArg,
     DatabaseProviderRegistry, ExportSpec, ImportSpec, ProviderError, Result, SIGTERM,
-    SchemaExtractionSpec, SupportedFeature,
+    SchemaExtractionSpec, StdinCommand, SupportedFeature,
 };
 
 const NAME: &str = "clickhouse";
@@ -572,6 +572,27 @@ fi"#,
         ))
     }
 
+    /// The caller's SQL goes on stdin, never in the exec arguments (like PostgreSQL).
+    fn query_in_instance_stdin_command(
+        &self,
+        sql: &str,
+        database: Option<&str>,
+    ) -> std::result::Result<StdinCommand, ProviderError> {
+        if sql.trim().is_empty() {
+            return Err(ProviderError::InvalidParams("empty SQL".into()));
+        }
+        let db = match database.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(name) => gfs_domain::utils::shell::shell_single_quote(name),
+            None => r#""${CLICKHOUSE_DB:-default}""#.to_string(),
+        };
+        Ok(StdinCommand {
+            command: format!(
+                r#"clickhouse-client --host 127.0.0.1 --user "${{CLICKHOUSE_USER:-default}}" --password "${{CLICKHOUSE_PASSWORD:-clickhouse}}" --database {db} --multiquery"#
+            ),
+            stdin: sql.to_string(),
+        })
+    }
+
     fn schema_extraction_spec(
         &self,
         params: &ConnectionParams,
@@ -686,6 +707,21 @@ pub fn register(registry: &impl DatabaseProviderRegistry) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn query_on_stdin_keeps_the_sql_out_of_the_command() {
+        let command = ClickhouseProvider::new()
+            .query_in_instance_stdin_command("SELECT 'a secret';", Some("events"))
+            .unwrap();
+        assert_eq!(command.stdin, "SELECT 'a secret';");
+        assert!(!command.command.contains("a secret"));
+        assert!(command.command.contains("--database 'events' --multiquery"));
+        assert!(
+            ClickhouseProvider::new()
+                .query_in_instance_stdin_command("  ", None)
+                .is_err()
+        );
+    }
 
     #[test]
     fn the_server_also_logs_to_stdout_so_pod_logs_carry_its_log() {
