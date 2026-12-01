@@ -28,6 +28,9 @@ pub fn register_all(registry: &impl DatabaseProviderRegistry) -> Result<()> {
     Ok(())
 }
 
+#[cfg(all(test, unix))]
+mod client_stdin_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
