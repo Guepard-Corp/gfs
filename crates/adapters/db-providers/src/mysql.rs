@@ -153,25 +153,21 @@ impl DatabaseProvider for MysqlProvider {
     fn query_client_command(
         &self,
         params: &ConnectionParams,
-        query: Option<&str>,
+        _query: Option<&str>,
     ) -> std::result::Result<std::process::Command, ProviderError> {
         let password = params
             .get_env(ENV_ROOT_PASSWORD)
             .unwrap_or(DEFAULT_ROOT_PASSWORD);
         let db = params.get_env(ENV_DATABASE).unwrap_or(DEFAULT_DB);
 
-        // Build mysql command with connection parameters
+        // A script on stdin runs in batch mode and stops at the first failing
+        // statement, so `query` needs no flag of its own.
         let mut cmd = std::process::Command::new("mysql");
+        cmd.env("MYSQL_PWD", password);
         cmd.arg("-h").arg(&params.host);
         cmd.arg("-P").arg(params.port.to_string());
         cmd.arg("-u").arg("root");
-        cmd.arg(format!("-p{}", password));
         cmd.arg(db);
-
-        // If a query is provided, execute it with -e; otherwise open interactive terminal
-        if let Some(q) = query {
-            cmd.arg("-e").arg(q);
-        }
 
         Ok(cmd)
     }
@@ -883,5 +879,34 @@ mod tests {
         };
         let spec = provider.export_spec(&params, "sql").unwrap();
         assert_eq!(spec.definition.image, provider.definition().image);
+    }
+
+    #[test]
+    fn query_client_command_keeps_the_password_and_sql_off_the_command_line() {
+        let params = ConnectionParams {
+            host: "127.0.0.1".to_string(),
+            port: 3306,
+            env: vec![(ENV_ROOT_PASSWORD.to_string(), "pw-on-argv".to_string())],
+        };
+        for query in [Some("SELECT 'sql-on-argv'"), None] {
+            let cmd = MysqlProvider::new()
+                .query_client_command(&params, query)
+                .unwrap();
+            let args: Vec<_> = cmd.get_args().map(|a| a.to_string_lossy()).collect();
+            assert_eq!(cmd.get_program(), "mysql");
+            assert!(!args.iter().any(|a| a.contains("pw-on-argv")), "{args:?}");
+            assert!(!args.iter().any(|a| a.contains("sql-on-argv")), "{args:?}");
+            assert!(
+                !args.iter().any(|a| a.starts_with("-p") || a == "-e"),
+                "{args:?}"
+            );
+            assert_eq!(
+                cmd.get_envs()
+                    .find(|(k, _)| *k == "MYSQL_PWD")
+                    .and_then(|(_, v)| v)
+                    .map(|v| v.to_string_lossy().into_owned()),
+                Some("pw-on-argv".to_string())
+            );
+        }
     }
 }
