@@ -9,7 +9,7 @@ use gfs_domain::adapters::gfs_repository::GfsRepository;
 use gfs_domain::model::config::GfsConfig;
 use gfs_domain::ports::compute::InstanceId;
 use gfs_domain::ports::database_provider::{
-    ConnectionParams, DatabaseProviderRegistry, InMemoryDatabaseProviderRegistry,
+    ConnectionParams, DatabaseProviderRegistry, InMemoryDatabaseProviderRegistry, run_with_stdin,
 };
 use gfs_domain::ports::repository::Repository;
 use gfs_domain::usecases::repository::execute_query_usecase::ExecuteQueryUseCase;
@@ -149,8 +149,14 @@ fn run_client(
         // it replaced that with four words.
         ?;
 
+    // The SQL travels on the client's stdin, never as one of its arguments.
+    let run = match query {
+        Some(sql) => run_with_stdin(&mut cmd, sql).map(|output| output.status),
+        None => cmd.status(),
+    };
+
     // Let the OS report "command not found" so the hint below is accurate.
-    let status = cmd.status().or_else(|e| {
+    let status = run.or_else(|e| {
         let client_name = cmd.get_program().to_string_lossy();
         if e.kind() == std::io::ErrorKind::NotFound {
             anyhow::bail!(

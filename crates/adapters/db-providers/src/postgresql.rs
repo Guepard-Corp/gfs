@@ -500,16 +500,17 @@ impl DatabaseProvider for PostgresqlProvider {
     ) -> std::result::Result<std::process::Command, ProviderError> {
         let (user, password, db) = conn_creds(params)?;
 
-        // Build psql command with connection parameters
+        // libpq reads the whole connection from the environment, so no part of
+        // it is an argument, and no name needs escaping into a URL.
         let mut cmd = std::process::Command::new("psql");
-        cmd.arg(format!(
-            "postgresql://{}:{}@{}:{}/{}",
-            user, password, params.host, params.port, db
-        ));
-
-        // If a query is provided, execute it with -c; otherwise open interactive terminal
-        if let Some(q) = query {
-            cmd.arg("-c").arg(q);
+        cmd.env("PGHOST", &params.host)
+            .env("PGPORT", params.port.to_string())
+            .env("PGUSER", user)
+            .env("PGPASSWORD", password)
+            .env("PGDATABASE", db)
+            .arg("-w");
+        if query.is_some() {
+            cmd.args(["-v", "ON_ERROR_STOP=1", "-f", "-"]);
         }
 
         Ok(cmd)
@@ -4494,5 +4495,37 @@ mod tests {
             "the pinned session must fail with a name-resolution error, got stderr: {}",
             String::from_utf8_lossy(&mgmt_out.stderr),
         );
+    }
+
+    #[test]
+    fn query_client_command_keeps_the_connection_and_sql_off_the_command_line() {
+        let params = ConnectionParams {
+            host: "127.0.0.1".to_string(),
+            port: 5432,
+            env: vec![
+                (ENV_USER.to_string(), "app user".to_string()),
+                (ENV_PASSWORD.to_string(), "pw@on/argv".to_string()),
+                (ENV_DB.to_string(), "app".to_string()),
+            ],
+        };
+        let provider = PostgresqlProvider::new();
+
+        let cmd = provider
+            .query_client_command(&params, Some("SELECT 'sql-on-argv'"))
+            .unwrap();
+        let args: Vec<_> = cmd.get_args().collect();
+        assert_eq!(args, ["-w", "-v", "ON_ERROR_STOP=1", "-f", "-"]);
+        let env = |key: &str| {
+            cmd.get_envs()
+                .find(|(k, _)| *k == key)
+                .and_then(|(_, v)| v)
+                .map(|v| v.to_string_lossy().into_owned())
+        };
+        assert_eq!(env("PGPASSWORD").as_deref(), Some("pw@on/argv"));
+        assert_eq!(env("PGUSER").as_deref(), Some("app user"));
+        assert_eq!(env("PGPORT").as_deref(), Some("5432"));
+
+        let interactive = provider.query_client_command(&params, None).unwrap();
+        assert_eq!(interactive.get_args().collect::<Vec<_>>(), ["-w"]);
     }
 }
