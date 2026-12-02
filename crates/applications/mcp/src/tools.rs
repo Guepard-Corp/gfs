@@ -1246,20 +1246,14 @@ async fn start_or_restart(
             .remove_instance(instance_id)
             .await
             .map_err(|e| to_error_data(e.to_string()))?;
-        let mut definition = provider
-            .require_container()
-            .map_err(|e| to_error_data(e.to_string()))?
-            .definition_with_overrides(&config.compute_params());
-        if let Some(ref env) = config.environment
-            && !env.database_version.is_empty()
-        {
-            let base = definition
-                .image
-                .split(':')
-                .next()
-                .unwrap_or(&definition.image);
-            definition.image = format!("{}:{}", base, env.database_version);
-        }
+        let mut definition =
+            gfs_domain::usecases::repository::instance_definition::rebuilt_instance_definition(
+                provider
+                    .require_container()
+                    .map_err(|e| to_error_data(e.to_string()))?,
+                &config,
+                &gfs_domain::model::config::RepoCredentials::load(repo_path),
+            );
         data_dir::prepare_for_database_provider(provider.name(), std::path::Path::new(&active))
             .map_err(|e| to_error_data(format!("failed to prepare data dir '{active}': {e}")))?;
         definition.host_data_dir = Some(std::path::PathBuf::from(&active));
@@ -1723,6 +1717,7 @@ async fn do_query(args: &serde_json::Value) -> Result<CallToolResult, McpError> 
             "postgres" => "POSTGRES_DB",
             "mysql" => "MYSQL_DATABASE",
             "clickhouse" => "CLICKHOUSE_DB",
+            "mongodb" => "MONGO_INITDB_DATABASE",
             _ => "DATABASE", // fallback for future providers
         };
 

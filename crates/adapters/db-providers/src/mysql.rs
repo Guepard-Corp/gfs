@@ -36,6 +36,7 @@ impl MysqlProvider {
 
     fn definition_impl() -> ComputeDefinition {
         ComputeDefinition {
+            profile: Default::default(),
             resources: None,
             labels: Default::default(),
             image: DEFAULT_IMAGE.to_string(),
@@ -422,6 +423,7 @@ impl ContainerProvider for MysqlProvider {
         match format {
             "sql" => Ok(ExportSpec {
                 definition: ComputeDefinition {
+                    profile: Default::default(),
                     resources: None,
                     labels: Default::default(),
                     image: self.definition().image,
@@ -445,6 +447,7 @@ impl ContainerProvider for MysqlProvider {
             }),
             "schema" => Ok(ExportSpec {
                 definition: ComputeDefinition {
+                    profile: Default::default(),
                     resources: None,
                     labels: Default::default(),
                     image: self.definition().image,
@@ -484,6 +487,7 @@ impl ContainerProvider for MysqlProvider {
         match format {
             "sql" => Ok(ImportSpec {
                 definition: ComputeDefinition {
+                    profile: Default::default(),
                     resources: None,
                     labels: Default::default(),
                     image: self.definition().image,
@@ -576,6 +580,7 @@ MYSQL_PWD="{password}" mysqldump -h {host} -P {port} -u root --no-data --skip-co
 
         Ok(Some(SchemaExtractionSpec {
             definition: ComputeDefinition {
+                profile: Default::default(),
                 resources: None,
                 labels: Default::default(),
                 image: self.definition().image,

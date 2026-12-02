@@ -98,6 +98,7 @@ impl PostgresqlProvider {
 
     fn definition_impl() -> ComputeDefinition {
         ComputeDefinition {
+            profile: Default::default(),
             resources: None,
             labels: Default::default(),
             image: DEFAULT_IMAGE.to_string(),
@@ -243,6 +244,7 @@ fn shell_single_quote(s: &str) -> String {
 /// set and the data exchange directory mounted at `data_dir`.
 fn sidecar_definition(image: String, password: &str, data_dir: &str) -> ComputeDefinition {
     ComputeDefinition {
+        profile: Default::default(),
         resources: None,
         labels: Default::default(),
         image,

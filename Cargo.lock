@@ -1495,11 +1495,14 @@ dependencies = [
 name = "gfs-db-providers"
 version = "0.5.5"
 dependencies = [
+ "gfs-compute-docker",
  "gfs-domain",
+ "gfs-storage-file",
  "postgres-protocol",
  "rusqlite",
  "serde_json",
  "tempfile",
+ "tokio",
  "tracing",
 ]
 
@@ -1511,6 +1514,7 @@ dependencies = [
  "async-trait",
  "bincode",
  "chrono",
+ "getrandom 0.2.17",
  "libc",
  "serde",
  "serde_json",
@@ -1520,6 +1524,7 @@ dependencies = [
  "tokio",
  "toml",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

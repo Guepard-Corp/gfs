@@ -613,6 +613,7 @@ mod tests {
     impl ContainerProvider for MockProvider {
         fn definition(&self) -> ComputeDefinition {
             ComputeDefinition {
+                profile: Default::default(),
                 resources: None,
                 labels: Default::default(),
                 image: "postgres:17".into(),

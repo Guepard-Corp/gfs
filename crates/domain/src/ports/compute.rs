@@ -401,6 +401,27 @@ pub struct ComputeDefinition {
     /// deserialises to.
     #[serde(default)]
     pub resources: Option<ComputeResources>,
+
+    #[serde(default)]
+    pub profile: InstanceProfile,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InstanceProfile {
+    #[serde(default)]
+    pub name_prefix: Option<String>,
+    #[serde(default)]
+    pub run_as: Option<InstanceUser>,
+    #[serde(default)]
+    pub readiness_command: Option<String>,
+    #[serde(default)]
+    pub host_user_group: Option<i64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InstanceUser {
+    pub uid: i64,
+    pub fs_group: i64,
 }
 
 /// A single port mapping (host port optional; container port required).
@@ -1115,6 +1136,7 @@ mod tests {
     #[test]
     fn definition_round_trips_with_a_declaration() {
         let json = serde_json::to_string(&ComputeDefinition {
+            profile: Default::default(),
             image: "postgres:17".into(),
             env: vec![],
             ports: vec![],

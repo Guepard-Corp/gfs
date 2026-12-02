@@ -10,10 +10,13 @@
 //! with no container to provision.
 
 pub mod clickhouse;
+pub mod elasticsearch;
+pub mod mongodb;
 pub mod mysql;
 mod pg_page;
 pub mod postgresql;
 pub mod sqlite;
+mod uri;
 
 use gfs_domain::ports::database_provider::{DatabaseProviderRegistry, Result};
 
@@ -24,6 +27,8 @@ pub fn register_all(registry: &impl DatabaseProviderRegistry) -> Result<()> {
     postgresql::register(registry)?;
     mysql::register(registry)?;
     clickhouse::register(registry)?;
+    mongodb::register(registry)?;
+    elasticsearch::register(registry)?;
     sqlite::register(registry)?;
     Ok(())
 }

@@ -713,6 +713,7 @@ GFS_SCHEMA_COLUMNS
     impl ContainerProvider for MockSchemaProvider {
         fn definition(&self) -> ComputeDefinition {
             ComputeDefinition {
+                profile: Default::default(),
                 resources: None,
                 labels: Default::default(),
                 image: "mock:latest".into(),
@@ -803,6 +804,7 @@ GFS_SCHEMA_COLUMNS
         let provider = MockSchemaProvider {
             schema_spec: Some(SchemaExtractionSpec {
                 definition: ComputeDefinition {
+                    profile: Default::default(),
                     resources: None,
                     labels: Default::default(),
                     image: "postgres:latest".into(),
@@ -949,6 +951,7 @@ CREATE TABLE public.users (
         let provider = MockSchemaProvider {
             schema_spec: Some(SchemaExtractionSpec {
                 definition: ComputeDefinition {
+                    profile: Default::default(),
                     resources: None,
                     labels: Default::default(),
                     image: "postgres:latest".into(),
@@ -1032,6 +1035,7 @@ GFS_SCHEMA_COLUMNS
         let provider = MockSchemaProvider {
             schema_spec: Some(SchemaExtractionSpec {
                 definition: ComputeDefinition {
+                    profile: Default::default(),
                     resources: None,
                     labels: Default::default(),
                     image: "postgres:latest".into(),
@@ -1088,6 +1092,7 @@ GFS_SCHEMA_COLUMNS
         let provider = MockSchemaProvider {
             schema_spec: Some(SchemaExtractionSpec {
                 definition: ComputeDefinition {
+                    profile: Default::default(),
                     resources: None,
                     labels: Default::default(),
                     image: "postgres:latest".into(),
