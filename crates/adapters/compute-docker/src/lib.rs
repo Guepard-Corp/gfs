@@ -193,6 +193,17 @@ fn container_user(
     None
 }
 
+fn with_declared_group(requested: Option<&str>, declared_group: Option<i64>) -> Option<String> {
+    let requested = requested?;
+    match declared_group {
+        Some(group) if !is_root_user(requested) => {
+            let uid = requested.split(':').next().unwrap_or(requested);
+            Some(format!("{uid}:{group}"))
+        }
+        _ => Some(requested.to_owned()),
+    }
+}
+
 /// Whether a docker `--user` value names uid 0, in `uid`, `uid:gid` or `root` form.
 fn is_root_user(user: &str) -> bool {
     let uid = user.split(':').next().unwrap_or(user).trim();
@@ -893,7 +904,15 @@ impl Compute for DockerCompute {
         };
 
         let identity = container_identity(
-            container_user(root_owned_bind_root, has_bind, definition.user.as_deref()),
+            container_user(
+                root_owned_bind_root,
+                has_bind,
+                with_declared_group(
+                    definition.user.as_deref(),
+                    definition.profile.host_user_group,
+                )
+                .as_deref(),
+            ),
             self.image_drops_to_run_as(&definition.image).await,
         );
         let env: Vec<String> = env
@@ -2108,7 +2127,32 @@ mod container_identity_tests {
 
 #[cfg(test)]
 mod container_user_tests {
-    use super::{container_user, is_root_user};
+    use super::{container_user, is_root_user, with_declared_group};
+
+    #[test]
+    fn the_host_uid_runs_with_the_group_the_provider_declares() {
+        assert_eq!(
+            with_declared_group(Some("501:20"), Some(0)),
+            Some("501:0".to_owned())
+        );
+        assert_eq!(
+            with_declared_group(Some("501"), Some(0)),
+            Some("501:0".to_owned())
+        );
+    }
+
+    #[test]
+    fn without_a_declared_group_or_for_root_the_requested_user_stands() {
+        assert_eq!(
+            with_declared_group(Some("501:20"), None),
+            Some("501:20".to_owned())
+        );
+        assert_eq!(
+            with_declared_group(Some("0:0"), Some(1000)),
+            Some("0:0".to_owned())
+        );
+        assert_eq!(with_declared_group(None, Some(0)), None);
+    }
 
     const HOST_UID: Option<&str> = Some("501:20");
 

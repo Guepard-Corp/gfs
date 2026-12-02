@@ -11,6 +11,8 @@ use gfs_domain::ports::database_provider::{
 };
 use gfs_domain::utils::shell::shell_single_quote;
 
+use crate::uri::percent_encode;
+
 const NAME: &str = "elasticsearch";
 const DEFAULT_IMAGE: &str = "docker.elastic.co/elasticsearch/elasticsearch:8.15.3";
 const DEFAULT_PORT: u16 = 9200;
@@ -20,6 +22,7 @@ const ENV_PASSWORD: &str = "ELASTIC_PASSWORD";
 const USER: &str = "elastic";
 const NAME_PREFIX: &str = "gfs-elasticsearch";
 const ELASTICSEARCH_UID: i64 = 1000;
+const ROOT_GROUP: i64 = 0;
 
 const BULK_FORMAT: &str = "ndjson";
 const DUMP_FILENAME: &str = "dump.ndjson.gz";
@@ -48,6 +51,7 @@ const FIELDS_AWK: &str = include_str!("scripts/elasticsearch_fields.awk");
 const EXPORT_SCRIPT: &str = include_str!("scripts/elasticsearch_export.sh");
 const IMPORT_SCRIPT: &str = include_str!("scripts/elasticsearch_import.sh");
 const HITS_AWK: &str = include_str!("scripts/elasticsearch_hits.awk");
+const BULK_AWK: &str = include_str!("scripts/elasticsearch_bulk.awk");
 
 #[derive(Debug)]
 pub struct ElasticsearchProvider;
@@ -101,6 +105,7 @@ impl ElasticsearchProvider {
                     fs_group: ELASTICSEARCH_UID,
                 }),
                 readiness_command: Some(READINESS_PROBE.to_string()),
+                host_user_group: Some(ROOT_GROUP),
             },
         }
     }
@@ -218,7 +223,7 @@ impl DatabaseProvider for ElasticsearchProvider {
     ) -> std::result::Result<String, ProviderError> {
         Ok(format!(
             "http://{USER}:{}@{}:{}",
-            Self::password(params)?,
+            percent_encode(Self::password(params)?),
             params.host,
             params.port
         ))
@@ -344,7 +349,7 @@ impl ContainerProvider for ElasticsearchProvider {
             )));
         }
         Ok(format!(
-            "{curl} <<'{BODY_DELIMITER}'\n{}{BODY_DELIMITER}",
+            "{{ {curl}; }} <<'{BODY_DELIMITER}'\n{}{BODY_DELIMITER}",
             request.body
         ))
     }
@@ -392,6 +397,7 @@ impl ContainerProvider for ElasticsearchProvider {
             format!("cat {input}")
         };
         let command = IMPORT_SCRIPT
+            .replace("@BULK@", BULK_AWK.trim_end())
             .replace("@BASE_URL@", &Self::base_url(params))
             .replace("@READ_INPUT@", &read_input);
         Ok(ImportSpec {
@@ -464,6 +470,29 @@ mod tests {
             Some("-Xms512m -Xmx512m")
         );
         assert_eq!(value_of("ELASTIC_PASSWORD"), None);
+    }
+
+    #[test]
+    fn the_connection_string_escapes_a_password_the_caller_chose() {
+        let params = ConnectionParams {
+            host: "db.example.com".to_string(),
+            port: 19200,
+            env: vec![(ENV_PASSWORD.to_string(), "p@ss/w:rd".to_string())],
+        };
+
+        assert_eq!(
+            ElasticsearchProvider::new()
+                .connection_string(&params)
+                .unwrap(),
+            "http://elastic:p%40ss%2Fw%3Ard@db.example.com:19200"
+        );
+    }
+
+    #[test]
+    fn on_docker_the_host_user_runs_in_the_root_group_the_image_needs() {
+        let profile = ElasticsearchProvider::new().definition().profile;
+
+        assert_eq!(profile.host_user_group, Some(0));
     }
 
     #[test]
@@ -616,6 +645,186 @@ mod tests {
         assert!(command.contains("<<'GFS_ELASTICSEARCH_BODY_EOF'\n{\"size\":1}\n"));
     }
 
+    #[cfg(unix)]
+    fn run_with_fake_curl(command: &str, stdin: &str) -> (std::process::Output, String) {
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir().unwrap();
+        let received = directory.path().join("received");
+        let curl = directory.path().join("curl");
+        std::fs::write(
+            &curl,
+            format!("#!/bin/sh\ncat > '{}'\nprintf 200\n", received.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&curl, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = format!(
+            "{}:{}",
+            directory.path().display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let mut child = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(command)
+            .env("PATH", path)
+            .env("ELASTIC_PASSWORD", "s3cret")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(stdin.as_bytes())
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        let body = std::fs::read_to_string(&received).unwrap_or_default();
+        (output, body)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_in_instance_request_hands_its_body_to_curl() {
+        let command = ElasticsearchProvider::new()
+            .query_in_instance_command("POST /t/_search\n{\"size\":1}", None)
+            .unwrap();
+
+        let (output, body) = run_with_fake_curl(&command, "");
+
+        assert!(output.status.success());
+        assert_eq!(body, "{\"size\":1}\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_in_instance_stdin_request_hands_its_body_to_curl() {
+        let command = ElasticsearchProvider::new()
+            .query_in_instance_stdin_command("POST /t/_search\n{\"size\":1}", None)
+            .unwrap();
+
+        let (output, body) = run_with_fake_curl(&command.command, &command.stdin);
+
+        assert!(output.status.success());
+        assert_eq!(body, "{\"size\":1}\n");
+    }
+
+    #[cfg(unix)]
+    struct ImportRun {
+        status: std::process::ExitStatus,
+        requests: String,
+        bulk: String,
+    }
+
+    #[cfg(unix)]
+    fn import_with_fake_curl(dump: &str, existing: &str) -> ImportRun {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir().unwrap();
+        let dump_path = directory.path().join("dump.ndjson");
+        std::fs::write(&dump_path, dump).unwrap();
+        let curl = directory.path().join("curl");
+        std::fs::write(
+            &curl,
+            r#"#!/bin/sh
+method=GET; data=""; head=no; url=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -X) method="$2"; shift ;;
+    -I) head=yes ;;
+    --data-binary) data="$2"; shift ;;
+    -u|-H|-m|-o|-w) shift ;;
+    http*) url="$1" ;;
+  esac
+  shift
+done
+if [ "$head" = yes ]; then
+  case " $EXISTING " in *" ${url##*/} "*) printf 200 ;; *) printf 404 ;; esac
+  exit 0
+fi
+echo "$method ${url#http://db.example.com:19200}" >> "$REQUESTS"
+case "$url" in *_bulk*) cat "${data#@}" >> "$BULK" ;; esac
+printf '{"errors":false}'
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&curl, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let command = ElasticsearchProvider::new()
+            .import_spec(&params(), "ndjson", "dump.ndjson")
+            .unwrap()
+            .command
+            .replace("/data/dump.ndjson", &dump_path.display().to_string());
+        let requests = directory.path().join("requests");
+        let bulk = directory.path().join("bulk");
+        let status = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(command)
+            .env(
+                "PATH",
+                format!(
+                    "{}:{}",
+                    directory.path().display(),
+                    std::env::var("PATH").unwrap_or_default()
+                ),
+            )
+            .env("ELASTIC_PASSWORD", "s3cret")
+            .env("EXISTING", existing)
+            .env("REQUESTS", &requests)
+            .env("BULK", &bulk)
+            .status()
+            .unwrap();
+        ImportRun {
+            status,
+            requests: std::fs::read_to_string(requests).unwrap_or_default(),
+            bulk: std::fs::read_to_string(bulk).unwrap_or_default(),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_import_loads_only_the_documents_of_the_indices_it_created() {
+        let dump = [
+            r#"{"gfs_index":"tickets","mappings":{}}"#,
+            r#"{"index":{"_index":"tickets","_id":"t1"}}"#,
+            r#"{"subject":"newer in the target"}"#,
+            r#"{"gfs_index":"fresh","mappings":{}}"#,
+            r#"{"index":{"_index":"fresh","_id":"f1"}}"#,
+            r#"{"gfs_index":"looks like a header","n":1}"#,
+            r#"{"index":{"_index":"undeclared","_id":"u1"}}"#,
+            r#"{"n":2}"#,
+            "",
+        ]
+        .join("\n");
+
+        let run = import_with_fake_curl(&dump, "tickets");
+
+        assert!(run.status.success());
+        assert_eq!(run.requests, "PUT /fresh\nPOST /_bulk?refresh=wait_for\n");
+        assert_eq!(
+            run.bulk,
+            "{\"index\":{\"_index\":\"fresh\",\"_id\":\"f1\"}}\n{\"gfs_index\":\"looks like a header\",\"n\":1}\n"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_import_refuses_an_index_name_that_would_address_another_api_path() {
+        let dump = "{\"gfs_index\":\"_security/user/eve\",\"mappings\":{}}\n";
+
+        let run = import_with_fake_curl(dump, "");
+
+        assert!(!run.status.success());
+        assert_eq!(run.requests, "");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_import_refuses_a_line_that_is_neither_header_nor_action() {
+        let run = import_with_fake_curl("{\"hello\":1}\n", "");
+
+        assert!(!run.status.success());
+        assert_eq!(run.requests, "");
+    }
+
     #[test]
     fn a_body_that_would_close_the_heredoc_is_refused_instead_of_run_as_shell() {
         let result = ElasticsearchProvider::new().query_in_instance_command(
@@ -761,14 +970,9 @@ mod tests {
                 .command
                 .contains("gzip -dc '/data/tickets.ndjson.gz' >")
         );
-        assert!(
-            plain
-                .command
-                .contains("[ \"$existing\" = \"404\" ] || continue")
-        );
         assert!(plain.command.contains("/_bulk?refresh=wait_for"));
         assert!(plain.command.contains("*[!a-z0-9._+-]*"));
-        for placeholder in ["@BASE_URL@", "@READ_INPUT@"] {
+        for placeholder in ["@BASE_URL@", "@READ_INPUT@", "@BULK@"] {
             assert!(!plain.command.contains(placeholder), "left {placeholder}");
         }
         assert!(!plain.command.contains("s3cret"));

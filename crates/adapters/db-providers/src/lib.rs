@@ -16,6 +16,7 @@ pub mod mysql;
 mod pg_page;
 pub mod postgresql;
 pub mod sqlite;
+mod uri;
 
 use gfs_domain::ports::database_provider::{DatabaseProviderRegistry, Result};
 

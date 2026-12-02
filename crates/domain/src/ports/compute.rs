@@ -414,6 +414,8 @@ pub struct InstanceProfile {
     pub run_as: Option<InstanceUser>,
     #[serde(default)]
     pub readiness_command: Option<String>,
+    #[serde(default)]
+    pub host_user_group: Option<i64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

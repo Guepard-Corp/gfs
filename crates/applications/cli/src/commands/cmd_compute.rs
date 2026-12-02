@@ -488,10 +488,12 @@ async fn start_restart_or_recreate(
     compute.stop(instance_id).await?;
     compute.remove_instance(instance_id).await?;
 
-    let mut definition = provider
-        .require_container()?
-        .definition_with_overrides(&config.compute_params());
-    definition.image = config.instance_image(&definition.image);
+    let mut definition =
+        gfs_domain::usecases::repository::instance_definition::rebuilt_instance_definition(
+            provider.require_container()?,
+            &config,
+            &gfs_domain::model::config::RepoCredentials::load(repo_path),
+        );
     data_dir::prepare_for_database_provider(provider.name(), std::path::Path::new(&active))
         .with_context(|| format!("failed to prepare data dir '{active}'"))?;
     definition.host_data_dir = Some(std::path::PathBuf::from(&active));

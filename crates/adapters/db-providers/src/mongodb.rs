@@ -9,6 +9,8 @@ use gfs_domain::ports::database_provider::{
 };
 use gfs_domain::utils::shell::shell_single_quote;
 
+use crate::uri::percent_encode;
+
 const NAME: &str = "mongodb";
 const DEFAULT_IMAGE: &str = "mongo:7.0";
 const DEFAULT_PORT: u16 = 27017;
@@ -86,7 +88,8 @@ impl MongodbProvider {
             profile: InstanceProfile {
                 name_prefix: Some(NAME_PREFIX.to_string()),
                 run_as: None,
-                readiness_command: Some(PING_PROBE.to_string()),
+                readiness_command: None,
+                host_user_group: None,
             },
         }
     }
@@ -185,17 +188,6 @@ impl MongodbProvider {
             Err(ProviderError::UnsupportedFormat(format.to_string()))
         }
     }
-}
-
-fn percent_encode(text: &str) -> String {
-    text.bytes()
-        .map(|byte| match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
-                (byte as char).to_string()
-            }
-            other => format!("%{other:02X}"),
-        })
-        .collect()
 }
 
 fn files_have_same_bytes(left: &std::path::Path, right: &std::path::Path) -> std::io::Result<bool> {
@@ -493,10 +485,8 @@ mod tests {
 
         assert_eq!(profile.name_prefix.as_deref(), Some("gfs-mongodb"));
         assert_eq!(profile.run_as, None);
-        assert_eq!(
-            profile.readiness_command.as_deref(),
-            Some(MongodbProvider::new().container_startup_probes()[0])
-        );
+        assert_eq!(profile.readiness_command, None);
+        assert_eq!(profile.host_user_group, None);
     }
 
     #[test]

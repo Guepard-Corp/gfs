@@ -3810,21 +3810,29 @@ mod tests {
     #[test]
     fn the_readiness_probe_runs_the_command_the_provider_declares() {
         use gfs_domain::ports::database_provider::ContainerProvider;
-        for definition in [
-            gfs_db_providers::mongodb::MongodbProvider::new().definition(),
-            gfs_db_providers::elasticsearch::ElasticsearchProvider::new().definition(),
-        ] {
-            let declared = definition.profile.readiness_command.clone().unwrap();
+        let definition = gfs_db_providers::elasticsearch::ElasticsearchProvider::new().definition();
+        let declared = definition.profile.readiness_command.clone().unwrap();
 
-            let pod = provider_pod(mirrored(definition));
+        let pod = provider_pod(mirrored(definition));
 
-            let probe = pod.containers[0].readiness_probe.clone().unwrap();
-            assert_eq!(
-                probe.exec.unwrap().command.unwrap(),
-                vec!["sh".to_string(), "-c".to_string(), declared]
-            );
-            assert!(probe.tcp_socket.is_none());
-        }
+        let probe = pod.containers[0].readiness_probe.clone().unwrap();
+        assert_eq!(
+            probe.exec.unwrap().command.unwrap(),
+            vec!["sh".to_string(), "-c".to_string(), declared]
+        );
+        assert!(probe.tcp_socket.is_none());
+    }
+
+    #[test]
+    fn the_mongodb_pod_is_ready_once_its_port_accepts_connections() {
+        use gfs_domain::ports::database_provider::ContainerProvider;
+        let definition = gfs_db_providers::mongodb::MongodbProvider::new().definition();
+
+        let pod = provider_pod(mirrored(definition));
+
+        let probe = pod.containers[0].readiness_probe.clone().unwrap();
+        assert!(probe.exec.is_none());
+        assert!(probe.tcp_socket.is_some());
     }
 
     #[test]

@@ -1,7 +1,7 @@
 set -eu
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
-es() { curl -sS -m 60 -u "elastic:$ELASTIC_PASSWORD" "http://127.0.0.1:9200$1"; }
+es() { curl -sS -f -m 60 -u "elastic:$ELASTIC_PASSWORD" "http://127.0.0.1:9200$1"; }
 cat > "$work/common.awk" <<'GFS_COMMON_AWK'
 @COMMON@
 GFS_COMMON_AWK
