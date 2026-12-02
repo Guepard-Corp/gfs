@@ -40,6 +40,12 @@ pub enum InitRepoError {
         version: String,
         supported: String,
     },
+
+    #[error("the {provider} database never started accepting connections: {source}")]
+    NotReady {
+        provider: String,
+        source: ComputeError,
+    },
 }
 
 /// Optional initial database credentials applied to the provisioned container's env.
@@ -573,7 +579,11 @@ impl<R: DatabaseProviderRegistry> InitRepositoryUseCase<R> {
             container.container_startup_probes(),
             container.container_startup_probe_attempts(),
         )
-        .await?;
+        .await
+        .map_err(|source| InitRepoError::NotReady {
+            provider: provider.name().to_string(),
+            source,
+        })?;
 
         self.refuse_a_workspace_the_container_cannot_see(
             repo_path,
@@ -1366,7 +1376,9 @@ mod tests {
             .await
             .expect_err("init must not succeed");
         assert!(
-            err.to_string().contains("startup probe failed"),
+            err.to_string()
+                .contains("the postgres database never started")
+                && err.to_string().contains("startup probe failed"),
             "unexpected error: {err}"
         );
     }
