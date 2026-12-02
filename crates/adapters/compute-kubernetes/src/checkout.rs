@@ -275,7 +275,7 @@ fn apply_repo_credentials_to_env(env: &mut [EnvVar], creds: &RepoCredentials) {
         .filter(|s| !s.is_empty())
     {
         for e in env.iter_mut() {
-            if e.name.contains("DB") || e.name.contains("DATABASE") {
+            if gfs_domain::utils::credential_env::is_database_name_env(&e.name) {
                 e.default = Some(db.to_string());
             }
         }
@@ -646,6 +646,7 @@ mod tests {
 
         fn definition(&self) -> ComputeDefinition {
             ComputeDefinition {
+                profile: Default::default(),
                 resources: None,
                 image: "postgres:17".into(),
                 env: vec![EnvVar {

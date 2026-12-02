@@ -788,7 +788,9 @@ impl Compute for DockerCompute {
         }
 
         let image_name = definition.image.to_ascii_lowercase();
-        let prefix = if image_name.contains("mysql") {
+        let prefix = if let Some(prefix) = definition.profile.name_prefix.as_deref() {
+            prefix
+        } else if image_name.contains("mysql") {
             "gfs-mysql"
         } else if image_name.contains("clickhouse") {
             "gfs-clickhouse"

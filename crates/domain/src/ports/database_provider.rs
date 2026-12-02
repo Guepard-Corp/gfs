@@ -794,6 +794,10 @@ pub trait ContainerProvider: Send + Sync {
         &[]
     }
 
+    fn container_startup_probe_attempts(&self) -> u32 {
+        120
+    }
+
     /// Describe how to export data in the given format as a sidecar task.
     ///
     /// Returns a [`ComputeDefinition`] for the tool sidecar, the shell command
@@ -1042,6 +1046,7 @@ mod tests {
     impl ContainerProvider for TestProvider {
         fn definition(&self) -> ComputeDefinition {
             ComputeDefinition {
+                profile: Default::default(),
                 resources: None,
                 labels: Default::default(),
                 image: "test:latest".into(),
@@ -1119,6 +1124,7 @@ mod tests {
             name: "test".into(),
         };
         let def = ComputeDefinition {
+            profile: Default::default(),
             resources: None,
             labels: Default::default(),
             image: "postgres:16".into(),
@@ -1133,6 +1139,7 @@ mod tests {
         };
         assert_eq!(provider.version_from_image(&def), "16");
         let def_latest = ComputeDefinition {
+            profile: Default::default(),
             resources: None,
             labels: Default::default(),
             image: "postgres".into(),
@@ -1146,6 +1153,15 @@ mod tests {
             args: vec![],
         };
         assert_eq!(provider.version_from_image(&def_latest), "latest");
+    }
+
+    #[test]
+    fn test_provider_default_startup_probe_attempts_is_a_minute() {
+        let provider = TestProvider {
+            name: "test".into(),
+        };
+
+        assert_eq!(provider.container_startup_probe_attempts(), 120);
     }
 
     #[test]

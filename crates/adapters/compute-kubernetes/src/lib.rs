@@ -352,6 +352,20 @@ fn postgres_readiness_command(port: i32) -> Vec<String> {
     ]
 }
 
+fn pod_security_context_for(def: &ComputeDefinition) -> PodSecurityContext {
+    match def.profile.run_as {
+        Some(user) => PodSecurityContext {
+            run_as_user: Some(user.uid),
+            fs_group: Some(user.fs_group),
+            ..Default::default()
+        },
+        None => PodSecurityContext {
+            run_as_user: Some(0),
+            ..Default::default()
+        },
+    }
+}
+
 /// Name of the engine container in every instance pod (see `statefulset_manifest`).
 const DB_CONTAINER_NAME: &str = "db";
 
@@ -498,7 +512,9 @@ fn ensure_dns_label(s: &str) -> String {
 
 fn instance_name_from_definition(def: &ComputeDefinition) -> String {
     let image = def.image.to_ascii_lowercase();
-    let prefix = if image.contains("postgres") {
+    let prefix = if let Some(prefix) = def.profile.name_prefix.as_deref() {
+        prefix
+    } else if image.contains("postgres") {
         "gfs-pg"
     } else if image.contains("mysql") {
         "gfs-mysql"
@@ -1204,7 +1220,11 @@ impl KubernetesCompute {
             let is_mysql = ["mysql", "maria", "percona"]
                 .iter()
                 .any(|f| image.contains(f));
-            let exec_command: Option<Vec<String>> = if is_postgres {
+            let exec_command: Option<Vec<String>> = if let Some(command) =
+                def.profile.readiness_command.as_deref()
+            {
+                Some(vec!["sh".into(), "-c".into(), command.to_string()])
+            } else if is_postgres {
                 // pg_isready exits 0 only once the server accepts connections; it
                 // reports "rejecting" (57P03) throughout initdb/WAL recovery.
                 //
@@ -1322,10 +1342,7 @@ impl KubernetesCompute {
                         // NOTE: restricted Pod-Security-Admission clusters that forbid
                         // runAsUser=0 need a non-root postgres image or an fsGroup-based
                         // volume chown instead of this root entrypoint.
-                        security_context: Some(PodSecurityContext {
-                            run_as_user: Some(0),
-                            ..Default::default()
-                        }),
+                        security_context: Some(pod_security_context_for(def)),
                         init_containers: if init_containers.is_empty() {
                             None
                         } else {
@@ -2762,6 +2779,7 @@ mod tests {
 
     fn definition_with_env(env: Vec<EnvVar>) -> ComputeDefinition {
         ComputeDefinition {
+            profile: Default::default(),
             resources: None,
             labels: Default::default(),
             image: "postgres:17".into(),
@@ -3743,6 +3761,84 @@ mod tests {
         let pod = pod_spec_with_tls("guepard/gfs-postgres:17", Some("db-tls"));
         let run_as = pod.security_context.and_then(|c| c.run_as_user);
         assert_eq!(run_as, Some(0));
+    }
+
+    fn provider_pod(definition: ComputeDefinition) -> PodSpec {
+        KubernetesCompute::statefulset_manifest_in("gfs", "gfs-db-1", &definition, None)
+            .spec
+            .unwrap()
+            .template
+            .spec
+            .unwrap()
+    }
+
+    fn mirrored(mut definition: ComputeDefinition) -> ComputeDefinition {
+        definition.image = "registry.example.com/engines/search-engine:8.15.3".into();
+        definition
+    }
+
+    #[test]
+    fn the_elasticsearch_pod_runs_as_uid_1000_because_the_provider_declares_it_whatever_the_image()
+    {
+        use gfs_domain::ports::database_provider::ContainerProvider;
+        let definition = gfs_db_providers::elasticsearch::ElasticsearchProvider::new().definition();
+
+        let pod = provider_pod(mirrored(definition));
+
+        let context = pod.security_context.unwrap();
+        assert_eq!(context.run_as_user, Some(1000));
+        assert_eq!(context.fs_group, Some(1000));
+    }
+
+    #[test]
+    fn the_mongodb_pod_starts_as_root_because_its_provider_declares_no_user() {
+        use gfs_domain::ports::database_provider::ContainerProvider;
+        let definition = gfs_db_providers::mongodb::MongodbProvider::new().definition();
+
+        let pod = provider_pod(mirrored(definition));
+
+        assert_eq!(pod.security_context.unwrap().run_as_user, Some(0));
+    }
+
+    #[test]
+    fn an_image_named_elasticsearch_without_a_declaration_runs_as_root_like_any_other() {
+        let pod = pod_spec_with_tls("docker.elastic.co/elasticsearch/elasticsearch:8.15.3", None);
+
+        assert_eq!(pod.security_context.unwrap().run_as_user, Some(0));
+    }
+
+    #[test]
+    fn the_readiness_probe_runs_the_command_the_provider_declares() {
+        use gfs_domain::ports::database_provider::ContainerProvider;
+        for definition in [
+            gfs_db_providers::mongodb::MongodbProvider::new().definition(),
+            gfs_db_providers::elasticsearch::ElasticsearchProvider::new().definition(),
+        ] {
+            let declared = definition.profile.readiness_command.clone().unwrap();
+
+            let pod = provider_pod(mirrored(definition));
+
+            let probe = pod.containers[0].readiness_probe.clone().unwrap();
+            assert_eq!(
+                probe.exec.unwrap().command.unwrap(),
+                vec!["sh".to_string(), "-c".to_string(), declared]
+            );
+            assert!(probe.tcp_socket.is_none());
+        }
+    }
+
+    #[test]
+    fn the_instance_name_takes_the_prefix_the_provider_declares() {
+        use gfs_domain::ports::database_provider::ContainerProvider;
+        let mongodb = gfs_db_providers::mongodb::MongodbProvider::new().definition();
+        let elasticsearch =
+            gfs_db_providers::elasticsearch::ElasticsearchProvider::new().definition();
+
+        assert!(instance_name_from_definition(&mirrored(mongodb)).starts_with("gfs-mongodb-"));
+        assert!(
+            instance_name_from_definition(&mirrored(elasticsearch))
+                .starts_with("gfs-elasticsearch-")
+        );
     }
 
     #[test]

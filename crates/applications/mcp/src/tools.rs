@@ -1250,6 +1250,8 @@ async fn start_or_restart(
             .require_container()
             .map_err(|e| to_error_data(e.to_string()))?
             .definition_with_overrides(&config.compute_params());
+        gfs_domain::model::config::RepoCredentials::load(repo_path)
+            .apply_to_env(&mut definition.env);
         if let Some(ref env) = config.environment
             && !env.database_version.is_empty()
         {
@@ -1723,6 +1725,7 @@ async fn do_query(args: &serde_json::Value) -> Result<CallToolResult, McpError> 
             "postgres" => "POSTGRES_DB",
             "mysql" => "MYSQL_DATABASE",
             "clickhouse" => "CLICKHOUSE_DB",
+            "mongodb" => "MONGO_INITDB_DATABASE",
             _ => "DATABASE", // fallback for future providers
         };
 

@@ -5,7 +5,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::model::errors::RepoError;
 use crate::model::layout::{CONFIG_FILE, GFS_DIR};
-use crate::ports::compute::ComputeResources;
+use crate::ports::compute::{ComputeResources, EnvVar};
+use crate::utils::credential_env::{is_database_name_env, is_password_env};
 
 /// Whether a runtime provider string names a Kubernetes-family backend.
 ///
@@ -271,7 +272,7 @@ impl GfsConfig {
 /// the same user/password/db. Without it, a recreated container's startup probe
 /// connects as the default role and fails for custom-credential repos. Kept out
 /// of `EnvironmentConfig` to avoid churning its many construction sites.
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Clone, Serialize, Deserialize, Default)]
 pub struct RepoCredentials {
     #[serde(default)]
     pub user: Option<String>,
@@ -330,6 +331,34 @@ impl RepoCredentials {
 
     pub fn is_empty(&self) -> bool {
         self.user.is_none() && self.password.is_none() && self.name.is_none()
+    }
+
+    pub fn apply_to_env(&self, env: &mut [EnvVar]) {
+        for variable in env.iter_mut() {
+            let value = if is_password_env(&variable.name) {
+                &self.password
+            } else if is_database_name_env(&variable.name) {
+                &self.name
+            } else if variable.name.contains("USER") {
+                &self.user
+            } else {
+                continue;
+            };
+            if let Some(value) = value {
+                variable.default = Some(value.clone());
+            }
+        }
+    }
+}
+
+impl fmt::Debug for RepoCredentials {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("RepoCredentials")
+            .field("user", &self.user)
+            .field("password", &self.password.as_ref().map(|_| "<redacted>"))
+            .field("name", &self.name)
+            .finish()
     }
 }
 

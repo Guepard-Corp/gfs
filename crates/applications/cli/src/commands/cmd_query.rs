@@ -118,6 +118,7 @@ pub async fn run(
             "postgres" => "POSTGRES_DB",
             "mysql" => "MYSQL_DATABASE",
             "clickhouse" => "CLICKHOUSE_DB",
+            "mongodb" => "MONGO_INITDB_DATABASE",
             _ => "DATABASE", // fallback for future providers
         };
 
@@ -158,6 +159,8 @@ fn run_client(
                  - PostgreSQL: install postgresql client tools (psql)\n  \
                  - MySQL: install mysql client tools\n  \
                  - ClickHouse: install clickhouse client tools (clickhouse-client)\n  \
+                 - MongoDB: install mongosh\n  \
+                 - Elasticsearch: install curl\n  \
                  - SQLite: install sqlite3 (only the interactive shell needs it; \
                    gfs itself uses a linked engine)",
                 client_name
