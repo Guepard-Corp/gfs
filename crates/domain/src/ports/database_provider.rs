@@ -677,11 +677,11 @@ impl dyn DatabaseProvider + '_ {
 pub trait ContainerProvider: Send + Sync {
     /// Extract version string from the definition's image (e.g. `postgres:16` → `"16"`).
     fn version_from_image(&self, definition: &ComputeDefinition) -> String {
-        definition
-            .image
-            .split(':')
-            .nth(1)
-            .unwrap_or("latest")
+        let without_digest = definition.image.split('@').next().unwrap_or_default();
+        let last_component = without_digest.rsplit('/').next().unwrap_or_default();
+        last_component
+            .split_once(':')
+            .map_or("latest", |(_, tag)| tag)
             .to_string()
     }
 
@@ -1153,6 +1153,39 @@ mod tests {
             args: vec![],
         };
         assert_eq!(provider.version_from_image(&def_latest), "latest");
+    }
+
+    #[test]
+    fn the_version_of_a_mirrored_image_is_its_tag_without_registry_port_or_digest() {
+        let provider = TestProvider {
+            name: "test".into(),
+        };
+        let with_image = |image: &str| ComputeDefinition {
+            image: image.into(),
+            ..provider.definition()
+        };
+
+        for (image, version) in [
+            (
+                "ghcr.io/guepard-corp/mongodb:7.0@sha256:41e8195b2791692695e1dc9bd21cd51d0a3af05fff8ace9304a5c1acf94f1ae1",
+                "7.0",
+            ),
+            (
+                "mirror.internal:5000/engines/elasticsearch:8.15.3",
+                "8.15.3",
+            ),
+            ("mirror.internal:5000/engines/mongodb", "latest"),
+            (
+                "mongo@sha256:41e8195b2791692695e1dc9bd21cd51d0a3af05fff8ace9304a5c1acf94f1ae1",
+                "latest",
+            ),
+        ] {
+            assert_eq!(
+                provider.version_from_image(&with_image(image)),
+                version,
+                "{image}"
+            );
+        }
     }
 
     #[test]

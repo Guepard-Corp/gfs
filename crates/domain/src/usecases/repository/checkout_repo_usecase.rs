@@ -478,7 +478,12 @@ impl<R: DatabaseProviderRegistry> CheckoutRepoUseCase<R> {
             .require_container()
             .map_err(|e| CheckoutRepoError::Compute(ComputeError::Internal(e.to_string())))?;
         let mut definition = container.definition_with_overrides(&params);
-        if !environment.database_version.is_empty() {
+        let recorded_image = crate::model::config::GfsConfig::load(path)
+            .ok()
+            .and_then(|config| config.compute_image());
+        if let Some(image) = recorded_image {
+            definition.image = image;
+        } else if !environment.database_version.is_empty() {
             let base = definition
                 .image
                 .split(':')
@@ -1257,14 +1262,18 @@ mod tests {
     /// Simulates a container that was manually removed from Docker:
     /// `stop`, `remove_instance`, and `get_instance_data_mount_host_path` all
     /// return `NotFound`; `provision` and `start` succeed (new container).
-    struct MockComputeRemoved;
+    #[derive(Default)]
+    struct MockComputeRemoved {
+        provisioned_image: std::sync::Mutex<Option<String>>,
+    }
 
     #[async_trait]
     impl Compute for MockComputeRemoved {
         async fn provision(
             &self,
-            _: &ComputeDefinition,
+            definition: &ComputeDefinition,
         ) -> crate::ports::compute::Result<InstanceId> {
+            *self.provisioned_image.lock().unwrap() = Some(definition.image.clone());
             Ok(InstanceId("new-container".into()))
         }
         async fn start(
@@ -1552,7 +1561,7 @@ mod tests {
         };
         let usecase = CheckoutRepoUseCase::new(
             Arc::new(repo),
-            Arc::new(MockComputeRemoved),
+            Arc::new(MockComputeRemoved::default()),
             Arc::new(MockRegistry),
         );
         let dir = tempfile::tempdir().unwrap();
@@ -1575,7 +1584,7 @@ mod tests {
         };
         let usecase = CheckoutRepoUseCase::new(
             Arc::new(repo),
-            Arc::new(MockComputeRemoved),
+            Arc::new(MockComputeRemoved::default()),
             Arc::new(MockRegistry),
         );
         let dir = tempfile::tempdir().unwrap();
@@ -1585,6 +1594,47 @@ mod tests {
         assert!(
             result.is_ok(),
             "checkout should recreate compute when container was removed: {result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_recreated_instance_keeps_the_image_the_repository_was_created_with() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".gfs")).unwrap();
+        let mirrored = "ghcr.io/guepard-corp/postgres:17@sha256:41e8195b2791692695e1dc9bd21cd51d0a3af05fff8ace9304a5c1acf94f1ae1";
+        crate::model::config::GfsConfig {
+            mount_point: None,
+            version: "1".into(),
+            description: String::new(),
+            user: None,
+            environment: None,
+            runtime: None,
+            storage: None,
+            compute: Some(crate::model::config::ComputeConfig {
+                image: Some(mirrored.into()),
+                ..Default::default()
+            }),
+            deleted_branch_retention_days: None,
+        }
+        .save(dir.path())
+        .unwrap();
+        let compute = Arc::new(MockComputeRemoved::default());
+        let usecase = CheckoutRepoUseCase::new(
+            Arc::new(MockRepositoryWithEnv {
+                current_commit: "abc123".into(),
+            }),
+            compute.clone(),
+            Arc::new(MockRegistry),
+        );
+
+        usecase
+            .run(dir.path().to_path_buf(), "main".into(), None)
+            .await
+            .expect("checkout recreates the instance");
+
+        assert_eq!(
+            compute.provisioned_image.lock().unwrap().as_deref(),
+            Some(mirrored)
         );
     }
 

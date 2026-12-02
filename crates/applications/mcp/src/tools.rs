@@ -1252,16 +1252,7 @@ async fn start_or_restart(
             .definition_with_overrides(&config.compute_params());
         gfs_domain::model::config::RepoCredentials::load(repo_path)
             .apply_to_env(&mut definition.env);
-        if let Some(ref env) = config.environment
-            && !env.database_version.is_empty()
-        {
-            let base = definition
-                .image
-                .split(':')
-                .next()
-                .unwrap_or(&definition.image);
-            definition.image = format!("{}:{}", base, env.database_version);
-        }
+        definition.image = config.instance_image(&definition.image);
         data_dir::prepare_for_database_provider(provider.name(), std::path::Path::new(&active))
             .map_err(|e| to_error_data(format!("failed to prepare data dir '{active}': {e}")))?;
         definition.host_data_dir = Some(std::path::PathBuf::from(&active));

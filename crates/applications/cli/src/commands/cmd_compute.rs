@@ -491,16 +491,7 @@ async fn start_restart_or_recreate(
     let mut definition = provider
         .require_container()?
         .definition_with_overrides(&config.compute_params());
-    if let Some(ref env) = config.environment
-        && !env.database_version.is_empty()
-    {
-        let base = definition
-            .image
-            .split(':')
-            .next()
-            .unwrap_or(&definition.image);
-        definition.image = format!("{}:{}", base, env.database_version);
-    }
+    definition.image = config.instance_image(&definition.image);
     data_dir::prepare_for_database_provider(provider.name(), std::path::Path::new(&active))
         .with_context(|| format!("failed to prepare data dir '{active}'"))?;
     definition.host_data_dir = Some(std::path::PathBuf::from(&active));

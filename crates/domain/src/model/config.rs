@@ -135,6 +135,9 @@ pub struct ComputeConfig {
     /// known only to the caller that created the repository.
     #[serde(default)]
     pub labels: std::collections::BTreeMap<String, String>,
+
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -264,6 +267,37 @@ impl GfsConfig {
             .get_or_insert_with(ComputeConfig::default)
             .labels = labels;
         config.save(repo_path)
+    }
+
+    pub fn compute_image(&self) -> Option<String> {
+        self.compute.as_ref().and_then(|c| c.image.clone())
+    }
+
+    pub fn record_compute_image(repo_path: &Path, image: Option<String>) -> Result<(), RepoError> {
+        let mut config = Self::load(repo_path)?;
+        config
+            .compute
+            .get_or_insert_with(ComputeConfig::default)
+            .image = image;
+        config.save(repo_path)
+    }
+
+    pub fn instance_image(&self, provider_image: &str) -> String {
+        if let Some(image) = self.compute_image() {
+            return image;
+        }
+        match self
+            .environment
+            .as_ref()
+            .map(|environment| environment.database_version.as_str())
+            .filter(|version| !version.is_empty())
+        {
+            Some(version) => {
+                let base = provider_image.split(':').next().unwrap_or(provider_image);
+                format!("{base}:{version}")
+            }
+            None => provider_image.to_string(),
+        }
     }
 }
 
@@ -525,6 +559,7 @@ mod tests {
                 params,
                 resources: None,
                 labels: Default::default(),
+                image: None,
             }),
             deleted_branch_retention_days: None,
         };
@@ -827,6 +862,7 @@ mod tests {
                 params,
                 resources: None,
                 labels: Default::default(),
+                image: None,
             }),
             deleted_branch_retention_days: None,
         }
@@ -867,6 +903,76 @@ mod tests {
 
         assert!(config.compute_resources().is_none());
         assert_eq!(config.compute_params().len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod image_tests {
+    use super::*;
+
+    fn repository_with(version: &str) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(GFS_DIR)).unwrap();
+        GfsConfig {
+            mount_point: None,
+            version: "1".into(),
+            description: String::new(),
+            user: None,
+            environment: Some(EnvironmentConfig {
+                database_provider: "mongodb".into(),
+                database_version: version.into(),
+                database_port: None,
+                display_name: None,
+            }),
+            runtime: None,
+            storage: None,
+            compute: None,
+            deleted_branch_retention_days: None,
+        }
+        .save(dir.path())
+        .unwrap();
+        dir
+    }
+
+    #[test]
+    fn the_recorded_image_survives_a_reload_and_wins_over_the_provider_default() {
+        let dir = repository_with("7.0");
+        let mirrored = "ghcr.io/guepard-corp/mongodb:7.0@sha256:41e8195b2791692695e1dc9bd21cd51d0a3af05fff8ace9304a5c1acf94f1ae1";
+
+        GfsConfig::record_compute_image(dir.path(), Some(mirrored.into())).unwrap();
+
+        let reloaded = GfsConfig::load(dir.path()).unwrap();
+        assert_eq!(reloaded.compute_image().as_deref(), Some(mirrored));
+        assert_eq!(reloaded.instance_image("mongo:7.0"), mirrored);
+    }
+
+    #[test]
+    fn without_a_recorded_image_the_provider_image_takes_the_configured_version() {
+        let dir = repository_with("6.0");
+
+        let config = GfsConfig::load(dir.path()).unwrap();
+
+        assert_eq!(config.compute_image(), None);
+        assert_eq!(config.instance_image("mongo:7.0"), "mongo:6.0");
+    }
+
+    #[test]
+    fn without_a_version_the_provider_image_is_kept() {
+        let dir = repository_with("");
+
+        let config = GfsConfig::load(dir.path()).unwrap();
+
+        assert_eq!(config.instance_image("mongo:7.0"), "mongo:7.0");
+    }
+
+    #[test]
+    fn a_config_without_an_image_writes_no_image_key() {
+        let dir = repository_with("7.0");
+        GfsConfig::record_compute_labels(dir.path(), Default::default()).unwrap();
+
+        let written = std::fs::read_to_string(dir.path().join(GFS_DIR).join(CONFIG_FILE)).unwrap();
+
+        assert!(!written.contains("image"), "{written}");
     }
 }
 

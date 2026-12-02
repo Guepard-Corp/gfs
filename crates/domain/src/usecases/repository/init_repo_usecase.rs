@@ -3,8 +3,8 @@ use std::sync::Arc;
 
 use thiserror::Error;
 
-#[cfg(unix)]
 use crate::utils::credential_env;
+#[cfg(unix)]
 use crate::utils::current_user;
 use crate::utils::data_dir;
 
@@ -388,6 +388,7 @@ impl<R: DatabaseProviderRegistry> InitRepositoryUseCase<R> {
 
         let params = crate::model::config::GfsConfig::load_compute_params(repo_path);
         let mut definition = container.definition_with_overrides(&params);
+        let image_override = image.clone();
         match image {
             // Explicit image override pins its own version (e.g. an image that
             // bundles an extension the default image lacks, like pgvector).
@@ -486,6 +487,13 @@ impl<R: DatabaseProviderRegistry> InitRepositoryUseCase<R> {
                 error = %e,
                 "could not record the discovery labels; rebuilds will not re-apply them"
             );
+        }
+        if image_override.is_some() {
+            GfsConfig::record_compute_image(repo_path, image_override).map_err(|e| {
+                InitRepoError::Compute(ComputeError::Internal(format!(
+                    "could not record the database image: {e}"
+                )))
+            })?;
         }
 
         let workspace_data_dir = self
@@ -1648,17 +1656,50 @@ mod tests {
         }
     }
 
+    fn prepared_repository() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("workspace/data")).unwrap();
+        std::fs::create_dir_all(dir.path().join(".gfs")).unwrap();
+        dir
+    }
+
+    fn configured_repository() -> tempfile::TempDir {
+        let dir = prepared_repository();
+        GfsConfig {
+            mount_point: None,
+            version: "1".into(),
+            description: String::new(),
+            user: None,
+            environment: None,
+            runtime: None,
+            storage: None,
+            compute: None,
+            deleted_branch_retention_days: None,
+        }
+        .save(dir.path())
+        .unwrap();
+        dir
+    }
+
     async fn init_with(
         provider: &str,
         version: &str,
         credentials: DatabaseCredentials,
     ) -> (tempfile::TempDir, Arc<MockCompute>) {
-        let dir = tempfile::tempdir().unwrap();
-        let workspace = dir.path().join("workspace/data");
-        std::fs::create_dir_all(&workspace).unwrap();
-        std::fs::create_dir_all(dir.path().join(".gfs")).unwrap();
+        let dir = prepared_repository();
+        let compute = init_in(dir.path(), provider, version, credentials, None).await;
+        (dir, compute)
+    }
+
+    async fn init_in(
+        repo: &std::path::Path,
+        provider: &str,
+        version: &str,
+        credentials: DatabaseCredentials,
+        image: Option<&str>,
+    ) -> Arc<MockCompute> {
         let repository = Arc::new(MockRepository {
-            data_dir: Some(workspace),
+            data_dir: Some(repo.join("workspace/data")),
             ..Default::default()
         });
         let compute = Arc::new(MockCompute::default());
@@ -1669,19 +1710,19 @@ mod tests {
         );
         usecase
             .run(
-                dir.path().to_path_buf(),
+                repo.to_path_buf(),
                 None,
                 Some(provider.into()),
                 Some(version.into()),
                 None,
                 credentials,
                 None,
-                None,
+                image.map(str::to_string),
                 Default::default(),
             )
             .await
             .expect("init succeeds");
-        (dir, compute)
+        compute
     }
 
     fn provisioned_value(compute: &MockCompute, name: &str) -> Option<String> {
@@ -1744,6 +1785,46 @@ mod tests {
                 .password
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn an_image_the_caller_gives_is_recorded_for_every_later_rebuild() {
+        let mirrored = "ghcr.io/guepard-corp/engine:1@sha256:41e8195b2791692695e1dc9bd21cd51d0a3af05fff8ace9304a5c1acf94f1ae1";
+
+        let dir = configured_repository();
+
+        let compute = init_in(
+            dir.path(),
+            "passwordless",
+            "1",
+            DatabaseCredentials::default(),
+            Some(mirrored),
+        )
+        .await;
+
+        let config = GfsConfig::load(dir.path()).unwrap();
+        assert_eq!(config.compute_image().as_deref(), Some(mirrored));
+        let labels = compute.provisioned_labels.lock().unwrap().clone().unwrap();
+        assert_eq!(
+            labels.get("gfs.provider_version").map(String::as_str),
+            Some("1")
+        );
+    }
+
+    #[tokio::test]
+    async fn the_provider_image_is_not_recorded_so_a_version_change_still_applies() {
+        let dir = configured_repository();
+
+        init_in(
+            dir.path(),
+            "passwordless",
+            "1",
+            DatabaseCredentials::default(),
+            None,
+        )
+        .await;
+
+        assert_eq!(GfsConfig::load(dir.path()).unwrap().compute_image(), None);
     }
 
     #[tokio::test]
