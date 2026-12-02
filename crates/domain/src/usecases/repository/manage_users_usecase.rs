@@ -893,6 +893,7 @@ mod tests {
     impl ContainerProvider for MockRoleProvider {
         fn definition(&self) -> ComputeDefinition {
             ComputeDefinition {
+                profile: Default::default(),
                 resources: None,
                 labels: Default::default(),
                 image: "mock:latest".into(),

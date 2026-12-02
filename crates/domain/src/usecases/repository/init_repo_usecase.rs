@@ -3,13 +3,15 @@ use std::sync::Arc;
 
 use thiserror::Error;
 
+use crate::utils::credential_env;
 #[cfg(unix)]
 use crate::utils::current_user;
 use crate::utils::data_dir;
 
 use crate::model::config::{EnvironmentConfig, GfsConfig, RuntimeConfig};
 use crate::ports::compute::{
-    Compute, ComputeError, ComputeResources, RuntimeDescriptor, StartOptions, VolumeSeed,
+    Compute, ComputeDefinition, ComputeError, ComputeResources, RuntimeDescriptor, StartOptions,
+    VolumeSeed,
 };
 use crate::ports::database_provider::DatabaseProviderRegistry;
 use crate::ports::repository::{Repository, RepositoryError};
@@ -41,11 +43,28 @@ pub enum InitRepoError {
 }
 
 /// Optional initial database credentials applied to the provisioned container's env.
-#[derive(Debug, Default, Clone)]
+#[derive(Default, Clone)]
 pub struct DatabaseCredentials {
     pub user: Option<String>,
     pub password: Option<String>,
     pub name: Option<String>,
+}
+
+impl std::fmt::Debug for DatabaseCredentials {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("DatabaseCredentials")
+            .field("user", &self.user)
+            .field("password", &self.password.as_ref().map(|_| "<redacted>"))
+            .field("name", &self.name)
+            .finish()
+    }
+}
+
+fn needs_generated_password(definition: &ComputeDefinition) -> bool {
+    definition.env.iter().any(|variable| {
+        credential_env::is_password_env(&variable.name) && variable.default.is_none()
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -456,6 +475,7 @@ impl<R: DatabaseProviderRegistry> InitRepositoryUseCase<R> {
 
         let params = crate::model::config::GfsConfig::load_compute_params(repo_path);
         let mut definition = container.definition_with_overrides(&params);
+        let image_override = image.clone();
         match image {
             // Explicit image override pins its own version (e.g. an image that
             // bundles an extension the default image lacks, like pgvector).
@@ -485,33 +505,21 @@ impl<R: DatabaseProviderRegistry> InitRepositoryUseCase<R> {
         // them — a recreated container's startup probe must connect as the same
         // role the data was initialized with, or it fails for custom-cred repos.
         let repo_credentials = crate::model::config::RepoCredentials {
-            user: credentials.user.clone(),
-            password: credentials.password.clone(),
-            name: credentials.name.clone(),
+            user: credentials.user,
+            password: match credentials.password {
+                Some(password) => Some(password),
+                None if needs_generated_password(&definition) => {
+                    Some(credential_env::generate_password().map_err(|e| {
+                        InitRepoError::Compute(ComputeError::Internal(format!(
+                            "could not generate the database password: {e}"
+                        )))
+                    })?)
+                }
+                None => None,
+            },
+            name: credentials.name,
         };
-
-        // Apply user-provided credentials if supported by the provider's env vars
-        if let Some(user) = credentials.user {
-            for env in &mut definition.env {
-                if env.name.contains("USER") {
-                    env.default = Some(user.clone());
-                }
-            }
-        }
-        if let Some(password) = credentials.password {
-            for env in &mut definition.env {
-                if env.name.contains("PASSWORD") {
-                    env.default = Some(password.clone());
-                }
-            }
-        }
-        if let Some(db) = credentials.name {
-            for env in &mut definition.env {
-                if env.name.contains("DB") || env.name.contains("DATABASE") {
-                    env.default = Some(db.clone());
-                }
-            }
-        }
+        repo_credentials.apply_to_env(&mut definition.env);
 
         // GFS-owned labels so external tooling (e.g. the warming proxy) can
         // discover and classify this container straight from the Docker API,
@@ -567,6 +575,13 @@ impl<R: DatabaseProviderRegistry> InitRepositoryUseCase<R> {
                 "could not record the discovery labels; rebuilds will not re-apply them"
             );
         }
+        if image_override.is_some() {
+            GfsConfig::record_compute_image(repo_path, image_override).map_err(|e| {
+                InitRepoError::Compute(ComputeError::Internal(format!(
+                    "could not record the database image: {e}"
+                )))
+            })?;
+        }
 
         let workspace_data_dir = self
             .repository
@@ -616,7 +631,11 @@ impl<R: DatabaseProviderRegistry> InitRepositoryUseCase<R> {
             .await?;
 
         if !repo_credentials.is_empty() {
-            let _ = repo_credentials.save(repo_path);
+            repo_credentials.save(repo_path).map_err(|e| {
+                InitRepoError::Compute(ComputeError::Internal(format!(
+                    "could not record the database credentials: {e}"
+                )))
+            })?;
         }
 
         let runtime = RuntimeConfig {
@@ -838,6 +857,7 @@ mod tests {
         /// Captures the labels of the last provisioned definition, so tests can
         /// assert that the use case threads them through to `provision`.
         provisioned_labels: std::sync::Mutex<Option<std::collections::BTreeMap<String, String>>>,
+        provisioned_env: std::sync::Mutex<Vec<crate::ports::compute::EnvVar>>,
         /// What `get_instance_data_mount_host_path` reports. `None` is the shape
         /// Kubernetes has: no host path is bound at all.
         bound_host_path: Option<PathBuf>,
@@ -855,6 +875,7 @@ mod tests {
             definition: &ComputeDefinition,
         ) -> crate::ports::compute::Result<InstanceId> {
             *self.provisioned_labels.lock().unwrap() = Some(definition.labels.clone());
+            *self.provisioned_env.lock().unwrap() = definition.env.clone();
             Ok(InstanceId("mock".into()))
         }
         async fn provision_seeded(
@@ -1035,6 +1056,7 @@ mod tests {
     impl ContainerProvider for MockProvider {
         fn definition(&self) -> ComputeDefinition {
             ComputeDefinition {
+                profile: Default::default(),
                 resources: None,
                 labels: Default::default(),
                 image: "postgres:17".into(),
@@ -1673,5 +1695,295 @@ mod tests {
             "second init should fail with AlreadyInitialized: {:?}",
             second
         );
+    }
+
+    struct PasswordlessProvider;
+
+    impl DatabaseProvider for PasswordlessProvider {
+        fn name(&self) -> &str {
+            "passwordless"
+        }
+        fn connection_string(
+            &self,
+            _: &ConnectionParams,
+        ) -> std::result::Result<String, ProviderError> {
+            Ok("passwordless://localhost".into())
+        }
+        fn supported_versions(&self) -> Vec<String> {
+            vec!["1".into()]
+        }
+        fn supported_features(&self) -> Vec<SupportedFeature> {
+            vec![]
+        }
+        fn query_client_command(
+            &self,
+            _: &ConnectionParams,
+            _: Option<&str>,
+        ) -> std::result::Result<std::process::Command, ProviderError> {
+            Ok(std::process::Command::new("true"))
+        }
+        fn container(&self) -> Option<&dyn ContainerProvider> {
+            Some(self)
+        }
+    }
+
+    impl ContainerProvider for PasswordlessProvider {
+        fn definition(&self) -> ComputeDefinition {
+            ComputeDefinition {
+                env: vec![
+                    crate::ports::compute::EnvVar {
+                        name: "ENGINE_ROOT_USERNAME".into(),
+                        default: Some("root".into()),
+                    },
+                    crate::ports::compute::EnvVar {
+                        name: "ENGINE_ROOT_PASSWORD".into(),
+                        default: None,
+                    },
+                ],
+                image: "engine:1".into(),
+                ..MockProvider.definition()
+            }
+        }
+        fn default_port(&self) -> u16 {
+            7000
+        }
+        fn default_args(&self) -> Vec<DatabaseProviderArg> {
+            vec![]
+        }
+        fn default_signal(&self) -> u32 {
+            SIGTERM
+        }
+        fn prepare_for_snapshot(&self, _: &ConnectionParams) -> RegistryResult<Vec<String>> {
+            Ok(vec![])
+        }
+    }
+
+    struct PasswordlessRegistry;
+
+    impl DatabaseProviderRegistry for PasswordlessRegistry {
+        fn register(&self, _: Arc<dyn DatabaseProvider>) -> RegistryResult<()> {
+            Ok(())
+        }
+        fn get(&self, name: &str) -> Option<Arc<dyn DatabaseProvider>> {
+            match name {
+                "passwordless" => Some(Arc::new(PasswordlessProvider)),
+                "postgres" => Some(Arc::new(MockProvider)),
+                _ => None,
+            }
+        }
+        fn list(&self) -> Vec<String> {
+            vec!["passwordless".into(), "postgres".into()]
+        }
+        fn unregister(&self, _: &str) -> Option<Arc<dyn DatabaseProvider>> {
+            None
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct CapturedLogs(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for CapturedLogs {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl CapturedLogs {
+        fn text(&self) -> String {
+            String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+        }
+    }
+
+    fn prepared_repository() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("workspace/data")).unwrap();
+        std::fs::create_dir_all(dir.path().join(".gfs")).unwrap();
+        dir
+    }
+
+    fn configured_repository() -> tempfile::TempDir {
+        let dir = prepared_repository();
+        GfsConfig {
+            mount_point: None,
+            version: "1".into(),
+            description: String::new(),
+            user: None,
+            environment: None,
+            runtime: None,
+            storage: None,
+            compute: None,
+            deleted_branch_retention_days: None,
+        }
+        .save(dir.path())
+        .unwrap();
+        dir
+    }
+
+    async fn init_with(
+        provider: &str,
+        version: &str,
+        credentials: DatabaseCredentials,
+    ) -> (tempfile::TempDir, Arc<MockCompute>) {
+        let dir = prepared_repository();
+        let compute = init_in(dir.path(), provider, version, credentials, None).await;
+        (dir, compute)
+    }
+
+    async fn init_in(
+        repo: &std::path::Path,
+        provider: &str,
+        version: &str,
+        credentials: DatabaseCredentials,
+        image: Option<&str>,
+    ) -> Arc<MockCompute> {
+        let repository = Arc::new(MockRepository {
+            data_dir: Some(repo.join("workspace/data")),
+            ..Default::default()
+        });
+        let compute = Arc::new(MockCompute::default());
+        let usecase = InitRepositoryUseCase::new(
+            repository,
+            Some(compute.clone() as Arc<dyn Compute>),
+            Arc::new(PasswordlessRegistry),
+        );
+        usecase
+            .run(
+                repo.to_path_buf(),
+                None,
+                Some(provider.into()),
+                Some(version.into()),
+                None,
+                credentials,
+                None,
+                image.map(str::to_string),
+                Default::default(),
+            )
+            .await
+            .expect("init succeeds");
+        compute
+    }
+
+    fn provisioned_value(compute: &MockCompute, name: &str) -> Option<String> {
+        compute
+            .provisioned_env
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|variable| variable.name == name)
+            .and_then(|variable| variable.default.clone())
+    }
+
+    #[tokio::test]
+    async fn a_provider_without_a_default_password_gets_a_generated_one_that_survives_recreation() {
+        let (dir, compute) = init_with("passwordless", "1", DatabaseCredentials::default()).await;
+
+        let password = provisioned_value(&compute, "ENGINE_ROOT_PASSWORD")
+            .expect("the password variable is set");
+        assert_eq!(password.len(), 32);
+        assert!(password.chars().all(|c| c.is_ascii_hexdigit()));
+        let persisted = crate::model::config::RepoCredentials::load(dir.path());
+        assert_eq!(persisted.password.as_deref(), Some(password.as_str()));
+    }
+
+    #[tokio::test]
+    async fn two_repositories_never_share_a_generated_password() {
+        let (_first_dir, first) =
+            init_with("passwordless", "1", DatabaseCredentials::default()).await;
+        let (_second_dir, second) =
+            init_with("passwordless", "1", DatabaseCredentials::default()).await;
+
+        assert_ne!(
+            provisioned_value(&first, "ENGINE_ROOT_PASSWORD"),
+            provisioned_value(&second, "ENGINE_ROOT_PASSWORD")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_password_the_caller_gives_is_used_instead_of_a_generated_one() {
+        let credentials = DatabaseCredentials {
+            password: Some("chosen-by-caller".into()),
+            ..Default::default()
+        };
+
+        let (_dir, compute) = init_with("passwordless", "1", credentials).await;
+
+        assert_eq!(
+            provisioned_value(&compute, "ENGINE_ROOT_PASSWORD").as_deref(),
+            Some("chosen-by-caller")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_provider_that_declares_no_password_variable_gets_none() {
+        let (dir, compute) = init_with("postgres", "17", DatabaseCredentials::default()).await;
+
+        assert!(compute.provisioned_env.lock().unwrap().is_empty());
+        assert!(
+            crate::model::config::RepoCredentials::load(dir.path())
+                .password
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn an_image_the_caller_gives_is_recorded_for_every_later_rebuild() {
+        let mirrored = "ghcr.io/guepard-corp/engine:1@sha256:41e8195b2791692695e1dc9bd21cd51d0a3af05fff8ace9304a5c1acf94f1ae1";
+
+        let dir = configured_repository();
+
+        let compute = init_in(
+            dir.path(),
+            "passwordless",
+            "1",
+            DatabaseCredentials::default(),
+            Some(mirrored),
+        )
+        .await;
+
+        let config = GfsConfig::load(dir.path()).unwrap();
+        assert_eq!(config.compute_image().as_deref(), Some(mirrored));
+        let labels = compute.provisioned_labels.lock().unwrap().clone().unwrap();
+        assert_eq!(
+            labels.get("gfs.provider_version").map(String::as_str),
+            Some("1")
+        );
+    }
+
+    #[tokio::test]
+    async fn the_provider_image_is_not_recorded_so_a_version_change_still_applies() {
+        let dir = configured_repository();
+
+        init_in(
+            dir.path(),
+            "passwordless",
+            "1",
+            DatabaseCredentials::default(),
+            None,
+        )
+        .await;
+
+        assert_eq!(GfsConfig::load(dir.path()).unwrap().compute_image(), None);
+    }
+
+    #[tokio::test]
+    async fn the_generated_password_never_reaches_the_logs() {
+        let logs = CapturedLogs::default();
+        let writer = logs.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_writer(move || writer.clone())
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        let (_dir, compute) = init_with("passwordless", "1", DatabaseCredentials::default()).await;
+
+        let password = provisioned_value(&compute, "ENGINE_ROOT_PASSWORD").unwrap();
+        let text = logs.text();
+        assert!(!text.is_empty(), "the init path logs something");
+        assert!(!text.contains(&password));
     }
 }

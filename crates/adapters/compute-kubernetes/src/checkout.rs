@@ -275,7 +275,7 @@ fn apply_repo_credentials_to_env(env: &mut [EnvVar], creds: &RepoCredentials) {
         .filter(|s| !s.is_empty())
     {
         for e in env.iter_mut() {
-            if e.name.contains("DB") || e.name.contains("DATABASE") {
+            if gfs_domain::utils::credential_env::is_database_name_env(&e.name) {
                 e.default = Some(db.to_string());
             }
         }
@@ -322,8 +322,13 @@ fn checkout_definition(
     creds: &RepoCredentials,
 ) -> ComputeDefinition {
     let mut def = container.definition_with_overrides(&cfg.compute_params());
-    let base = def.image.split(':').next().unwrap_or(&def.image);
-    def.image = format!("{base}:{}", configured_database_version(cfg));
+    def.image = match cfg.compute_image() {
+        Some(image) => image,
+        None => {
+            let base = def.image.split(':').next().unwrap_or(&def.image);
+            format!("{base}:{}", configured_database_version(cfg))
+        }
+    };
     // Re-apply the repo's configured database name AND user (see
     // apply_repo_credentials_to_env): a checkout rebuilds the pod from the provider
     // default (POSTGRES_DB=postgres, POSTGRES_USER=postgres), and the credentials
@@ -646,6 +651,7 @@ mod tests {
 
         fn definition(&self) -> ComputeDefinition {
             ComputeDefinition {
+                profile: Default::default(),
                 resources: None,
                 image: "postgres:17".into(),
                 env: vec![EnvVar {
@@ -706,6 +712,7 @@ mod tests {
                     .collect(),
                 resources: None,
                 labels: Default::default(),
+                image: None,
             }),
             deleted_branch_retention_days: None,
         }
@@ -744,6 +751,17 @@ mod tests {
             def.labels.get("gfs.remote").map(String::as_str),
             Some("src.example:5432")
         );
+    }
+
+    #[test]
+    fn checkout_definition_keeps_the_image_the_repository_was_created_with() {
+        let mut cfg = cfg_with_params(&[]);
+        let mirrored = "ghcr.io/guepard-corp/mongodb:7.0@sha256:41e8195b2791692695e1dc9bd21cd51d0a3af05fff8ace9304a5c1acf94f1ae1";
+        cfg.compute.as_mut().unwrap().image = Some(mirrored.to_string());
+
+        let def = checkout_definition(&StubProvider, &cfg, &creds(None, None));
+
+        assert_eq!(def.image, mirrored);
     }
 
     #[test]

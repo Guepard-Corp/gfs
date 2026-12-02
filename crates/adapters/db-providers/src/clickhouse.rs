@@ -40,6 +40,7 @@ impl ClickhouseProvider {
 
     fn definition_impl() -> ComputeDefinition {
         ComputeDefinition {
+            profile: Default::default(),
             resources: None,
             labels: Default::default(),
             image: DEFAULT_IMAGE.to_string(),
@@ -394,6 +395,7 @@ done"#,
 
         Ok(ExportSpec {
             definition: ComputeDefinition {
+                profile: Default::default(),
                 resources: None,
                 labels: Default::default(),
                 image: self.definition().image,
@@ -539,6 +541,7 @@ fi"#,
 
         Ok(ImportSpec {
             definition: ComputeDefinition {
+                profile: Default::default(),
                 resources: None,
                 labels: Default::default(),
                 image: self.definition().image,
@@ -661,6 +664,7 @@ COLUMNS_EOF
 
         Ok(Some(SchemaExtractionSpec {
             definition: ComputeDefinition {
+                profile: Default::default(),
                 resources: None,
                 labels: Default::default(),
                 image: self.definition().image,

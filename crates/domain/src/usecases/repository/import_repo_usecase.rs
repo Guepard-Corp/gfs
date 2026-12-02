@@ -92,6 +92,18 @@ pub fn format_from_path(path: &Path, provider_name: &str) -> Option<&'static str
         }
     }
 
+    if provider_name.eq_ignore_ascii_case("mongodb")
+        && (filename.ends_with(".archive") || filename.ends_with(".archive.gz"))
+    {
+        return Some("archive");
+    }
+
+    if provider_name.eq_ignore_ascii_case("elasticsearch")
+        && (filename.ends_with(".ndjson") || filename.ends_with(".ndjson.gz"))
+    {
+        return Some("ndjson");
+    }
+
     format_from_extension(path)
 }
 
@@ -360,6 +372,42 @@ mod tests {
     }
 
     #[test]
+    fn format_from_path_mongodb_archive_with_and_without_gzip() {
+        assert_eq!(
+            format_from_path(Path::new("shop.archive"), "mongodb"),
+            Some("archive")
+        );
+        assert_eq!(
+            format_from_path(Path::new("shop.archive.gz"), "mongodb"),
+            Some("archive")
+        );
+    }
+
+    #[test]
+    fn format_from_path_elasticsearch_bulk_file_with_and_without_gzip() {
+        assert_eq!(
+            format_from_path(Path::new("tickets.ndjson"), "elasticsearch"),
+            Some("ndjson")
+        );
+        assert_eq!(
+            format_from_path(Path::new("tickets.ndjson.gz"), "elasticsearch"),
+            Some("ndjson")
+        );
+        assert_eq!(
+            format_from_path(Path::new("tickets.ndjson"), "mongodb"),
+            None
+        );
+    }
+
+    #[test]
+    fn format_from_path_archive_is_only_known_to_mongodb() {
+        assert_eq!(
+            format_from_path(Path::new("shop.archive"), "postgres"),
+            None
+        );
+    }
+
+    #[test]
     fn format_from_path_other_provider_does_not_assume_gzip_support() {
         assert_eq!(format_from_path(Path::new("data.csv.gz"), "postgres"), None);
     }
@@ -528,6 +576,7 @@ mod tests {
     impl ContainerProvider for MockProvider {
         fn definition(&self) -> ComputeDefinition {
             ComputeDefinition {
+                profile: Default::default(),
                 resources: None,
                 labels: Default::default(),
                 image: "postgres:17".into(),
@@ -562,6 +611,7 @@ mod tests {
             if format == "sql" {
                 Ok(ImportSpec {
                     definition: ComputeDefinition {
+                        profile: Default::default(),
                         resources: None,
                         labels: Default::default(),
                         image: "postgres:17".into(),

@@ -1716,6 +1716,7 @@ mod tests {
     impl ContainerProvider for MockProvider {
         fn definition(&self) -> ComputeDefinition {
             ComputeDefinition {
+                profile: Default::default(),
                 resources: None,
                 labels: Default::default(),
                 image: "mock:latest".into(),
@@ -3158,6 +3159,7 @@ mod tests {
         impl crate::ports::database_provider::ContainerProvider for OverlapProvider {
             fn definition(&self) -> ComputeDefinition {
                 ComputeDefinition {
+                    profile: Default::default(),
                     resources: None,
                     labels: Default::default(),
                     image: "mock:latest".into(),

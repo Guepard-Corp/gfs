@@ -14,5 +14,8 @@ rusqlite   = { workspace = true }
 tracing    = { workspace = true }
 
 [dev-dependencies]
+gfs-compute-docker = { workspace = true }
+gfs-storage-file   = { workspace = true }
 serde_json = { workspace = true }
 tempfile   = { workspace = true }
+tokio      = { workspace = true }
