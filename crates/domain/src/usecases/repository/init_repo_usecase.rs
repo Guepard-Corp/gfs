@@ -112,6 +112,10 @@ pub struct ProvisionSpec {
     /// runtime units. Recorded with the repository so every rebuild re-applies
     /// it instead of re-deriving it.
     pub resources: Option<ComputeResources>,
+    /// Engine settings in effect from first boot (e.g. `max_connections`),
+    /// merged over any `[compute.params]` and recorded there, so every rebuild
+    /// re-applies them.
+    pub params: std::collections::BTreeMap<String, String>,
 }
 
 impl<R: DatabaseProviderRegistry> InitRepositoryUseCase<R> {
@@ -386,7 +390,23 @@ impl<R: DatabaseProviderRegistry> InitRepositoryUseCase<R> {
             .require_container()
             .map_err(|e| InitRepoError::Compute(ComputeError::Internal(e.to_string())))?;
 
-        let params = crate::model::config::GfsConfig::load_compute_params(repo_path);
+        // Class-derived settings first, so explicit ones win.
+        let mut params = provision
+            .resources
+            .map(|r| container.params_for_resources(&r))
+            .unwrap_or_default();
+        params.extend(GfsConfig::load_compute_params(repo_path));
+        params.extend(provision.params.clone());
+        if !params.is_empty() {
+            // Best-effort like the resources record below: a database running
+            // with the right settings beats a failed deploy.
+            if let Err(e) = GfsConfig::record_compute_params(repo_path, params.clone()) {
+                tracing::warn!(
+                    error = %e,
+                    "could not record the engine settings; rebuilds will not re-apply them"
+                );
+            }
+        }
         let mut definition = container.definition_with_overrides(&params);
         let image_override = image.clone();
         match image {
@@ -593,9 +613,10 @@ mod tests {
     use async_trait::async_trait;
 
     use crate::adapters::gfs_repository::GfsRepository;
-    use crate::model::config::{EnvironmentConfig, RuntimeConfig};
+    use crate::model::config::{EnvironmentConfig, GfsConfig, RuntimeConfig};
     use crate::ports::compute::{
-        Compute, ComputeDefinition, InstanceId, InstanceState, InstanceStatus, StartOptions,
+        Compute, ComputeDefinition, ComputeResources, InstanceId, InstanceState, InstanceStatus,
+        StartOptions,
     };
     use crate::ports::database_provider::{
         ConnectionParams, ContainerProvider, DatabaseProvider, DatabaseProviderArg,
@@ -768,6 +789,8 @@ mod tests {
         /// assert that the use case threads them through to `provision`.
         provisioned_labels: std::sync::Mutex<Option<std::collections::BTreeMap<String, String>>>,
         provisioned_env: std::sync::Mutex<Vec<crate::ports::compute::EnvVar>>,
+        /// Captures the args of the last provisioned definition.
+        provisioned_args: std::sync::Mutex<Vec<String>>,
         /// What `get_instance_data_mount_host_path` reports. `None` is the shape
         /// Kubernetes has: no host path is bound at all.
         bound_host_path: Option<PathBuf>,
@@ -786,6 +809,7 @@ mod tests {
         ) -> crate::ports::compute::Result<InstanceId> {
             *self.provisioned_labels.lock().unwrap() = Some(definition.labels.clone());
             *self.provisioned_env.lock().unwrap() = definition.env.clone();
+            *self.provisioned_args.lock().unwrap() = definition.args.clone();
             Ok(InstanceId("mock".into()))
         }
         async fn start(
@@ -978,6 +1002,28 @@ mod tests {
         }
         fn default_args(&self) -> Vec<DatabaseProviderArg> {
             vec![]
+        }
+        fn render_param_overrides(
+            &self,
+            params: &std::collections::BTreeMap<String, String>,
+        ) -> Vec<DatabaseProviderArg> {
+            params
+                .iter()
+                .map(|(k, v)| DatabaseProviderArg {
+                    name: "-c".into(),
+                    value: format!("{k}={v}"),
+                })
+                .collect()
+        }
+        fn params_for_resources(
+            &self,
+            resources: &ComputeResources,
+        ) -> std::collections::BTreeMap<String, String> {
+            [(
+                "max_connections".to_string(),
+                (resources.memory_mb / 32).to_string(),
+            )]
+            .into()
         }
         fn default_signal(&self) -> u32 {
             SIGTERM
@@ -1398,6 +1444,106 @@ mod tests {
             Some("17")
         );
         assert!(provisioned.contains_key("gfs.repo"));
+    }
+
+    #[tokio::test]
+    async fn provision_params_apply_from_first_boot_and_are_recorded() {
+        let compute = Arc::new(MockCompute::default());
+        let usecase = InitRepositoryUseCase::new(
+            Arc::new(MockRepository::default()),
+            Some(compute.clone()),
+            Arc::new(MockRegistry),
+        );
+        let dir = tempfile::tempdir().unwrap();
+        crate::repo_utils::repo_layout::init_repo_layout(dir.path(), None).unwrap();
+
+        let params: std::collections::BTreeMap<String, String> =
+            [("max_connections".to_string(), "60".to_string())].into();
+        usecase
+            .run(
+                dir.path().to_path_buf(),
+                None,
+                Some("postgres".into()),
+                Some("17".into()),
+                None,
+                DatabaseCredentials::default(),
+                None,
+                None,
+                ProvisionSpec {
+                    params,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        let args = compute.provisioned_args.lock().unwrap().clone();
+        assert!(
+            args.windows(2).any(|w| w == ["-c", "max_connections=60"]),
+            "first boot must carry the setting: {args:?}"
+        );
+        assert_eq!(
+            GfsConfig::load_compute_params(dir.path())
+                .get("max_connections")
+                .map(String::as_str),
+            Some("60"),
+            "a rebuild reads [compute.params], so the setting must be recorded there"
+        );
+    }
+
+    async fn first_boot_args(provision: ProvisionSpec) -> (Vec<String>, Option<String>) {
+        let compute = Arc::new(MockCompute::default());
+        let usecase = InitRepositoryUseCase::new(
+            Arc::new(MockRepository::default()),
+            Some(compute.clone()),
+            Arc::new(MockRegistry),
+        );
+        let dir = tempfile::tempdir().unwrap();
+        crate::repo_utils::repo_layout::init_repo_layout(dir.path(), None).unwrap();
+        usecase
+            .run(
+                dir.path().to_path_buf(),
+                None,
+                Some("postgres".into()),
+                Some("17".into()),
+                None,
+                DatabaseCredentials::default(),
+                None,
+                None,
+                provision,
+            )
+            .await
+            .unwrap();
+        let args = compute.provisioned_args.lock().unwrap().clone();
+        let recorded = GfsConfig::load_compute_params(dir.path())
+            .get("max_connections")
+            .cloned();
+        (args, recorded)
+    }
+
+    #[tokio::test]
+    async fn the_class_sets_the_ceiling_and_an_explicit_param_overrides_it() {
+        let small = Some(ComputeResources::try_new(250, 1024).unwrap());
+
+        let (args, recorded) = first_boot_args(ProvisionSpec {
+            resources: small,
+            ..Default::default()
+        })
+        .await;
+        assert!(
+            args.windows(2).any(|w| w == ["-c", "max_connections=32"]),
+            "{args:?}"
+        );
+        assert_eq!(recorded.as_deref(), Some("32"));
+
+        let (args, recorded) = first_boot_args(ProvisionSpec {
+            resources: small,
+            params: [("max_connections".to_string(), "60".to_string())].into(),
+            ..Default::default()
+        })
+        .await;
+        assert!(!args.iter().any(|a| a == "max_connections=32"), "{args:?}");
+        assert_eq!(recorded.as_deref(), Some("60"));
     }
 
     #[tokio::test]

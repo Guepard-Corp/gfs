@@ -10,7 +10,7 @@ use std::path::Path;
 use std::sync::{Arc, RwLock};
 
 use crate::model::db_user::{DeployEnvSpec, GrantSpec, RevokeSpec, RolePreset, RoleSpec};
-use crate::ports::compute::ComputeDefinition;
+use crate::ports::compute::{ComputeDefinition, ComputeResources};
 
 // ---------------------------------------------------------------------------
 // Errors
@@ -733,6 +733,15 @@ pub trait ContainerProvider: Send + Sync {
     ) -> Vec<DatabaseProviderArg> {
         let _ = params;
         Vec::new()
+    }
+
+    /// Engine settings derived from the resources a database is provisioned
+    /// with (its performance class). Explicit `[compute.params]` override them.
+    ///
+    /// Default: nothing (the engine's own defaults apply).
+    fn params_for_resources(&self, resources: &ComputeResources) -> BTreeMap<String, String> {
+        let _ = resources;
+        BTreeMap::new()
     }
 
     /// [`definition`](Self::definition) with `params` rendered and appended to

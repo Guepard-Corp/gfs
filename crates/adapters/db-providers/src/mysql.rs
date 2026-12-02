@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use gfs_domain::ports::compute::{ComputeDefinition, EnvVar, PortMapping};
+use gfs_domain::ports::compute::{ComputeDefinition, ComputeResources, EnvVar, PortMapping};
 use gfs_domain::ports::database_provider::{
     ConnectionParams, ContainerProvider, DataFormat, DatabaseProvider, DatabaseProviderArg,
     DatabaseProviderRegistry, ExportSpec, ImportSpec, ProviderError, Result, SIGTERM,
@@ -297,14 +297,12 @@ impl ContainerProvider for MysqlProvider {
         3306
     }
 
+    // No --max_connections here: the engine default (151) applies, and a
+    // database that needs another ceiling sets it through `[compute.params]`.
     fn default_args(&self) -> Vec<DatabaseProviderArg> {
         vec![
             DatabaseProviderArg {
                 name: "--skip-name-resolve".into(),
-                value: String::new(),
-            },
-            DatabaseProviderArg {
-                name: "--max_connections=5".into(),
                 value: String::new(),
             },
             DatabaseProviderArg {
@@ -388,6 +386,18 @@ impl ContainerProvider for MysqlProvider {
                 value: String::new(),
             })
             .collect()
+    }
+
+    /// One connection per 64 MiB of the class. Measured on a 1 GiB cap with
+    /// concurrent GROUP BYs: 150 sessions OOM-killed mysqld (which then stays
+    /// down), 32 left it holding 883 MiB it never returns, 16 held 494 MiB.
+    /// The floor keeps a 10-connection pool usable on any declaration.
+    fn params_for_resources(
+        &self,
+        resources: &ComputeResources,
+    ) -> std::collections::BTreeMap<String, String> {
+        let max_connections = (resources.memory_mb / 64).max(10);
+        [("max_connections".to_string(), max_connections.to_string())].into()
     }
 
     fn default_signal(&self) -> u32 {
@@ -691,6 +701,29 @@ mod tests {
     }
 
     #[test]
+    fn max_connections_follows_the_class_memory() {
+        let p = MysqlProvider::new();
+        let at = |mb| {
+            p.params_for_resources(&ComputeResources::try_new(250, mb).unwrap())
+                .get("max_connections")
+                .cloned()
+        };
+        assert_eq!(at(1024).as_deref(), Some("16"), "small-1gb");
+        assert_eq!(at(4096).as_deref(), Some("64"), "large-4gb");
+        assert_eq!(at(512).as_deref(), Some("10"), "floor");
+    }
+
+    #[test]
+    fn default_args_leave_max_connections_to_the_engine() {
+        let def = MysqlProvider::new().definition();
+        assert!(
+            !def.args.iter().any(|a| a.starts_with("--max_connections=")),
+            "a pinned ceiling applies to every class: {:?}",
+            def.args
+        );
+    }
+
+    #[test]
     fn render_param_overrides_emits_double_dash_flags() {
         let provider = MysqlProvider::new();
         let mut params = std::collections::BTreeMap::new();
@@ -708,8 +741,7 @@ mod tests {
         let mut params = std::collections::BTreeMap::new();
         params.insert("max_connections".to_string(), "200".to_string());
         let def = provider.definition_with_overrides(&params);
-        // Default ships --max_connections=5; the override flag is appended last,
-        // and mysqld honours the last occurrence.
+        // The override flag is appended last, and mysqld honours the last occurrence.
         assert_eq!(def.args.len(), base_len + 1);
         assert_eq!(def.args.last(), Some(&"--max_connections=200".to_string()));
     }

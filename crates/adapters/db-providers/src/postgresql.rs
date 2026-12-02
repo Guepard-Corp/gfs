@@ -7,7 +7,7 @@ use gfs_domain::model::db_user::{
     DeployEnvSpec, GrantSpec, GrantableObject, PRESET_GROUP_ROLES, Privilege, RevokeSpec,
     RolePreset, RoleSpec, is_scram_verifier,
 };
-use gfs_domain::ports::compute::{ComputeDefinition, EnvVar, PortMapping};
+use gfs_domain::ports::compute::{ComputeDefinition, ComputeResources, EnvVar, PortMapping};
 use gfs_domain::ports::database_provider::{
     CloneSpec, ConnectionParams, ContainerProvider, DataFormat, DatabaseProvider,
     DatabaseProviderArg, DatabaseProviderRegistry, ExportSpec, ImportSpec, ProviderError,
@@ -133,6 +133,8 @@ impl PostgresqlProvider {
         }
     }
 
+    // No max_connections here: the engine default (100) applies, and a
+    // database that needs another ceiling sets it through `[compute.params]`.
     fn default_args_impl() -> Vec<DatabaseProviderArg> {
         vec![
             DatabaseProviderArg {
@@ -179,10 +181,6 @@ impl PostgresqlProvider {
             DatabaseProviderArg {
                 name: "-c".into(),
                 value: "synchronous_commit=on".into(),
-            },
-            DatabaseProviderArg {
-                name: "-c".into(),
-                value: "max_connections=10".into(),
             },
             DatabaseProviderArg {
                 name: "-c".into(),
@@ -930,6 +928,18 @@ impl ContainerProvider for PostgresqlProvider {
                 value: format!("{k}={v}"),
             })
             .collect()
+    }
+
+    /// One connection per 32 MiB of the class. Measured on a 1 GiB cap: 50
+    /// sessions sorting at once OOM-killed the server; 32 each holding a 15 MB
+    /// in-memory sort (work_mem is 16MB) peaked at 799 MiB. The floor keeps a
+    /// tiny declaration bootable (superuser_reserved_connections is 3).
+    fn params_for_resources(
+        &self,
+        resources: &ComputeResources,
+    ) -> std::collections::BTreeMap<String, String> {
+        let max_connections = (resources.memory_mb / 32).max(10);
+        [("max_connections".to_string(), max_connections.to_string())].into()
     }
 
     fn default_signal(&self) -> u32 {
@@ -3262,19 +3272,29 @@ mod tests {
         // Override is appended after the default args (last `-c` wins in PostgreSQL).
         assert_eq!(def.args.len(), base.args.len() + 2);
         assert_eq!(def.args.last(), Some(&"max_connections=200".to_string()));
-        let last_default = base
-            .args
-            .iter()
-            .rposition(|a| a == "max_connections=10")
-            .expect("default max_connections present");
-        let override_pos = def
-            .args
-            .iter()
-            .rposition(|a| a == "max_connections=200")
-            .expect("override present");
+    }
+
+    #[test]
+    fn max_connections_follows_the_class_memory() {
+        let p = PostgresqlProvider::new();
+        let at = |mb| {
+            p.params_for_resources(&ComputeResources::try_new(250, mb).unwrap())
+                .get("max_connections")
+                .cloned()
+        };
+        assert_eq!(at(1024).as_deref(), Some("32"), "small-1gb");
+        assert_eq!(at(2048).as_deref(), Some("64"), "medium-2gb");
+        assert_eq!(at(4096).as_deref(), Some("128"), "large-4gb");
+        assert_eq!(at(128).as_deref(), Some("10"), "floor");
+    }
+
+    #[test]
+    fn default_args_leave_max_connections_to_the_engine() {
+        let def = PostgresqlProvider::new().definition();
         assert!(
-            override_pos > last_default,
-            "override must come after default"
+            !def.args.iter().any(|a| a.starts_with("max_connections=")),
+            "a pinned ceiling applies to every class and overrides postgresql.conf: {:?}",
+            def.args
         );
     }
 

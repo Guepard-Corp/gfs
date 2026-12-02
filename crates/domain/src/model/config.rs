@@ -254,6 +254,20 @@ impl GfsConfig {
         config.save(repo_path)
     }
 
+    /// Record the engine settings (`[compute.params]`) a database was
+    /// provisioned with, so every rebuild re-applies them.
+    pub fn record_compute_params(
+        repo_path: &Path,
+        params: std::collections::BTreeMap<String, String>,
+    ) -> Result<(), RepoError> {
+        let mut config = Self::load(repo_path)?;
+        config
+            .compute
+            .get_or_insert_with(ComputeConfig::default)
+            .params = params;
+        config.save(repo_path)
+    }
+
     /// Record the discovery labels this repository was stamped with, so a
     /// rebuild can re-apply them. Without this the checkout re-application has
     /// nothing to read and the labels are still lost on the first branch switch.

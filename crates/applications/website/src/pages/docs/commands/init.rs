@@ -16,6 +16,7 @@ pub fn CommandInit() -> impl IntoView {
                 <li><code>"--database-provider"</code>" (required) - Database type (e.g., "<code>"postgres"</code>", "<code>"mysql"</code>")"</li>
                 <li><code>"--database-version"</code>" (required) - Database version (e.g., "<code>"17"</code>" for PostgreSQL, "<code>"8.0"</code>" for MySQL)"</li>
                 <li><code>"--port"</code>" (optional) - Host port to bind for the database container (e.g., "<code>"5432"</code>"). Defaults to Docker auto-assigning a free port."</li>
+                <li><code>"--param NAME=VALUE"</code>" (optional, repeatable) - Engine setting in effect from the database's first boot (e.g., "<code>"max_connections=200"</code>"). Recorded in "<code>"[compute.params]"</code>" so later rebuilds re-apply it."</li>
             </ul>
 
             <h2>"Description"</h2>
@@ -33,6 +34,9 @@ pub fn CommandInit() -> impl IntoView {
 
             <h3>"Initialize with MySQL 8.0"</h3>
             <CodeBlock code="gfs init --database-provider mysql --database-version 8.0"/>
+
+            <h3>"Initialize with a connection ceiling of 200"</h3>
+            <CodeBlock code="gfs init --database-provider postgres --database-version 17 --param max_connections=200"/>
 
             <h3>"Initialize on a fixed host port"</h3>
             <CodeBlock code="gfs init --database-provider postgres --database-version 17 --port 5432"/>
