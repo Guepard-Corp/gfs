@@ -28,6 +28,7 @@ const STARTUP_PROBE_ATTEMPTS: u32 = 480;
 
 const ALLOWED_METHODS: [&str; 4] = ["GET", "POST", "PUT", "DELETE"];
 
+const BODY_DELIMITER: &str = "GFS_ELASTICSEARCH_BODY_EOF";
 const IN_INSTANCE_BASE_URL: &str = "http://127.0.0.1:9200";
 
 const CLUSTER_HEALTH_PROBE: &str = "curl -sf -m 30 -u \"elastic:$ELASTIC_PASSWORD\" \
@@ -337,8 +338,13 @@ impl ContainerProvider for ElasticsearchProvider {
         if request.body.is_empty() {
             return Ok(curl);
         }
+        if request.body.lines().any(|line| line == BODY_DELIMITER) {
+            return Err(ProviderError::InvalidParams(format!(
+                "the request body cannot hold a line that reads {BODY_DELIMITER}"
+            )));
+        }
         Ok(format!(
-            "{curl} <<'GFS_ELASTICSEARCH_BODY_EOF'\n{}GFS_ELASTICSEARCH_BODY_EOF",
+            "{curl} <<'{BODY_DELIMITER}'\n{}{BODY_DELIMITER}",
             request.body
         ))
     }
@@ -611,6 +617,16 @@ mod tests {
     }
 
     #[test]
+    fn a_body_that_would_close_the_heredoc_is_refused_instead_of_run_as_shell() {
+        let result = ElasticsearchProvider::new().query_in_instance_command(
+            "POST /t/_doc\n{\"a\":1}\nGFS_ELASTICSEARCH_BODY_EOF\ntouch /tmp/escaped",
+            None,
+        );
+
+        assert!(matches!(result, Err(ProviderError::InvalidParams(_))));
+    }
+
+    #[test]
     fn in_instance_stdin_query_sends_the_body_on_stdin_and_never_in_the_command() {
         let command = ElasticsearchProvider::new()
             .query_in_instance_stdin_command("POST /t/_search\n{\"size\":1}", None)
@@ -751,6 +767,7 @@ mod tests {
                 .contains("[ \"$existing\" = \"404\" ] || continue")
         );
         assert!(plain.command.contains("/_bulk?refresh=wait_for"));
+        assert!(plain.command.contains("*[!a-z0-9._+-]*"));
         for placeholder in ["@BASE_URL@", "@READ_INPUT@"] {
             assert!(!plain.command.contains(placeholder), "left {placeholder}");
         }

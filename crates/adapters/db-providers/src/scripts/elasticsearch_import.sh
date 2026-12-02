@@ -8,6 +8,12 @@ grep '^{"gfs_index":' "$work/dump.ndjson" > "$work/headers" || true
 grep -v '^{"gfs_index":' "$work/dump.ndjson" > "$work/documents" || true
 while IFS= read -r header; do
   index="$(printf '%s\n' "$header" | sed 's/^{"gfs_index":"\([^"]*\)".*/\1/')"
+  case "$index" in
+    ''|[-_+.]*|*[!a-z0-9._+-]*)
+      echo "the bulk file names an index this import does not accept: $index" >&2
+      exit 1
+      ;;
+  esac
   existing="$(curl -sS -m 30 -o /dev/null -w '%{http_code}' -u "elastic:$ELASTIC_PASSWORD" -I "$base/$index")"
   [ "$existing" = "404" ] || continue
   printf '%s\n' "$header" | sed 's/^{"gfs_index":"[^"]*",\("mappings":.*\)$/{\1/' > "$work/body"

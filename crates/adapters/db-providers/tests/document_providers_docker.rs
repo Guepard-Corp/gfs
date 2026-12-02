@@ -185,8 +185,18 @@ async fn round_trip(engine: Engine) {
         .expect("export");
     let exported = std::fs::read(&export.file_path).expect("exported file");
     assert!(!exported.is_empty());
+    let decompressed = Command::new("gzip")
+        .arg("-dc")
+        .arg(&export.file_path)
+        .output()
+        .expect("gzip runs");
+    let readable = if decompressed.status.success() {
+        decompressed.stdout
+    } else {
+        exported
+    };
     assert!(
-        !String::from_utf8_lossy(&exported).contains(&password),
+        !String::from_utf8_lossy(&readable).contains(&password),
         "the export holds no credential"
     );
 

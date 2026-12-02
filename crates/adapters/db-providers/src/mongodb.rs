@@ -26,16 +26,23 @@ const DUMP_FILENAME: &str = "dump.archive.gz";
 
 const NAME_PREFIX: &str = "gfs-mongodb";
 
+const AUTHENTICATE: &str = "db.getSiblingDB(\"admin\").auth(process.env.MONGO_INITDB_ROOT_USERNAME, \
+     process.env.MONGO_INITDB_ROOT_PASSWORD);";
+
 const PING_PROBE: &str = "HOME=\"/tmp/gfs-mongosh-$(id -u)\" mongosh --quiet --host 127.0.0.1 --port 27017 \
-     -u \"$MONGO_INITDB_ROOT_USERNAME\" -p \"$MONGO_INITDB_ROOT_PASSWORD\" \
-     --authenticationDatabase admin --eval 'db.adminCommand({ ping: 1 })' >/dev/null";
+     --eval 'db.getSiblingDB(\"admin\").auth(process.env.MONGO_INITDB_ROOT_USERNAME, \
+     process.env.MONGO_INITDB_ROOT_PASSWORD); db.adminCommand({ ping: 1 })' >/dev/null";
+
+const SIDECAR_PASSWORD_FILE: &str = r#"config="$(mktemp)"
+trap 'rm -f "$config"' EXIT
+printf '%s' "$MONGO_INITDB_ROOT_PASSWORD" | sed "s/'/''/g; 1s/^/password: '/; \$s/\$/'/" > "$config"
+"#;
 
 const SIDECAR_CREDENTIALS: &str = "--username=\"$MONGO_INITDB_ROOT_USERNAME\" \
-     --password=\"$MONGO_INITDB_ROOT_PASSWORD\" --authenticationDatabase=admin";
+     --config=\"$config\" --authenticationDatabase=admin";
 
-const IN_INSTANCE_MONGOSH: &str = "HOME=\"/tmp/gfs-mongosh-$(id -u)\" mongosh --quiet --host 127.0.0.1 --port 27017 \
-     -u \"$MONGO_INITDB_ROOT_USERNAME\" -p \"$MONGO_INITDB_ROOT_PASSWORD\" \
-     --authenticationDatabase admin";
+const IN_INSTANCE_MONGOSH: &str =
+    "HOME=\"/tmp/gfs-mongosh-$(id -u)\" mongosh --quiet --host 127.0.0.1 --port 27017";
 
 const SCHEMA_SCRIPT: &str = include_str!("scripts/mongodb_schema.js");
 
@@ -330,7 +337,8 @@ impl ContainerProvider for MongodbProvider {
 
     fn prepare_for_snapshot(&self, _params: &ConnectionParams) -> Result<Vec<String>> {
         Ok(vec![format!(
-            "{IN_INSTANCE_MONGOSH} --eval 'db.adminCommand({{ fsync: 1 }})'"
+            "{IN_INSTANCE_MONGOSH} --eval {}",
+            shell_single_quote(&format!("{AUTHENTICATE} db.adminCommand({{ fsync: 1 }})"))
         )])
     }
 
@@ -353,7 +361,7 @@ impl ContainerProvider for MongodbProvider {
         Ok(format!(
             "{IN_INSTANCE_MONGOSH} {} --eval {}",
             Self::in_instance_database_argument(database),
-            shell_single_quote(sql)
+            shell_single_quote(&format!("{AUTHENTICATE}\n{sql}"))
         ))
     }
 
@@ -370,7 +378,7 @@ impl ContainerProvider for MongodbProvider {
                 "{IN_INSTANCE_MONGOSH} {} --eval \"$(cat)\"",
                 Self::in_instance_database_argument(database)
             ),
-            stdin: sql.to_string(),
+            stdin: format!("{AUTHENTICATE}\n{sql}"),
         })
     }
 
@@ -382,8 +390,9 @@ impl ContainerProvider for MongodbProvider {
         Self::require_archive_format(format)?;
         let server = Self::sidecar_server(params);
         let scope = Self::dump_scope(params);
-        let command =
-            format!("set -eu\nmongodump {server} --archive=/data/{DUMP_FILENAME} --gzip{scope}");
+        let command = format!(
+            "set -eu\n{SIDECAR_PASSWORD_FILE}mongodump {server} --archive=/data/{DUMP_FILENAME} --gzip{scope}"
+        );
         Ok(ExportSpec {
             definition: self.credentialed_sidecar(params)?,
             command,
@@ -406,7 +415,7 @@ impl ContainerProvider for MongodbProvider {
             ""
         };
         let command = format!(
-            "set -eu\nmongorestore {server} --archive={archive}{gzip} \
+            "set -eu\n{SIDECAR_PASSWORD_FILE}mongorestore {server} --archive={archive}{gzip} \
              --nsExclude='admin.*' --nsExclude='config.*' --nsExclude='local.*'"
         );
         Ok(ImportSpec {
@@ -422,7 +431,7 @@ impl ContainerProvider for MongodbProvider {
     ) -> std::result::Result<Option<SchemaExtractionSpec>, ProviderError> {
         let command = format!(
             "{IN_INSTANCE_MONGOSH} --file /dev/stdin <<'GFS_MONGODB_SCHEMA_EOF'\n\
-             {SCHEMA_SCRIPT}\nGFS_MONGODB_SCHEMA_EOF"
+             {AUTHENTICATE}\n{SCHEMA_SCRIPT}\nGFS_MONGODB_SCHEMA_EOF"
         );
         Ok(Some(SchemaExtractionSpec {
             definition: ComputeDefinition {
@@ -550,9 +559,41 @@ mod tests {
 
         assert_eq!(probes.len(), 1);
         assert!(probes[0].contains("mongosh"));
-        assert!(probes[0].contains("$MONGO_INITDB_ROOT_USERNAME"));
-        assert!(probes[0].contains("$MONGO_INITDB_ROOT_PASSWORD"));
+        assert!(probes[0].contains("process.env.MONGO_INITDB_ROOT_PASSWORD"));
         assert!(probes[0].contains("ping: 1"));
+    }
+
+    #[test]
+    fn no_in_instance_command_expands_the_password_into_an_argument() {
+        let provider = MongodbProvider::new();
+        let params = params_with("root", "pw", "crm");
+        let commands = [
+            provider.container_startup_probes()[0].to_string(),
+            provider.prepare_for_snapshot(&params).unwrap()[0].clone(),
+            provider
+                .query_in_instance_command("db.t.find()", None)
+                .unwrap(),
+            provider
+                .query_in_instance_stdin_command("db.t.find()", None)
+                .unwrap()
+                .command,
+            provider
+                .schema_extraction_spec(&params)
+                .unwrap()
+                .unwrap()
+                .command,
+            provider.export_spec(&params, "archive").unwrap().command,
+            provider
+                .import_spec(&params, "archive", "shop.archive")
+                .unwrap()
+                .command,
+        ];
+
+        for command in commands {
+            assert!(!command.contains("-p "), "{command}");
+            assert!(!command.contains("--password"), "{command}");
+            assert!(!command.contains("mongodb://"), "{command}");
+        }
     }
 
     #[test]
@@ -605,10 +646,9 @@ mod tests {
             .query_in_instance_command("db.t.find({a: 'x'})", Some("crm"))
             .unwrap();
 
-        assert!(command.contains("-u \"$MONGO_INITDB_ROOT_USERNAME\""));
-        assert!(command.contains("--authenticationDatabase admin"));
+        assert!(command.contains("process.env.MONGO_INITDB_ROOT_PASSWORD"));
         assert!(command.contains("'crm'"));
-        assert!(command.ends_with("--eval 'db.t.find({a: '\\''x'\\''})'"));
+        assert!(command.ends_with("\ndb.t.find({a: '\\''x'\\''})'"));
     }
 
     #[test]
@@ -626,7 +666,7 @@ mod tests {
             .query_in_instance_stdin_command("db.t.find()", None)
             .unwrap();
 
-        assert_eq!(command.stdin, "db.t.find()");
+        assert_eq!(command.stdin, format!("{AUTHENTICATE}\ndb.t.find()"));
         assert!(command.command.ends_with("--eval \"$(cat)\""));
     }
 
@@ -654,7 +694,7 @@ mod tests {
             assert!(spec.command.contains(marker), "missing {marker}");
         }
         assert!(spec.command.contains("--file /dev/stdin"));
-        assert!(spec.command.contains("$MONGO_INITDB_ROOT_PASSWORD"));
+        assert!(spec.command.contains(AUTHENTICATE));
     }
 
     #[test]
@@ -693,7 +733,7 @@ mod tests {
             (&import.command, &import.definition),
         ] {
             assert!(!command.contains("pw-never-in-argv"));
-            assert!(command.contains("--password=\"$MONGO_INITDB_ROOT_PASSWORD\""));
+            assert!(command.contains("--config=\"$config\""));
             assert!(definition.env.iter().any(|variable| {
                 variable.name == "MONGO_INITDB_ROOT_PASSWORD"
                     && variable.default.as_deref() == Some("pw-never-in-argv")
