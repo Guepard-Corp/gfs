@@ -17,8 +17,11 @@ while IFS= read -r index; do
   es -X POST "$base/$index/_search?scroll=2m&$page_filter" -d '{"size":500,"sort":["_doc"]}' > "$work/page"
   scroll_id=""
   while :; do
-    scroll_id="$(sed -n 's/^{"_scroll_id":"\([^"]*\)".*/\1/p' "$work/page")"
-    awk -v index_name="$index" -f "$work/hits.awk" "$work/page" > "$work/lines"
+    # A page is one JSON line: mawk reads a long line in quadratic time (149 s
+    # for 166 MB) and sed needs over 1 GiB for it. Both read it folded into
+    # 8 MiB lines, which the hit splitter joins back, so the output is the same.
+    scroll_id="$(fold -b -w 8388608 "$work/page" | sed -n '1{s/^{"_scroll_id":"\([^"]*\)".*/\1/p;q;}')"
+    fold -b -w 8388608 "$work/page" | awk -v index_name="$index" -f "$work/hits.awk" > "$work/lines"
     [ -s "$work/lines" ] || break
     cat "$work/lines" >> "$work/dump.ndjson"
     [ -n "$scroll_id" ] || break
