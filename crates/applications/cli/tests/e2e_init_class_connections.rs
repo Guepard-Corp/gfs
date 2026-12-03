@@ -1,16 +1,17 @@
-//! End-to-end test for the connection ceiling a performance class derives.
+//! End-to-end test for the connection ceiling and work_mem a performance class
+//! derives.
 //!
 //! `gfs init` declares no resources, so it can only reach the engine default.
 //! This drives `InitRepositoryUseCase` directly with `ProvisionSpec.resources`
 //! set, the way a caller that knows the class does, on a real container, and
 //! reads the setting back from the running server:
 //!
-//! | declared memory | Postgres | MySQL |
-//! |-----------------|----------|-------|
-//! | none            | 100      | 151   |
-//! | 1024 MiB        | 32       | 16    |
-//! | 2048 MiB        | 64       | 32    |
-//! | 4096 MiB        | 128      | 64    |
+//! | declared memory | Postgres     | MySQL |
+//! |-----------------|--------------|-------|
+//! | none            | 100, 16MB    | 151   |
+//! | 1024 MiB        | 32, 4MB      | 16    |
+//! | 2048 MiB        | 64, 4MB      | 32    |
+//! | 4096 MiB        | 128, 4MB     | 64    |
 //!
 //! Skips (does not fail) when Docker or an image is absent. `gfs-postgres:17`
 //! is built locally (`docker build -t gfs-postgres:17 crates/extensions/gfs`);
@@ -54,13 +55,8 @@ fn image_present(image: &str) -> bool {
 }
 
 /// Provision `provider` on a fresh repo declaring `memory_mb` (or nothing), wait
-/// for the server, and return what it reports for `max_connections`.
-fn max_connections(
-    provider: &str,
-    version: &str,
-    memory_mb: Option<u32>,
-    query: &[&str],
-) -> String {
+/// for the server, and return what `query` prints.
+fn settings(provider: &str, version: &str, memory_mb: Option<u32>, query: &[&str]) -> String {
     // Docker-shareable base: /tmp is not mountable on every Linux setup.
     let base = std::env::var("HOME")
         .map(|h| Path::new(&h).join(".gfs-test-tmp"))
@@ -125,22 +121,28 @@ fn max_connections(
 
 #[test]
 #[serial]
-fn postgres_max_connections_follows_the_declared_class() {
+fn postgres_settings_follow_the_declared_class() {
     if !image_present("gfs-postgres:17") {
         eprintln!(
             "SKIP: image gfs-postgres:17 absent; build: docker build -t gfs-postgres:17 crates/extensions/gfs"
         );
         return;
     }
-    let show = ["psql", "-U", "postgres", "-tAc", "SHOW max_connections"];
+    let show = [
+        "psql",
+        "-U",
+        "postgres",
+        "-tAc",
+        "SELECT current_setting('max_connections') || ' ' || current_setting('work_mem')",
+    ];
     for (mb, expected) in [
-        (None, "100"),
-        (Some(1024), "32"),
-        (Some(2048), "64"),
-        (Some(4096), "128"),
+        (None, "100 16MB"),
+        (Some(1024), "32 4MB"),
+        (Some(2048), "64 4MB"),
+        (Some(4096), "128 4MB"),
     ] {
         assert_eq!(
-            max_connections("postgres", "17", mb, &show),
+            settings("postgres", "17", mb, &show),
             expected,
             "declared memory {mb:?}"
         );
@@ -170,7 +172,7 @@ fn mysql_max_connections_follows_the_declared_class() {
         (Some(4096), "64"),
     ] {
         assert_eq!(
-            max_connections("mysql", "8.0", mb, &select),
+            settings("mysql", "8.0", mb, &select),
             expected,
             "declared memory {mb:?}"
         );

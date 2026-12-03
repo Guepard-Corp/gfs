@@ -932,14 +932,30 @@ impl ContainerProvider for PostgresqlProvider {
 
     /// One connection per 32 MiB of the class. Measured on a 1 GiB cap: 50
     /// sessions sorting at once OOM-killed the server; 32 each holding a 15 MB
-    /// in-memory sort (work_mem is 16MB) peaked at 799 MiB. The floor keeps a
-    /// tiny declaration bootable (superuser_reserved_connections is 3).
+    /// in-memory sort (with work_mem at 16MB) peaked at 799 MiB. The floor
+    /// keeps a tiny declaration bootable (superuser_reserved_connections is 3).
+    ///
+    /// work_mem is the same in every class because each connection's share of
+    /// memory is. It bounds each sort or hash node, and a hash may use twice
+    /// that (hash_mem_multiplier 2), so one join can hold several multiples.
+    /// Measured on 512 MiB to 4 GiB caps, with every slot running the same
+    /// query: at 16MB a three-table hash join was OOM-killed short of the slot
+    /// count (9 of 16 at 512 MiB, 19 of 32 at 1 GiB), as was a hash aggregate
+    /// at 32MB in every class. At 4MB sort, hash aggregate and window survived
+    /// every slot, and so did the join at 512 MiB and 1 GiB. Below 4MB a sort
+    /// goes external and uses more memory, not less (25 vs 13.5 MiB), and a
+    /// lazy clone's join on locally copied plus foreign tables still hashes at
+    /// 4MB.
     fn params_for_resources(
         &self,
         resources: &ComputeResources,
     ) -> std::collections::BTreeMap<String, String> {
         let max_connections = (resources.memory_mb / 32).max(10);
-        [("max_connections".to_string(), max_connections.to_string())].into()
+        [
+            ("max_connections".to_string(), max_connections.to_string()),
+            ("work_mem".to_string(), "4MB".to_string()),
+        ]
+        .into()
     }
 
     fn default_signal(&self) -> u32 {
@@ -3286,6 +3302,19 @@ mod tests {
         assert_eq!(at(2048).as_deref(), Some("64"), "medium-2gb");
         assert_eq!(at(4096).as_deref(), Some("128"), "large-4gb");
         assert_eq!(at(128).as_deref(), Some("10"), "floor");
+    }
+
+    #[test]
+    fn work_mem_is_the_same_in_every_class() {
+        let p = PostgresqlProvider::new();
+        for mb in [128, 512, 1024, 2048, 4096, 8192] {
+            let params = p.params_for_resources(&ComputeResources::try_new(250, mb).unwrap());
+            assert_eq!(
+                params.get("work_mem").map(String::as_str),
+                Some("4MB"),
+                "{mb} MiB"
+            );
+        }
     }
 
     #[test]
