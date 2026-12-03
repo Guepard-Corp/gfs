@@ -330,10 +330,11 @@ mod scripted {
         let dest = tmp.path().join(&HASH[..2]).join(&HASH[2..]);
         let src = "/data/ws";
         let runner = Scripted::new(vec![
-            ok("tank/ws\n"), // dataset_for_path
-            ok(""),          // snapshot
-            ok(""),          // clone
-            ok("42\n"),      // get referenced
+            ok("tank/ws\n"),  // dataset_for_path
+            ok("/data/ws\n"), // mountpoint: the workspace is the dataset root
+            ok(""),           // snapshot
+            ok(""),           // clone
+            ok("42\n"),       // get referenced
         ]);
         let storage = ZfsStorage::with_runner(runner.clone());
         let snapshot = storage
@@ -349,9 +350,10 @@ mod scripted {
 
         let calls = runner.calls();
         assert_eq!(calls[0], list_dataset_argv(src));
-        assert_eq!(calls[1], snapshot_argv(&format!("tank/ws@{HASH}")));
+        assert_eq!(calls[1], get_value_argv("mountpoint", "tank/ws"));
+        assert_eq!(calls[2], snapshot_argv(&format!("tank/ws@{HASH}")));
         // The clone must carry explicit compression — the documented trap.
-        let clone_call = &calls[2];
+        let clone_call = &calls[3];
         assert_eq!(clone_call[0], "clone");
         assert!(clone_call.contains(&"compression=lz4".to_string()));
         assert!(clone_call.contains(&"recordsize=16K".to_string()));
@@ -370,6 +372,7 @@ mod scripted {
         let dest = tmp.path().join(&HASH[..2]).join(&HASH[2..]);
         let runner = Scripted::new(vec![
             ok("tank/ws\n"),                                // dataset_for_path
+            ok("/data/ws\n"),                               // mountpoint
             ok(""),                                         // snapshot
             fail("cannot create 'tank/gfs': out of space"), // clone fails
             ok(""),                                         // rollback destroy
@@ -398,12 +401,13 @@ mod scripted {
     #[tokio::test]
     async fn clone_from_snapshot_snapshots_the_source_and_clones_explicitly() {
         let runner = Scripted::new(vec![
-            ok("tank/gfs-parent\n"), // dataset_for_path(from_snapshot dir)
-            ok(""),                  // snapshot
-            ok(""),                  // clone
-            ok("10\n"),              // referenced
-            ok("0\n"),               // used
-            ok("5\n"),               // available
+            ok("tank/gfs-parent\n"),            // dataset_for_path(from_snapshot dir)
+            ok("/repo/.gfs/snapshots/ab/cd\n"), // mountpoint: a dataset root
+            ok(""),                             // snapshot
+            ok(""),                             // clone
+            ok("10\n"),                         // referenced
+            ok("0\n"),                          // used
+            ok("5\n"),                          // available
         ]);
         let storage = ZfsStorage::with_runner(runner.clone());
         let status = storage
@@ -420,8 +424,42 @@ mod scripted {
 
         let calls = runner.calls();
         assert_eq!(calls[0], list_dataset_argv("/repo/.gfs/snapshots/ab/cd"));
-        assert_eq!(calls[1][0], "snapshot");
-        assert_eq!(calls[2][0], "clone");
-        assert!(calls[2].contains(&"compression=lz4".to_string()));
+        assert_eq!(calls[2][0], "snapshot");
+        assert_eq!(calls[3][0], "clone");
+        assert!(calls[3].contains(&"compression=lz4".to_string()));
+    }
+
+    /// A workspace that is a plain directory inside a larger dataset (a
+    /// repository created before this adapter, or a checkout that fell back to
+    /// a copy): `zfs list -H -o name <dir>` names the CONTAINING dataset, and a
+    /// commit must refuse rather than snapshot that dataset's whole tree.
+    #[tokio::test]
+    async fn snapshot_refuses_a_workspace_that_is_not_its_own_dataset() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dest = tmp.path().join(&HASH[..2]).join(&HASH[2..]);
+        let ws = "/tank/repo/.gfs/workspaces/main/0/data";
+        let runner = Scripted::new(vec![
+            ok("tank/repo\n"),  // dataset_for_path: the containing dataset
+            ok("/tank/repo\n"), // its mountpoint is not the workspace
+        ]);
+        let storage = ZfsStorage::with_runner(runner.clone());
+        let err = storage
+            .snapshot(
+                &VolumeId(ws.into()),
+                SnapshotOptions {
+                    label: Some(dest.to_string_lossy().into_owned()),
+                },
+            )
+            .await
+            .expect_err("must refuse");
+        assert!(matches!(err, StorageError::Internal(_)), "got {err:?}");
+
+        let calls = runner.calls();
+        assert!(
+            !calls
+                .iter()
+                .any(|c| matches!(c.first().map(String::as_str), Some("snapshot" | "clone"))),
+            "snapshotted or cloned the containing dataset for {ws}: {calls:?}"
+        );
     }
 }

@@ -524,7 +524,8 @@ fn populate_workspace_from_snapshot(
             Err(e) => tracing::warn!(
                 error = %e,
                 snapshot_dir = %snapshot_dir.display(),
-                "zfs clone checkout failed; falling back to a full copy"
+                "zfs clone checkout failed; falling back to a full copy, which is not \
+                 its own dataset, so commits from this workspace will be refused"
             ),
         }
     }
@@ -554,8 +555,8 @@ fn create_empty_workspace(path: &Path) -> std::io::Result<()> {
             Err(e) => tracing::warn!(
                 error = %e,
                 path = %path.display(),
-                "could not create a zfs workspace dataset; using a plain directory \
-                 (commits from here will be full copies)"
+                "could not create a zfs workspace dataset; using a plain directory, \
+                 so commits from here will be refused until it is its own dataset"
             ),
         }
     }
@@ -683,12 +684,12 @@ impl Repository for GfsRepository {
                 let workspace_data_dir =
                     repo_layout::get_workspace_data_dir_for_head(path).map_err(map_err)?;
                 // Graceful: a non-root host (no ZFS privilege) keeps a plain
-                // directory and full-copy commits rather than failing `init`.
+                // directory rather than failing `init`; commits then refuse.
                 if let Err(e) = ensure_workspace_dataset(&workspace_data_dir) {
                     tracing::warn!(
                         error = %e,
                         "init: could not create a zfs workspace dataset; commits will be \
-                         full copies until the workspace is its own dataset"
+                         refused until the workspace is its own dataset"
                     );
                 }
             } else if is_btrfs(&gfs_dir) {

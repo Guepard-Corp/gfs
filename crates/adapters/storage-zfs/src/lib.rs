@@ -216,6 +216,15 @@ fn clone_dataset_name(source_ds: &str, token: &str) -> String {
     }
 }
 
+/// Whether two paths name the same directory: canonical forms when both
+/// resolve, else the literal paths without a trailing slash.
+fn same_path(a: &str, b: &str) -> bool {
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a.trim_end_matches('/') == b.trim_end_matches('/'),
+    }
+}
+
 fn random_token() -> String {
     uuid::Uuid::new_v4().simple().to_string()
 }
@@ -368,6 +377,27 @@ impl ZfsStorage {
         Ok(name.to_string())
     }
 
+    /// The dataset whose root IS `path`. `zfs list <path>` names the dataset
+    /// that CONTAINS the path; snapshotting that when `path` is only a
+    /// directory inside it would capture the wrong tree (e.g. the whole
+    /// repository), so refuse instead.
+    async fn dataset_rooted_at(&self, path: &Path) -> Result<String> {
+        let ds = self.dataset_for_path(path).await?;
+        let mountpoint = self
+            .run_capture(&get_value_argv("mountpoint", &ds), &ds)
+            .await?;
+        let mountpoint = mountpoint.trim();
+        if same_path(mountpoint, &path.to_string_lossy()) {
+            Ok(ds)
+        } else {
+            Err(StorageError::Internal(format!(
+                "'{}' is not its own ZFS dataset (it is inside '{ds}', mounted at \
+                 '{mountpoint}'); refusing to snapshot the containing dataset",
+                path.display()
+            )))
+        }
+    }
+
     async fn get_u64(&self, dataset: &str, property: &str) -> Option<u64> {
         let out = self
             .run_capture(&get_value_argv(property, dataset), dataset)
@@ -469,7 +499,7 @@ impl StoragePort for ZfsStorage {
     #[instrument(skip(self))]
     async fn snapshot(&self, id: &VolumeId, options: SnapshotOptions) -> Result<Snapshot> {
         let source = Path::new(&id.0);
-        let source_ds = self.dataset_for_path(source).await?;
+        let source_ds = self.dataset_rooted_at(source).await?;
 
         let dest: PathBuf = match &options.label {
             Some(label) => PathBuf::from(label),
@@ -511,7 +541,7 @@ impl StoragePort for ZfsStorage {
             .as_ref()
             .map(|snap| PathBuf::from(&snap.0))
             .unwrap_or_else(|| PathBuf::from(&source.0));
-        let source_ds = self.dataset_for_path(&src_path).await?;
+        let source_ds = self.dataset_rooted_at(&src_path).await?;
 
         let target = Path::new(&target_id.0);
         let token = random_token();
