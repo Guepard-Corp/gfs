@@ -333,6 +333,15 @@ fn clone_dataset_name(source_ds: &str, token: &str) -> String {
     }
 }
 
+/// Whether gfs may use ZFS here: only root can mount a dataset on Linux.
+fn root_or_warn() -> bool {
+    let root = gfs_domain::utils::current_user::is_root();
+    if !root {
+        tracing::warn!("{}", gfs_domain::utils::current_user::ZFS_NEEDS_ROOT);
+    }
+    root
+}
+
 /// The directory a commit in `repo_path` snapshots: the configured mount
 /// point, else the active workspace (the same rule the commit use case uses).
 fn commit_source(repo_path: &Path) -> Option<PathBuf> {
@@ -545,17 +554,24 @@ impl ZfsStorage {
     /// caller then keeps the copying adapter, which warns that each commit is
     /// a full copy.
     pub async fn for_repo(repo_path: &Path) -> Option<Self> {
-        if !is_zfs(&repo_path.join(GFS_DIR)) {
+        if !is_zfs(&repo_path.join(GFS_DIR)) || !root_or_warn() {
             return None;
         }
         let storage = Self::from_repo(repo_path);
-        storage.serves_repo(repo_path).await.then_some(storage)
+        let served = storage.serves_repo(repo_path).await;
+        if !served {
+            tracing::warn!(
+                "the workspace is not its own ZFS dataset (a repository created before \
+                 ZFS support, or a checkout that copied), so this commit is a full copy"
+            );
+        }
+        served.then_some(storage)
     }
 
     /// The adapter for a `gfs storage` action on `path`, or `None` unless
     /// `path` is on ZFS and is the root of its own dataset.
     pub async fn for_path(path: &Path) -> Option<Self> {
-        if !is_zfs(path) {
+        if !is_zfs(path) || !root_or_warn() {
             return None;
         }
         let storage = Self::new();

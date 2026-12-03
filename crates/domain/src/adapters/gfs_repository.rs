@@ -435,6 +435,7 @@ fn zfs_recordsize_for_path(path: &Path) -> String {
 /// per-provider default via [`zfs_recordsize_for_path`].
 #[cfg(target_os = "linux")]
 fn zfs_clone_dataset(source_ds: &str, workspace_path: &Path) -> std::io::Result<()> {
+    refuse_zfs_unless_root()?;
     if let Some(parent) = workspace_path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -467,6 +468,20 @@ fn zfs_clone_dataset(source_ds: &str, workspace_path: &Path) -> std::io::Result<
     clone_res
 }
 
+/// A dataset created without root stays unmounted, and a later root mount
+/// (e.g. at boot) would cover the workspace and hide the database, so nothing
+/// is created unless gfs runs as root.
+#[cfg(target_os = "linux")]
+fn refuse_zfs_unless_root() -> std::io::Result<()> {
+    if crate::utils::current_user::is_root() {
+        Ok(())
+    } else {
+        Err(std::io::Error::other(
+            crate::utils::current_user::ZFS_NEEDS_ROOT,
+        ))
+    }
+}
+
 /// Make `path` its own ZFS dataset, so the commit adapter later snapshots
 /// exactly this workspace rather than the dataset that contains it. Mirrors
 /// `ensure_workspace_subvolume` for btrfs; no-op when `path` is already a
@@ -476,6 +491,7 @@ fn ensure_workspace_dataset(path: &Path) -> std::io::Result<()> {
     if zfs_dataset_rooted_at(path).is_some() {
         return Ok(());
     }
+    refuse_zfs_unless_root()?;
     if path.exists() && path.read_dir()?.next().is_some() {
         return Err(std::io::Error::other(format!(
             "cannot convert non-empty workspace directory '{}' into a zfs dataset",
@@ -524,8 +540,8 @@ fn populate_workspace_from_snapshot(
             Err(e) => tracing::warn!(
                 error = %e,
                 snapshot_dir = %snapshot_dir.display(),
-                "zfs clone checkout failed; falling back to a full copy, which is not \
-                 its own dataset, so commits from this workspace will be refused"
+                "zfs clone checkout failed; falling back to a full copy, so commits \
+                 from this workspace are full copies too"
             ),
         }
     }
@@ -556,7 +572,7 @@ fn create_empty_workspace(path: &Path) -> std::io::Result<()> {
                 error = %e,
                 path = %path.display(),
                 "could not create a zfs workspace dataset; using a plain directory, \
-                 so commits from here will be refused until it is its own dataset"
+                 so commits from here are full copies"
             ),
         }
     }
@@ -683,13 +699,13 @@ impl Repository for GfsRepository {
             if is_zfs(&gfs_dir) {
                 let workspace_data_dir =
                     repo_layout::get_workspace_data_dir_for_head(path).map_err(map_err)?;
-                // Graceful: a non-root host (no ZFS privilege) keeps a plain
-                // directory rather than failing `init`; commits then refuse.
+                // Graceful: without ZFS privilege the workspace stays a plain
+                // directory rather than failing `init`; commits then copy.
                 if let Err(e) = ensure_workspace_dataset(&workspace_data_dir) {
                     tracing::warn!(
                         error = %e,
                         "init: could not create a zfs workspace dataset; commits will be \
-                         refused until the workspace is its own dataset"
+                         full copies"
                     );
                 }
             } else if is_btrfs(&gfs_dir) {
@@ -1925,6 +1941,30 @@ description = "test"
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .collect();
         assert_eq!(names, vec!["feat".to_string()]);
+    }
+
+    /// Without root, a dataset would be created but stay unmounted, so the
+    /// ZFS paths refuse before running any `zfs` command and name the cause.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn zfs_paths_refuse_without_root_and_name_the_cause() {
+        if crate::utils::current_user::is_root() {
+            eprintln!("skipping: runs as root");
+            return;
+        }
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("ws");
+        for err in [
+            ensure_workspace_dataset(&ws).unwrap_err(),
+            zfs_clone_dataset("pool/repo/gfsws-1", &ws).unwrap_err(),
+        ] {
+            assert_eq!(
+                err.to_string(),
+                crate::utils::current_user::ZFS_NEEDS_ROOT,
+                "must refuse before any zfs command"
+            );
+        }
+        assert!(!ws.exists(), "nothing created");
     }
 
     /// Live ZFS checkout copy-on-write, against a real pool. Self-skips unless
