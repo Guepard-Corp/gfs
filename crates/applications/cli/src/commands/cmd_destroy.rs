@@ -19,6 +19,7 @@ use anyhow::{Result, bail};
 use gfs_db_providers as containers;
 use gfs_domain::adapters::gfs_repository::GfsRepository;
 use gfs_domain::model::config::GfsConfig;
+use gfs_domain::model::layout::CONFIG_FILE;
 use gfs_domain::ports::compute::{Compute, InstanceId};
 use gfs_domain::ports::database_provider::{
     DatabaseProviderRegistry, InMemoryDatabaseProviderRegistry,
@@ -35,10 +36,17 @@ pub async fn destroy(path: Option<PathBuf>, yes: bool) -> Result<()> {
     if !gfs_dir.exists() {
         bail!("no GFS repository at {}", repo_path.display());
     }
-    let config = GfsConfig::load(&repo_path).map_err(|e| anyhow::anyhow!("{e}"))?;
+    // A store whose config is gone has no compute left to remove. An older
+    // `gfs destroy` on ZFS left exactly that, with its datasets still mounted,
+    // so a rerun finishes the job: the datasets gfs created, then the files.
+    let config = if gfs_dir.join(CONFIG_FILE).exists() {
+        Some(GfsConfig::load(&repo_path).map_err(|e| anyhow::anyhow!("{e}"))?)
+    } else {
+        None
+    };
     let is_k8s = config
-        .runtime
         .as_ref()
+        .and_then(|c| c.runtime.as_ref())
         .map(|r| gfs_domain::model::config::is_kubernetes_provider(&r.runtime_provider))
         .unwrap_or(false);
 
@@ -56,12 +64,20 @@ pub async fn destroy(path: Option<PathBuf>, yes: bool) -> Result<()> {
         }
     }
 
-    let repository: Arc<dyn Repository> = Arc::new(GfsRepository::new());
-    let compute = compute_for_repo(&repository, &repo_path).await?;
+    let compute = match config {
+        Some(_) => {
+            let repository: Arc<dyn Repository> = Arc::new(GfsRepository::new());
+            Some(compute_for_repo(&repository, &repo_path).await?)
+        }
+        None => None,
+    };
 
     // 1. Tear down the compute instance. On k8s this reclaims the PVCs and the
     //    per-commit VolumeSnapshots; on Docker it removes the container.
-    if let Some(runtime) = config.runtime.as_ref() {
+    if let (Some(compute), Some(runtime)) = (
+        compute.as_ref(),
+        config.as_ref().and_then(|c| c.runtime.as_ref()),
+    ) {
         let name = runtime.container_name.trim();
         if !name.is_empty() {
             let id = InstanceId(name.to_string());
@@ -115,10 +131,14 @@ pub async fn destroy(path: Option<PathBuf>, yes: bool) -> Result<()> {
             .arg("u+rwX")
             .arg(&gfs_dir)
             .status();
-        if std::fs::remove_dir_all(&gfs_dir).is_err() && gfs_dir.exists() && !is_k8s {
+        if std::fs::remove_dir_all(&gfs_dir).is_err()
+            && gfs_dir.exists()
+            && !is_k8s
+            && let (Some(compute), Some(config)) = (compute.as_ref(), config.as_ref())
+        {
             // Files owned by a different UID (e.g. a Linux container's postgres):
             // remove them as root from inside an ephemeral container.
-            remove_gfs_as_root(&compute, &config, &repo_path).await?;
+            remove_gfs_as_root(compute, config, &repo_path).await?;
             let _ = std::fs::remove_dir_all(&gfs_dir);
         }
     }
@@ -186,4 +206,24 @@ async fn remove_gfs_as_root(
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A store left without its config (as an older destroy on ZFS left it)
+    /// is still removed, instead of failing as "not a GFS repository".
+    #[tokio::test]
+    async fn destroy_removes_a_store_whose_config_is_gone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let gfs = tmp.path().join(".gfs");
+        std::fs::create_dir_all(gfs.join("snapshots/aa/bb")).unwrap();
+        std::fs::write(gfs.join("snapshots/aa/bb/leftover"), b"x").unwrap();
+
+        destroy(Some(tmp.path().to_path_buf()), true)
+            .await
+            .expect("destroy a store without config");
+        assert!(!gfs.exists());
+    }
 }
