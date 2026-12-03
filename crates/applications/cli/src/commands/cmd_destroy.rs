@@ -80,7 +80,29 @@ pub async fn destroy(path: Option<PathBuf>, yes: bool) -> Result<()> {
         }
     }
 
-    // 2. Remove the on-disk `.gfs` store. The per-commit snapshots are made
+    // 2. On ZFS, destroy the datasets gfs created under `.gfs` first: removing
+    //    files only empties them, and leaves them mounted and orphaned. On any
+    //    failure nothing else is deleted, so `gfs destroy` can run again.
+    #[cfg(target_os = "linux")]
+    if !is_k8s && gfs_storage_zfs::is_zfs(&gfs_dir) {
+        let destroyed = gfs_storage_zfs::ZfsStorage::new()
+            .destroy_repo_datasets(&repo_path)
+            .await
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "{e}; the repository was left in place: run `gfs destroy` again once \
+                     nothing uses it"
+                )
+            })?;
+        if destroyed > 0 {
+            println_safe!(
+                "  {} destroyed {destroyed} ZFS datasets and snapshots",
+                green("✓")
+            )?;
+        }
+    }
+
+    // 3. Remove the on-disk `.gfs` store. The per-commit snapshots are made
     //    read-only (dirs 0500), so their entries can't be unlinked until write is
     //    restored — a plain removal fails.
     if std::fs::remove_dir_all(&gfs_dir).is_err() && gfs_dir.exists() {

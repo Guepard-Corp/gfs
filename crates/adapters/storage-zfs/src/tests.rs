@@ -507,3 +507,164 @@ mod scripted {
         assert!(!storage.serves_repo(repo.path()).await);
     }
 }
+
+// ---------------------------------------------------------------------------
+// destroy: what gfs created for one repository, in dependency order
+// ---------------------------------------------------------------------------
+
+const H2: &str = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+
+/// A repository at /r: workspace dataset, two commit clones, a checkout clone
+/// of the first commit, plus a foreign dataset mounted elsewhere.
+fn repo_listing() -> (String, String) {
+    let fs = format!(
+        "pool\t/pool\t-\n\
+         pool/r\t/r\t-\n\
+         pool/r/gfsws-1\t/r/.gfs/workspaces/main/0/data\t-\n\
+         pool/r/gfs-{HASH}\t/r/.gfs/snapshots/aa/bb\tpool/r/gfsws-1@{HASH}\n\
+         pool/r/gfs-{H2}\t/r/.gfs/snapshots/cc/dd\tpool/r/gfsws-1@{H2}\n\
+         pool/r/gfsco-7-9\t/r/.gfs/workspaces/detached/x/data\tpool/r/gfs-{HASH}@gfsco-7-9\n\
+         pool/other/gfs-x\t/elsewhere\tpool/other@{HASH}\n"
+    );
+    let snaps = format!(
+        "pool/r/gfsws-1@{HASH}\tpool/r/gfs-{HASH}\n\
+         pool/r/gfsws-1@{H2}\tpool/r/gfs-{H2}\n\
+         pool/r/gfs-{HASH}@gfsco-7-9\tpool/r/gfsco-7-9\n\
+         pool/other@{HASH}\tpool/other/gfs-x\n"
+    );
+    (fs, snaps)
+}
+
+#[test]
+fn teardown_destroys_clones_before_their_origins_and_nothing_foreign() {
+    let (fs, snaps) = repo_listing();
+    let order = teardown_order("/r/.gfs", &fs, &snaps);
+    assert_eq!(
+        order,
+        vec![
+            "pool/r/gfsco-7-9".to_string(),
+            format!("pool/r/gfs-{HASH}@gfsco-7-9"),
+            format!("pool/r/gfs-{HASH}"),
+            format!("pool/r/gfsws-1@{HASH}"),
+            format!("pool/r/gfs-{H2}"),
+            format!("pool/r/gfsws-1@{H2}"),
+            "pool/r/gfsws-1".to_string(),
+        ]
+    );
+    assert!(order.iter().all(|n| !n.contains("other") && n != "pool/r"));
+}
+
+#[test]
+fn teardown_drops_a_gfs_origin_snapshot_on_the_repository_dataset() {
+    // A commit taken while the workspace was a plain directory snapshotted the
+    // repository's own dataset; its clone sits beside it, mounted under .gfs.
+    let fs = format!("pool/r\t/r\t-\npool/gfs-{HASH}\t/r/.gfs/snapshots/aa/bb\tpool/r@{HASH}\n");
+    let snaps = format!("pool/r@{HASH}\tpool/gfs-{HASH}\npool/r@keep\t-\n");
+    let order = teardown_order("/r/.gfs", &fs, &snaps);
+    assert_eq!(
+        order,
+        vec![format!("pool/gfs-{HASH}"), format!("pool/r@{HASH}")]
+    );
+}
+
+#[test]
+fn teardown_never_lists_a_snapshot_gfs_did_not_name() {
+    let fs = "pool/r/gfsws-1\t/r/.gfs/workspaces/main/0/data\t-\n";
+    let snaps = "pool/r/gfsws-1@before-upgrade\t-\n";
+    let order = teardown_order("/r/.gfs", fs, snaps);
+    // The dataset is listed (ZFS will refuse it while the snapshot exists);
+    // the user's snapshot is not.
+    assert_eq!(order, vec!["pool/r/gfsws-1".to_string()]);
+}
+
+#[cfg(unix)]
+mod destroy_scripted {
+    use super::*;
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
+
+    fn out(code: i32, stderr: &str, stdout: &str) -> std::io::Result<Output> {
+        use std::os::unix::process::ExitStatusExt;
+        Ok(Output {
+            status: std::process::ExitStatus::from_raw(if code == 0 { 0 } else { code << 8 }),
+            stdout: stdout.as_bytes().to_vec(),
+            stderr: stderr.as_bytes().to_vec(),
+        })
+    }
+
+    #[derive(Debug)]
+    struct Scripted {
+        calls: Mutex<Vec<Vec<String>>>,
+        responses: Mutex<VecDeque<std::io::Result<Output>>>,
+    }
+    #[async_trait]
+    impl ZfsCommandRunner for Scripted {
+        async fn run(&self, args: &[String]) -> std::io::Result<Output> {
+            self.calls.lock().unwrap().push(args.to_vec());
+            self.responses
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| out(0, "", ""))
+        }
+    }
+
+    fn storage(responses: Vec<std::io::Result<Output>>) -> (ZfsStorage, Arc<Scripted>) {
+        let runner = Arc::new(Scripted {
+            calls: Mutex::new(Vec::new()),
+            responses: Mutex::new(responses.into_iter().collect()),
+        });
+        (ZfsStorage::with_runner(runner.clone()), runner)
+    }
+
+    #[tokio::test]
+    async fn destroy_issues_only_plain_destroys_in_order_and_tolerates_gone() {
+        let (fs, snaps) = repo_listing();
+        let (storage, runner) = storage(vec![
+            out(0, "", &fs),
+            out(0, "", &snaps),
+            out(
+                1,
+                "cannot open 'pool/r/gfsco-7-9': dataset does not exist",
+                "",
+            ),
+        ]);
+        let destroyed = storage
+            .destroy_repo_datasets(Path::new("/r"))
+            .await
+            .expect("destroy ok");
+        assert_eq!(destroyed, 6, "seven objects, one already gone");
+        let calls = runner.calls.lock().unwrap().clone();
+        assert_eq!(calls[0], list_filesystems_argv());
+        assert_eq!(calls[1], list_snapshot_clones_argv());
+        assert!(calls[2..].iter().all(|c| c.len() == 2 && c[0] == "destroy"));
+        assert_eq!(calls.len(), 9);
+    }
+
+    #[tokio::test]
+    async fn destroy_reports_a_busy_mount_and_keeps_going_plainly() {
+        let (fs, snaps) = repo_listing();
+        let (storage, runner) = storage(vec![
+            out(0, "", &fs),
+            out(0, "", &snaps),
+            out(
+                1,
+                "cannot unmount '/r/.gfs/workspaces/detached/x/data': pool or dataset is busy",
+                "",
+            ),
+            out(
+                1,
+                "cannot destroy snapshot: snapshot has dependent clones",
+                "",
+            ),
+        ]);
+        let err = storage
+            .destroy_repo_datasets(Path::new("/r"))
+            .await
+            .expect_err("busy must fail");
+        let msg = err.to_string();
+        assert!(msg.contains("pool/r/gfsco-7-9"), "{msg}");
+        let calls = runner.calls.lock().unwrap().clone();
+        assert!(calls[2..].iter().all(|c| c.len() == 2 && c[0] == "destroy"));
+    }
+}

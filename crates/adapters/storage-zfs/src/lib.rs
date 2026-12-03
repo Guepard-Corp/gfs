@@ -49,6 +49,7 @@
 //! signal the commit use case uses to fall back to streaming a full copy through
 //! the container, and silently copying is exactly what AC#3 forbids.
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Output;
 use std::sync::Arc;
@@ -166,6 +167,28 @@ fn destroy_argv(name: &str) -> Vec<String> {
     vec![s("destroy"), s(name)]
 }
 
+fn list_filesystems_argv() -> Vec<String> {
+    vec![
+        s("list"),
+        s("-H"),
+        s("-o"),
+        s("name,mountpoint,origin"),
+        s("-t"),
+        s("filesystem"),
+    ]
+}
+
+fn list_snapshot_clones_argv() -> Vec<String> {
+    vec![
+        s("list"),
+        s("-H"),
+        s("-o"),
+        s("name,clones"),
+        s("-t"),
+        s("snapshot"),
+    ]
+}
+
 fn get_value_argv(property: &str, target: &str) -> Vec<String> {
     vec![
         s("get"),
@@ -206,6 +229,103 @@ fn hash_from_label(label: &str) -> Option<String> {
     } else {
         None
     }
+}
+
+/// Whether a snapshot token (after `@`) is one gfs creates: a commit hash, a
+/// random clone token, or a checkout's `gfsco-…`.
+fn is_gfs_snapshot_token(token: &str) -> bool {
+    token.starts_with("gfsco-")
+        || (matches!(token.len(), 32 | 64) && token.chars().all(|c| c.is_ascii_hexdigit()))
+}
+
+/// The order in which to destroy what gfs created for the repository whose
+/// store is `gfs_dir`, from `zfs list` output (`name,mountpoint,origin` for
+/// filesystems, `name,clones` for snapshots).
+///
+/// gfs's datasets are the `gfs*` ones mounted under `gfs_dir`. Each comes after
+/// every clone of its snapshots and after those snapshots; a dataset cloned
+/// from a snapshot outside that set is followed by its origin snapshot when the
+/// snapshot carries a gfs token. Snapshots without a gfs token are never
+/// listed, so ZFS refuses their dataset instead of losing them.
+fn teardown_order(gfs_dir: &str, filesystems: &str, snapshots: &str) -> Vec<String> {
+    let prefix = format!("{}/", gfs_dir.trim_end_matches('/'));
+    let mut owned: Vec<&str> = Vec::new();
+    let mut origin_of: HashMap<&str, &str> = HashMap::new();
+    for line in filesystems.lines() {
+        let mut cols = line.split('\t');
+        let (Some(name), Some(mountpoint), Some(origin)) = (cols.next(), cols.next(), cols.next())
+        else {
+            continue;
+        };
+        let leaf = name.rsplit('/').next().unwrap_or(name);
+        if mountpoint.starts_with(&prefix) && leaf.starts_with(CLONE_PREFIX) {
+            owned.push(name);
+            if origin != "-" {
+                origin_of.insert(name, origin);
+            }
+        }
+    }
+    let owned_set: HashSet<&str> = owned.iter().copied().collect();
+
+    let mut snapshots_of: HashMap<&str, Vec<(&str, Vec<&str>)>> = HashMap::new();
+    for line in snapshots.lines() {
+        let (name, clones) = line.split_once('\t').unwrap_or((line, "-"));
+        let Some((dataset, token)) = name.split_once('@') else {
+            continue;
+        };
+        if !owned_set.contains(dataset) || !is_gfs_snapshot_token(token) {
+            continue;
+        }
+        let clones = clones
+            .split(',')
+            .map(str::trim)
+            .filter(|c| !c.is_empty() && *c != "-")
+            .collect();
+        snapshots_of
+            .entry(dataset)
+            .or_default()
+            .push((name, clones));
+    }
+
+    fn visit<'a>(
+        dataset: &'a str,
+        owned: &HashSet<&'a str>,
+        snapshots_of: &HashMap<&'a str, Vec<(&'a str, Vec<&'a str>)>>,
+        seen: &mut HashSet<&'a str>,
+        order: &mut Vec<String>,
+    ) {
+        if !seen.insert(dataset) {
+            return;
+        }
+        for (snapshot, clones) in snapshots_of.get(dataset).into_iter().flatten() {
+            for clone in clones.iter().filter(|c| owned.contains(*c)) {
+                visit(clone, owned, snapshots_of, seen, order);
+            }
+            order.push((*snapshot).to_string());
+        }
+        order.push(dataset.to_string());
+    }
+
+    let mut order = Vec::new();
+    let mut seen = HashSet::new();
+    for dataset in &owned {
+        let origin = origin_of.get(dataset).copied();
+        let cloned_from_owned = origin
+            .and_then(|o| o.split_once('@'))
+            .is_some_and(|(parent, _)| owned_set.contains(parent));
+        if cloned_from_owned {
+            continue;
+        }
+        visit(dataset, &owned_set, &snapshots_of, &mut seen, &mut order);
+        if let Some(origin) = origin
+            && origin
+                .split_once('@')
+                .is_some_and(|(_, token)| is_gfs_snapshot_token(token))
+        {
+            order.push(origin.to_string());
+        }
+    }
+    order
 }
 
 /// Dataset name for a clone: a sibling of the source dataset, so it lands in the
@@ -445,6 +565,43 @@ impl ZfsStorage {
         }
         let storage = Self::new();
         storage.is_dataset_root(path).await.then_some(storage)
+    }
+
+    /// Destroy the datasets and snapshots gfs created for the repository at
+    /// `repo_path`, before its files are removed (see [`teardown_order`]).
+    ///
+    /// Every destroy is plain, so ZFS refuses anything still in use or still
+    /// depended on; an object already gone counts as done. Returns how many
+    /// objects were destroyed, or an error naming each one left.
+    pub async fn destroy_repo_datasets(&self, repo_path: &Path) -> Result<usize> {
+        let gfs_dir = repo_path.join(GFS_DIR);
+        let gfs_dir = std::fs::canonicalize(&gfs_dir).unwrap_or(gfs_dir);
+        let filesystems = self
+            .run_capture(&list_filesystems_argv(), "filesystems")
+            .await?;
+        let snapshots = self
+            .run_capture(&list_snapshot_clones_argv(), "snapshots")
+            .await?;
+        let order = teardown_order(&gfs_dir.to_string_lossy(), &filesystems, &snapshots);
+
+        let mut destroyed = 0;
+        let mut left = Vec::new();
+        for name in &order {
+            match self.run_ok(&destroy_argv(name), name).await {
+                Ok(()) => destroyed += 1,
+                Err(StorageError::NotFound(_)) => {}
+                Err(e) => left.push(format!("{name} ({e})")),
+            }
+        }
+        if left.is_empty() {
+            Ok(destroyed)
+        } else {
+            Err(StorageError::Internal(format!(
+                "could not destroy {} ZFS dataset(s) or snapshot(s): {}",
+                left.len(),
+                left.join("; ")
+            )))
+        }
     }
 
     async fn get_u64(&self, dataset: &str, property: &str) -> Option<u64> {
