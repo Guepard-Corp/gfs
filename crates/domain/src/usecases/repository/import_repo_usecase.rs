@@ -294,12 +294,12 @@ impl<R: DatabaseProviderRegistry> ImportRepoUseCase<R> {
         // 7. Check exit code.
         if output.exit_code != 0 {
             // Say what the failure did to the database: the tool's own error
-            // names the statement, never whether the ones before it remain.
+            // names the statement, never what else was loaded.
             let applied = if atomic {
                 "The import runs as one transaction, so none of the file was applied."
             } else {
-                "Any statements before the failure were applied and remain: this database \
-                 cannot load a file as one transaction."
+                "What the import loaded before it stopped was applied and remains: this \
+                 database cannot load a file as one transaction."
             };
             return Err(ImportRepoError::TaskFailed {
                 exit_code: output.exit_code,
@@ -771,9 +771,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_failed_non_atomic_import_says_earlier_statements_remain() {
+    async fn a_failed_non_atomic_import_says_what_it_loaded_remains() {
         let message = failed_import_message(Arc::new(NonAtomicRegistry)).await;
-        assert!(message.contains("were applied and remain"), "{message}");
+        // Not "before the failure": an Elasticsearch bulk request applies the
+        // documents after a rejected one too.
+        assert!(
+            message.contains("loaded before it stopped was applied and remains"),
+            "{message}"
+        );
         assert!(!message.contains("none of the file"), "{message}");
     }
 
