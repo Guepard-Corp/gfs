@@ -82,10 +82,16 @@ jobs:
           rm -f .cow-probe-src .cow-probe-dst
           echo "runner filesystem: $fs — no reflink, byte-copy path exercised" 
 
+      # duckdb-server runs GFS's own image (the official one has no shell and
+      # downloads quack on first use); its e2e tests need it present.
+      - name: Build the gfs-duckdb-server image
+        if: matrix.os == 'ubuntu-latest'
+        run: docker build -t gfs-duckdb-server:2.0 crates/extensions/duckdb-server
+
       - name: Run tests
         if: matrix.os == 'ubuntu-latest'
         run: cargo test --locked --verbose
 
       - name: Run tests (macOS/Windows)
         if: matrix.os != 'ubuntu-latest'
-        run: cargo test --locked --verbose -- --skip clickhouse --skip postgres
+        run: cargo test --locked --verbose -- --skip clickhouse --skip postgres --skip duckdb_server
