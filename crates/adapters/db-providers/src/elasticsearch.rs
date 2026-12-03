@@ -25,6 +25,9 @@ const ELASTICSEARCH_UID: i64 = 1000;
 const ROOT_GROUP: i64 = 0;
 
 const BULK_FORMAT: &str = "ndjson";
+/// Bytes per bulk request on import: half of Elasticsearch's default
+/// http.max_content_length (100mb), which refuses a larger request whole.
+const BULK_REQUEST_BYTES: usize = 50_000_000;
 const DUMP_FILENAME: &str = "dump.ndjson.gz";
 
 const STARTUP_PROBE_ATTEMPTS: u32 = 480;
@@ -399,7 +402,8 @@ impl ContainerProvider for ElasticsearchProvider {
         let command = IMPORT_SCRIPT
             .replace("@BULK@", BULK_AWK.trim_end())
             .replace("@BASE_URL@", &Self::base_url(params))
-            .replace("@READ_INPUT@", &read_input);
+            .replace("@READ_INPUT@", &read_input)
+            .replace("@BULK_BYTES@", &BULK_REQUEST_BYTES.to_string());
         Ok(ImportSpec {
             definition: Self::tool_sidecar(params)?,
             command,
@@ -718,6 +722,10 @@ mod tests {
 
     #[cfg(unix)]
     fn import_with_fake_curl(dump: &str, existing: &str) -> ImportRun {
+        import_with_fake_curl_and_limit(dump, existing, BULK_REQUEST_BYTES)
+    }
+
+    fn import_with_fake_curl_and_limit(dump: &str, existing: &str, bytes: usize) -> ImportRun {
         use std::os::unix::fs::PermissionsExt;
         let directory = tempfile::tempdir().unwrap();
         let dump_path = directory.path().join("dump.ndjson");
@@ -752,7 +760,11 @@ printf '{"errors":false}'
             .import_spec(&params(), "ndjson", "dump.ndjson")
             .unwrap()
             .command
-            .replace("/data/dump.ndjson", &dump_path.display().to_string());
+            .replace("/data/dump.ndjson", &dump_path.display().to_string())
+            .replace(
+                &format!("-v limit={BULK_REQUEST_BYTES}"),
+                &format!("-v limit={bytes}"),
+            );
         let requests = directory.path().join("requests");
         let bulk = directory.path().join("bulk");
         let status = std::process::Command::new("sh")
@@ -803,6 +815,32 @@ printf '{"errors":false}'
             run.bulk,
             "{\"index\":{\"_index\":\"fresh\",\"_id\":\"f1\"}}\n{\"gfs_index\":\"looks like a header\",\"n\":1}\n"
         );
+    }
+
+    /// A request is capped in bytes as well as in documents, and never splits
+    /// an action from its document.
+    #[cfg(unix)]
+    #[test]
+    fn an_import_splits_its_bulk_requests_by_size() {
+        let mut dump = String::from("{\"gfs_index\":\"big\",\"mappings\":{}}\n");
+        let mut pairs = String::new();
+        for id in 1..=4 {
+            pairs.push_str(&format!(
+                "{{\"index\":{{\"_index\":\"big\",\"_id\":\"{id}\"}}}}\n"
+            ));
+            pairs.push_str(&format!("{{\"s\":\"{}\"}}\n", "x".repeat(150)));
+        }
+        dump.push_str(&pairs);
+
+        // Two pairs (about 400 bytes) fit under 450; a third does not.
+        let run = import_with_fake_curl_and_limit(&dump, "", 450);
+
+        assert!(run.status.success());
+        assert_eq!(
+            run.requests,
+            "PUT /big\nPOST /_bulk?refresh=wait_for\nPOST /_bulk?refresh=wait_for\n"
+        );
+        assert_eq!(run.bulk, pairs);
     }
 
     #[cfg(unix)]
