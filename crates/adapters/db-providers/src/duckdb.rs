@@ -47,6 +47,29 @@ pub const DB_FILENAME: &str = "db.duckdb";
 /// Escape hatch naming the database file outright; see [`FileLayout`].
 pub const ENV_DB_PATH: &str = "GFS_DUCKDB_DB_PATH";
 
+/// Optional create-time block size, requested at `gfs init`.
+///
+/// DuckDB fixes a file's block size when the file is created and cannot change
+/// it afterwards. GFS does not create the embedded file — the user's own
+/// process does — so the only moment this can be applied is `init`, by laying
+/// down an empty file. Carried to [`LocalEngine::initialize`] through
+/// [`ConnectionParams`].
+pub const ENV_BLOCK_SIZE: &str = "GFS_DUCKDB_BLOCK_SIZE";
+
+/// The DuckDB line the repository was initialised for (`--database-version`),
+/// passed to [`LocalEngine::initialize`] so the file it lays down is one that
+/// line can open.
+pub const ENV_VERSION: &str = "GFS_DUCKDB_VERSION";
+
+/// The storage format a file GFS creates for `version` must carry. The linked
+/// 2.0 engine writes `v2.0.0+` by default, which DuckDB 1.x refuses to open.
+fn storage_version_for(version: Option<&str>) -> Option<&'static str> {
+    match version {
+        Some("1.5") => Some("v1.5.0"),
+        _ => None,
+    }
+}
+
 const LAYOUT: FileLayout = FileLayout {
     engine: "DuckDB",
     filename: DB_FILENAME,
@@ -113,7 +136,6 @@ impl DuckdbProvider {
             .map_err(|e| ProviderError::InvalidParams(format!("schema query failed: {e}")))
     }
 }
-
 
 impl DatabaseProvider for DuckdbProvider {
     fn name(&self) -> &str {
@@ -196,6 +218,54 @@ impl LocalEngine for DuckdbProvider {
             &q(COLUMNS_QUERY)?,
             &q(DDL_QUERY)?,
         ))
+    }
+
+    /// Lay down an empty database at the requested block size, if one was
+    /// requested and no file exists yet.
+    ///
+    /// `block_size` is a create-time, immutable property of a DuckDB file, so it
+    /// can only be set as the file is created. GFS normally leaves creation to
+    /// the user's own process; when the user asks for a specific block size that
+    /// is no longer possible, so an empty file carrying it is written here and
+    /// the user's first open inherits the size. Without the option this is a
+    /// no-op (the file is created as before), and an existing file is never
+    /// rewritten — the user may be bringing their own database, whose block size
+    /// is already fixed and whose contents must not be touched.
+    ///
+    /// The value is handed to DuckDB unchecked: DuckDB enforces "a power of two,
+    /// at least 16384" itself, and its error is surfaced rather than
+    /// reimplemented.
+    fn initialize(&self, params: &ConnectionParams) -> std::result::Result<(), ProviderError> {
+        let Some(block_size) = params
+            .get_env(ENV_BLOCK_SIZE)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return Ok(());
+        };
+        let path = match Self::resolve(params)? {
+            Located::Absent(p) => p,
+            Located::Existing(_) => return Ok(()),
+        };
+        // ATTACH with BLOCK_SIZE creates the file; DETACH flushes and closes it
+        // before the connection drops. The next open (the user's) finds a file
+        // whose block size is already fixed.
+        let conn = duckdb::Connection::open_in_memory().map_err(|e| {
+            ProviderError::InvalidParams(format!("cannot start the DuckDB engine: {e}"))
+        })?;
+        let quoted = path.display().to_string().replace('\'', "''");
+        let storage = storage_version_for(params.get_env(ENV_VERSION))
+            .map(|v| format!(", STORAGE_VERSION '{v}'"))
+            .unwrap_or_default();
+        conn.execute_batch(&format!(
+            "ATTACH '{quoted}' AS gfs_init (BLOCK_SIZE {block_size}{storage}); DETACH gfs_init"
+        ))
+        .map_err(|e| {
+            ProviderError::InvalidParams(format!(
+                "cannot create '{}' with block_size {block_size}: {e}",
+                path.display()
+            ))
+        })
     }
 
     /// Open the database read-write, fold the WAL in, and keep it open.
@@ -438,6 +508,125 @@ mod tests {
                 "read_only={read_only}"
             );
         }
+    }
+
+    // -- initialize (create-time block_size) --------------------------------
+
+    /// Whether `path` reopens at `block_size`. A DuckDB file's block size is
+    /// fixed at creation; reopening with a different one is the documented
+    /// error ("block size parameter does not match the file's block size"), so
+    /// a successful attach is proof the file carries exactly this size.
+    fn reopens_at_block_size(path: &Path, block_size: u64) -> bool {
+        let conn = duckdb::Connection::open_in_memory().unwrap();
+        conn.execute_batch(&format!(
+            "ATTACH '{}' AS probe (BLOCK_SIZE {block_size}); DETACH probe",
+            path.display().to_string().replace('\'', "''")
+        ))
+        .is_ok()
+    }
+
+    fn params_with_block_size(dir: &Path, block_size: &str) -> ConnectionParams {
+        let mut params = params_for_dir(dir);
+        params
+            .env
+            .push((ENV_BLOCK_SIZE.to_string(), block_size.to_string()));
+        params
+    }
+
+    #[test]
+    fn initialize_lays_down_an_empty_file_at_the_requested_block_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join(DB_FILENAME);
+        DuckdbProvider::new()
+            .initialize(&params_with_block_size(dir.path(), "16384"))
+            .unwrap();
+
+        assert!(is_duckdb_database(&db), "initialize created a DuckDB file");
+        assert!(
+            reopens_at_block_size(&db, 16384),
+            "the file was created at block_size 16384"
+        );
+        assert!(
+            !reopens_at_block_size(&db, 262144),
+            "a file at 16384 must refuse the default 262144, proving the size took"
+        );
+    }
+
+    #[test]
+    fn initialize_for_1_5_lays_down_a_file_duckdb_1x_can_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join(DB_FILENAME);
+        let mut params = params_with_block_size(dir.path(), "16384");
+        params
+            .env
+            .push((ENV_VERSION.to_string(), "1.5".to_string()));
+        DuckdbProvider::new().initialize(&params).unwrap();
+
+        let format = storage_version(&db);
+        assert!(
+            format.starts_with("v1."),
+            "a 1.5 repository got a {format} file"
+        );
+        assert!(reopens_at_block_size(&db, 16384));
+        if let Some(cli) = duckdb_1x_cli() {
+            let out = std::process::Command::new(cli)
+                .arg(&db)
+                .args(["-c", "SELECT 1"])
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "DuckDB 1.x cannot open the file: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+
+    #[test]
+    fn initialize_for_2_0_keeps_the_2_0_format() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join(DB_FILENAME);
+        let mut params = params_with_block_size(dir.path(), "16384");
+        params
+            .env
+            .push((ENV_VERSION.to_string(), "2.0".to_string()));
+        DuckdbProvider::new().initialize(&params).unwrap();
+
+        assert!(storage_version(&db).starts_with("v2."));
+    }
+
+    #[test]
+    fn initialize_without_a_block_size_creates_no_file() {
+        let dir = tempfile::tempdir().unwrap();
+        DuckdbProvider::new()
+            .initialize(&params_for_dir(dir.path()))
+            .unwrap();
+        assert!(
+            !dir.path().join(DB_FILENAME).exists(),
+            "no block_size requested: creation is still the user's job"
+        );
+    }
+
+    #[test]
+    fn initialize_never_rewrites_an_existing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join(DB_FILENAME);
+        // A plain file, as the user's own process would create it: default size.
+        exec(&db, "CREATE TABLE t(i INTEGER)");
+        let before = std::fs::read(&db).unwrap();
+
+        DuckdbProvider::new()
+            .initialize(&params_with_block_size(dir.path(), "16384"))
+            .unwrap();
+
+        assert!(
+            std::fs::read(&db).unwrap() == before,
+            "a bring-your-own database must be left byte-for-byte untouched"
+        );
+        assert!(
+            reopens_at_block_size(&db, 262144),
+            "an ordinary file keeps DuckDB's default block_size of 262144"
+        );
     }
 
     // -- discovery ----------------------------------------------------------
