@@ -162,7 +162,9 @@ fn run_client(
                  - MongoDB: install mongosh\n  \
                  - Elasticsearch: install curl\n  \
                  - SQLite: install sqlite3 (only the interactive shell needs it; \
-                   gfs itself uses a linked engine)",
+                   gfs itself uses a linked engine)\n  \
+                 - DuckDB: install the duckdb CLI (only the interactive shell needs \
+                   it; gfs itself uses a linked engine)",
                 client_name
             )
         } else {

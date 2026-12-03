@@ -11,12 +11,13 @@ List database providers and their supported versions in a scrollable table. The 
 | mariadb | 10.6, 10.11, 11.x | tls, schema, masking, backup, import |
 | clickhouse | 24.8.14.39 | schema, import |
 | sqlite | 3 | schema, export, import |
+| duckdb | 1.5, 2.0 | schema |
 
 - **database_provider**: Identifier used in repo config (`environment.database_provider`).
 - **version**: Supported major/minor versions; the CLI and compute adapter use these when resolving the image tag (e.g. `postgres:16`).
 - **features**: Capabilities supported for that provider (e.g. TLS, schema handling, backup/restore). Exact support may depend on the compute adapter and runtime.
 
-SQLite is the exception to everything below: it is an embedded engine linked into the binary, so it has no image, no container and no port, and `gfs init --database-provider sqlite` needs no container runtime.
+SQLite and DuckDB are the exception to everything below: each is an embedded engine linked into the binary, so it has no image, no container and no port, and `gfs init --database-provider sqlite|duckdb` needs no container runtime. The linked DuckDB is 2.0; it reads files of both 1.x and 2.0 and never upgrades a 1.x file, so a 1.x application keeps working on the database GFS versions.
 
 By default, container images for the other providers are pulled from **Docker Hub** (e.g. `postgres:16`, `mysql:8.0`). Configuration may allow overriding the image registry or full image name for air-gapped or private-registry setups.
 
