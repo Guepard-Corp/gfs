@@ -523,6 +523,69 @@ fn ensure_workspace_dataset(path: &Path) -> std::io::Result<()> {
     ])
 }
 
+/// Move the active workspace of the repository at `repo_path` onto its own
+/// ZFS dataset, so its commits become ZFS snapshots and branches made from
+/// them get datasets too. The database must be stopped.
+///
+/// The data is copied into a new dataset mounted beside the workspace and the
+/// two trees are compared (path, size, owner, group, mode, mtime) before the
+/// swap. The old directory is never deleted: it is kept as `<data>.pre-zfs`,
+/// whose path is returned.
+#[cfg(target_os = "linux")]
+pub fn move_workspace_onto_zfs_dataset(repo_path: &Path) -> std::io::Result<PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+
+    let ws =
+        repo_layout::get_active_workspace_data_dir(repo_path).map_err(std::io::Error::other)?;
+    if zfs_dataset_rooted_at(&ws).is_some() {
+        return Err(std::io::Error::other(format!(
+            "'{}' is already its own ZFS dataset",
+            ws.display()
+        )));
+    }
+    refuse_zfs_unless_root()?;
+    let staging = ws.with_extension("zfs-new");
+    let kept = ws.with_extension("pre-zfs");
+    if let Some(taken) = [&staging, &kept].into_iter().find(|p| p.exists()) {
+        return Err(std::io::Error::other(format!(
+            "'{}' already exists; move it away first",
+            taken.display()
+        )));
+    }
+    let parent_ds = zfs_containing_dataset(&ws)
+        .ok_or_else(|| std::io::Error::other(format!("'{}' is not on ZFS", ws.display())))?;
+    let new_ds = format!("{parent_ds}/gfsws-{}", zfs_unique_token());
+    zfs_ok(&[
+        "create",
+        "-o",
+        &format!("compression={ZFS_COMPRESSION}"),
+        "-o",
+        &format!("recordsize={}", zfs_recordsize_for_path(&ws)),
+        "-o",
+        &format!("mountpoint={}", staging.display()),
+        &new_ds,
+    ])?;
+    copy_dir_all(&ws, &staging)?;
+    let meta = fs::metadata(&ws)?;
+    fs::set_permissions(&staging, meta.permissions())?;
+    std::os::unix::fs::chown(&staging, Some(meta.uid()), Some(meta.gid()))?;
+    let files =
+        |dir: &Path| repo_layout::collect_file_entries(dir, "").map_err(std::io::Error::other);
+    if files(&ws)? != files(&staging)? {
+        return Err(std::io::Error::other(format!(
+            "the copy in '{}' (dataset {new_ds}) differs from '{}'; nothing was moved",
+            staging.display(),
+            ws.display()
+        )));
+    }
+    fs::rename(&ws, &kept)?;
+    if let Err(e) = zfs_ok(&["set", &format!("mountpoint={}", ws.display()), &new_ds]) {
+        fs::rename(&kept, &ws)?;
+        return Err(e);
+    }
+    Ok(kept)
+}
+
 #[cfg(target_os = "linux")]
 fn populate_workspace_from_snapshot(
     snapshot_dir: &Path,
@@ -1965,6 +2028,45 @@ description = "test"
             );
         }
         assert!(!ws.exists(), "nothing created");
+    }
+
+    /// Live: a plain-directory workspace moves onto its own dataset with its
+    /// files, mode and owner intact, and the old directory is kept. Self-skips
+    /// unless `GFS_ZFS_TEST_POOL` names a scratch pool; must run as root.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn zfs_moves_a_plain_workspace_onto_its_own_dataset() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let Ok(pool) = std::env::var("GFS_ZFS_TEST_POOL") else {
+            eprintln!("skipping: set GFS_ZFS_TEST_POOL=<scratch pool> to run");
+            return;
+        };
+        let repo_ds = format!("{pool}/mig{}", std::process::id());
+        assert!(run_zfs(&["create", &repo_ds]).unwrap().status.success());
+        let repo = PathBuf::from(format!("/{repo_ds}"));
+        let ws = repo.join(".gfs/workspaces/main/0/data");
+        fs::create_dir_all(ws.join("base/1")).unwrap();
+        fs::write(repo.join(".gfs/WORKSPACE"), ".gfs/workspaces/main/0/data").unwrap();
+        fs::write(ws.join("PG_VERSION"), "17\n").unwrap();
+        fs::write(ws.join("base/1/1259"), vec![7u8; 1 << 20]).unwrap();
+        fs::set_permissions(&ws, fs::Permissions::from_mode(0o700)).unwrap();
+        std::os::unix::fs::chown(&ws, Some(999), Some(999)).unwrap();
+
+        let kept = move_workspace_onto_zfs_dataset(&repo).expect("move");
+
+        let ds = zfs_dataset_rooted_at(&ws).expect("workspace is now its own dataset");
+        eprintln!("moved onto {ds}; old directory kept at {}", kept.display());
+        assert!(ds.starts_with(&format!("{repo_ds}/gfsws-")));
+        assert_eq!(
+            fs::read(ws.join("base/1/1259")).unwrap(),
+            vec![7u8; 1 << 20]
+        );
+        assert_eq!(fs::read_to_string(kept.join("PG_VERSION")).unwrap(), "17\n");
+        let meta = fs::metadata(&ws).unwrap();
+        assert_eq!((meta.mode() & 0o777, meta.uid()), (0o700, 999));
+
+        assert!(run_zfs(&["destroy", &ds]).unwrap().status.success());
+        assert!(run_zfs(&["destroy", &repo_ds]).unwrap().status.success());
     }
 
     /// Live ZFS checkout copy-on-write, against a real pool. Self-skips unless

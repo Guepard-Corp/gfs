@@ -562,7 +562,8 @@ impl ZfsStorage {
         if !served {
             tracing::warn!(
                 "the workspace is not its own ZFS dataset (a repository created before \
-                 ZFS support, or a checkout that copied), so this commit is a full copy"
+                 ZFS support, or a checkout that copied), so this commit is a full copy; \
+                 `gfs storage zfs-workspace` moves it onto one"
             );
         }
         served.then_some(storage)
