@@ -484,6 +484,7 @@ impl<R: DatabaseProviderRegistry> CheckoutRepoUseCase<R> {
         // authoritative copy, so a Docker rebuild from the provider default does not
         // silently drop the limits. compute-docker turns this into HostConfig.memory.
         definition.resources = recorded.as_ref().and_then(|c| c.compute_resources());
+        container.fit_to_resources(&mut definition);
         if let Some(image) = recorded.and_then(|config| config.compute_image()) {
             definition.image = image;
         } else if !environment.database_version.is_empty() {

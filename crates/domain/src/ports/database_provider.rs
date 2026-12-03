@@ -765,6 +765,23 @@ pub trait ContainerProvider: Send + Sync {
     /// The compute runtime runs these commands in the container before taking the snapshot.
     fn prepare_for_snapshot(&self, params: &ConnectionParams) -> Result<Vec<String>>;
 
+    /// Adjust `definition` to the resources it declares, once
+    /// `definition.resources` is set: settings the engine cannot derive from
+    /// its cgroup itself, such as a fixed JVM heap. Called wherever a
+    /// definition is (re)built, so a rebuild re-derives them from the record.
+    ///
+    /// Default: nothing.
+    fn fit_to_resources(&self, _definition: &mut ComputeDefinition) {}
+
+    /// Least memory, in MiB, this engine can run with under a memory limit.
+    /// Init refuses a declaration below it rather than provision a database
+    /// that cannot boot.
+    ///
+    /// Default: `None` (no floor).
+    fn minimum_memory_mb(&self) -> Option<u32> {
+        None
+    }
+
     /// Return the user/group that should own files under the provider's `definition().data_dir`
     /// inside the container (for example `"postgres:postgres"`).
     ///

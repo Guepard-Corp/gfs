@@ -12,6 +12,7 @@ pub fn rebuilt_instance_definition(
     credentials.apply_to_env(&mut definition.env);
     // The recorded profile, not the provider default: a rebuild must keep the cap.
     definition.resources = config.compute_resources();
+    container.fit_to_resources(&mut definition);
     definition
 }
 
