@@ -33,9 +33,8 @@
 //!   uses plain `zfs destroy` (no `-R`/`-r`/`-f`), whose built-in dependency
 //!   check *is* the refusal: a snapshot with a dependent clone cannot be dropped.
 //! * **refquota vs quota.** A plain `quota` counts snapshots, so commit history
-//!   can take a healthy database down. [`ZfsStorage::quota`] reports and
-//!   [`ZfsStorage::set_refquota`] sets `refquota` (live data only); history is
-//!   capped separately via [`ZfsStorage::set_history_cap`] (a parent `quota`).
+//!   can take a healthy database down. [`ZfsStorage::quota`] therefore reports
+//!   `refquota` (live data only) as the limit when one is set.
 //!
 //! # Privileges (AC#3)
 //!
@@ -209,10 +208,6 @@ fn get_props_argv(properties: &str, target: &str) -> Vec<String> {
         s(properties),
         s(target),
     ]
-}
-
-fn set_argv(assignment: &str, dataset: &str) -> Vec<String> {
-    vec![s("set"), s(assignment), s(dataset)]
 }
 
 /// Reconstruct the 64-hex commit hash a destination path encodes as
@@ -627,24 +622,6 @@ impl ZfsStorage {
             }
         }
         Ok(map)
-    }
-
-    /// Set the live-data limit as a `refquota` (bytes). Snapshots do not count
-    /// against it, so commit history can never take the database down.
-    pub async fn set_refquota(&self, dataset: &str, bytes: u64) -> Result<()> {
-        self.run_ok(&set_argv(&format!("refquota={bytes}"), dataset), dataset)
-            .await
-    }
-
-    /// Cap total history (live + snapshots) with a `quota` on a parent dataset,
-    /// the only place a history bound belongs — a per-volume `refquota` cannot
-    /// express it (findings §3).
-    pub async fn set_history_cap(&self, parent_dataset: &str, bytes: u64) -> Result<()> {
-        self.run_ok(
-            &set_argv(&format!("quota={bytes}"), parent_dataset),
-            parent_dataset,
-        )
-        .await
     }
 
     /// Snapshot `source_ds` as `@token` then clone it, mounted at `dest`. On a
