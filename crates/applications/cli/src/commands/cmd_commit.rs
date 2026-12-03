@@ -75,8 +75,8 @@ async fn storage_for_repo(repo_path: &std::path::Path) -> Arc<dyn StoragePort> {
         return Arc::new(s);
     }
     let gfs_dir = repo_path.join(GFS_DIR);
-    if gfs_storage_zfs::is_zfs(&gfs_dir) {
-        Arc::new(gfs_storage_zfs::ZfsStorage::from_repo(repo_path))
+    if let Some(zfs) = gfs_storage_zfs::ZfsStorage::for_repo(repo_path).await {
+        Arc::new(zfs)
     } else if gfs_storage_btrfs::is_btrfs(&gfs_dir) {
         Arc::new(gfs_storage_btrfs::BtrfsStorage::from_repo(repo_path))
     } else {

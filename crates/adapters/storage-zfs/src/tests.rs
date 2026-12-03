@@ -462,4 +462,48 @@ mod scripted {
             "snapshotted or cloned the containing dataset for {ws}: {calls:?}"
         );
     }
+
+    /// A repository whose active workspace is `ws` (via `.gfs/WORKSPACE`).
+    fn repo_with_workspace(ws: &str) -> tempfile::TempDir {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join(".gfs")).unwrap();
+        std::fs::write(tmp.path().join(".gfs/WORKSPACE"), ws).unwrap();
+        tmp
+    }
+
+    /// A repository created before this adapter keeps its workspace as a plain
+    /// directory inside the repository's dataset: commits must not use ZFS, so
+    /// the caller falls back to the copying adapter instead of refusing.
+    #[tokio::test]
+    async fn a_workspace_inside_a_larger_dataset_is_not_served() {
+        let repo = repo_with_workspace(".gfs/workspaces/main/0/data");
+        let ws = repo.path().join(".gfs/workspaces/main/0/data");
+        let runner = Scripted::new(vec![
+            ok("tank/repo\n"),                           // list: containing dataset
+            ok(&format!("{}\n", repo.path().display())), // its mountpoint: the repo root
+        ]);
+        let storage = ZfsStorage::with_runner(runner.clone());
+        assert!(!storage.serves_repo(repo.path()).await);
+        assert_eq!(runner.calls()[0], list_dataset_argv(&ws.to_string_lossy()));
+    }
+
+    #[tokio::test]
+    async fn a_workspace_that_is_its_own_dataset_is_served() {
+        let repo = repo_with_workspace(".gfs/workspaces/main/0/data");
+        let ws = repo.path().join(".gfs/workspaces/main/0/data");
+        let runner = Scripted::new(vec![
+            ok("tank/repo/gfsws-1\n"),
+            ok(&format!("{}\n", ws.display())),
+        ]);
+        let storage = ZfsStorage::with_runner(runner.clone());
+        assert!(storage.serves_repo(repo.path()).await);
+    }
+
+    #[tokio::test]
+    async fn a_failing_zfs_query_is_not_served() {
+        let repo = repo_with_workspace(".gfs/workspaces/main/0/data");
+        let runner = Scripted::new(vec![fail("cannot open: dataset does not exist")]);
+        let storage = ZfsStorage::with_runner(runner.clone());
+        assert!(!storage.serves_repo(repo.path()).await);
+    }
 }

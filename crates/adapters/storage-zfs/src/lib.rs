@@ -55,10 +55,12 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use gfs_domain::model::config::{GfsConfig, StorageConfig, zfs_recordsize_for};
+use gfs_domain::model::layout::GFS_DIR;
 use gfs_domain::ports::storage::{
     CloneOptions, MountStatus, Quota, Result, Snapshot, SnapshotId, SnapshotOptions, StorageError,
     StoragePort, VolumeId, VolumeStatus,
 };
+use gfs_domain::repo_utils::repo_layout;
 use tokio::process::Command;
 use tracing::instrument;
 
@@ -213,6 +215,15 @@ fn clone_dataset_name(source_ds: &str, token: &str) -> String {
     match source_ds.rsplit_once('/') {
         Some((parent, _)) => format!("{parent}/{CLONE_PREFIX}-{token}"),
         None => format!("{source_ds}/{CLONE_PREFIX}-{token}"),
+    }
+}
+
+/// The directory a commit in `repo_path` snapshots: the configured mount
+/// point, else the active workspace (the same rule the commit use case uses).
+fn commit_source(repo_path: &Path) -> Option<PathBuf> {
+    match repo_layout::get_mount_point(repo_path) {
+        Ok(Some(mount_point)) => Some(PathBuf::from(mount_point)),
+        _ => repo_layout::get_active_workspace_data_dir(repo_path).ok(),
     }
 }
 
@@ -396,6 +407,44 @@ impl ZfsStorage {
                 path.display()
             )))
         }
+    }
+
+    /// Whether `path` is the root of its own ZFS dataset.
+    pub async fn is_dataset_root(&self, path: &Path) -> bool {
+        self.dataset_rooted_at(path).await.is_ok()
+    }
+
+    /// Whether commits in `repo_path` can use this adapter: the directory a
+    /// commit snapshots (the configured mount point, else the active
+    /// workspace) must be its own dataset.
+    pub async fn serves_repo(&self, repo_path: &Path) -> bool {
+        match commit_source(repo_path) {
+            Some(source) => self.is_dataset_root(&source).await,
+            None => false,
+        }
+    }
+
+    /// The adapter for commits in `repo_path`, or `None` when the repository
+    /// is not on ZFS or its workspace is a plain directory inside a larger
+    /// dataset (e.g. a repository created before this adapter existed). The
+    /// caller then keeps the copying adapter, which warns that each commit is
+    /// a full copy.
+    pub async fn for_repo(repo_path: &Path) -> Option<Self> {
+        if !is_zfs(&repo_path.join(GFS_DIR)) {
+            return None;
+        }
+        let storage = Self::from_repo(repo_path);
+        storage.serves_repo(repo_path).await.then_some(storage)
+    }
+
+    /// The adapter for a `gfs storage` action on `path`, or `None` unless
+    /// `path` is on ZFS and is the root of its own dataset.
+    pub async fn for_path(path: &Path) -> Option<Self> {
+        if !is_zfs(path) {
+            return None;
+        }
+        let storage = Self::new();
+        storage.is_dataset_root(path).await.then_some(storage)
     }
 
     async fn get_u64(&self, dataset: &str, property: &str) -> Option<u64> {

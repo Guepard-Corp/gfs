@@ -808,13 +808,14 @@ async fn do_commit(args: &serde_json::Value) -> Result<CallToolResult, McpError>
         use gfs_domain::ports::storage::StoragePort;
 
         let gfs_dir = repo_path.join(GFS_DIR);
-        let storage: Arc<dyn StoragePort> = if gfs_storage_zfs::is_zfs(&gfs_dir) {
-            Arc::new(gfs_storage_zfs::ZfsStorage::from_repo(&repo_path))
-        } else if gfs_storage_btrfs::is_btrfs(&gfs_dir) {
-            Arc::new(gfs_storage_btrfs::BtrfsStorage::from_repo(&repo_path))
-        } else {
-            Arc::new(gfs_storage_file::FileStorage::new())
-        };
+        let storage: Arc<dyn StoragePort> =
+            if let Some(zfs) = gfs_storage_zfs::ZfsStorage::for_repo(&repo_path).await {
+                Arc::new(zfs)
+            } else if gfs_storage_btrfs::is_btrfs(&gfs_dir) {
+                Arc::new(gfs_storage_btrfs::BtrfsStorage::from_repo(&repo_path))
+            } else {
+                Arc::new(gfs_storage_file::FileStorage::new())
+            };
         let repository: Arc<dyn Repository> = Arc::new(GfsRepository::new());
         let compute: Arc<dyn Compute> = runtime_compute_for_repo(&repo_path).await?;
         let registry = Arc::new(InMemoryDatabaseProviderRegistry::new());
