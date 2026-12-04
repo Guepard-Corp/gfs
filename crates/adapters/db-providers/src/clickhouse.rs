@@ -337,7 +337,10 @@ impl ContainerProvider for ClickhouseProvider {
     }
 
     fn container_startup_probes(&self) -> &'static [&'static str] {
-        &["clickhouse-client --host 127.0.0.1 --query \"SELECT 1\" >/dev/null"]
+        // Not 127.0.0.1: with CLICKHOUSE_DB set, the image's entrypoint first runs
+        // a temporary server listening on loopback only, then stops it and starts
+        // the real one. Loopback can answer before clients from outside can.
+        &["clickhouse-client --host \"$(hostname)\" --query \"SELECT 1\" >/dev/null"]
     }
 
     fn export_spec(
