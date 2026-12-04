@@ -1403,6 +1403,7 @@ dependencies = [
  "gfs-storage-btrfs",
  "gfs-storage-file",
  "gfs-storage-kubernetes",
+ "gfs-storage-zfs",
  "gfs-telemetry",
  "once_cell",
  "owo-colors",
@@ -1543,6 +1544,7 @@ dependencies = [
  "gfs-storage-apfs",
  "gfs-storage-btrfs",
  "gfs-storage-file",
+ "gfs-storage-zfs",
  "gfs-telemetry",
  "rmcp",
  "serde",
@@ -1608,6 +1610,19 @@ dependencies = [
  "serde_json",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "gfs-storage-zfs"
+version = "0.5.5"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "gfs-domain",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "uuid",
 ]
 
 [[package]]

@@ -87,16 +87,52 @@ pub struct StorageConfig {
     pub compression: Option<String>,
     #[serde(default)]
     pub enable_reflink: bool,
+    /// ZFS record size for the native adapter's datasets (e.g. "16K", "128K").
+    /// Unset means a per-database-provider default — see [`zfs_recordsize_for`].
+    #[serde(default)]
+    pub recordsize: Option<String>,
 }
 
 impl fmt::Display for StorageConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "StorageConfig(compression: {:?}, reflink: {})",
-            self.compression, self.enable_reflink
+            "StorageConfig(compression: {:?}, reflink: {}, recordsize: {:?})",
+            self.compression, self.enable_reflink, self.recordsize
         )
     }
+}
+
+/// ZFS record size for the native adapter's datasets.
+///
+/// An explicit `[storage].recordsize` wins. Otherwise the default follows the
+/// database provider (measured on-box, 30M rows, lz4): DuckDB rewrites whole row
+/// groups on update, so ZFS recordsize does not change its update amplification
+/// (~identical at 16K/64K/128K) and the larger 128K gives steadier, faster scan
+/// reads; Postgres rewrites 8K pages, where 16K saves update space. Any other
+/// provider keeps the Postgres-shaped 16K default.
+pub fn zfs_recordsize_for(cfg: &GfsConfig) -> String {
+    if let Some(rs) = cfg
+        .storage
+        .as_ref()
+        .and_then(|s| s.recordsize.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return rs.to_string();
+    }
+    let provider = cfg
+        .environment
+        .as_ref()
+        .map(|e| e.database_provider.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    match provider.as_str() {
+        // Columnar/analytical engines scan faster at 128K with no space
+        // penalty under lz4 (measured: DuckDB and ClickHouse both).
+        "duckdb" | "duckdb-server" | "clickhouse" => "128K",
+        _ => "16K",
+    }
+    .to_string()
 }
 
 /// Provider-agnostic tuning of the database container.
@@ -487,6 +523,7 @@ mod tests {
             storage: Some(StorageConfig {
                 compression: Some("zstd".into()),
                 enable_reflink: true,
+                recordsize: Some("128K".into()),
             }),
             compute: None,
             deleted_branch_retention_days: None,
@@ -514,6 +551,74 @@ mod tests {
             Some("zstd".into())
         );
         assert!(loaded.storage.as_ref().unwrap().enable_reflink);
+        assert_eq!(
+            loaded.storage.as_ref().unwrap().recordsize.as_deref(),
+            Some("128K")
+        );
+    }
+
+    fn config_with(provider: Option<&str>, recordsize: Option<&str>) -> GfsConfig {
+        GfsConfig {
+            mount_point: None,
+            version: String::new(),
+            description: String::new(),
+            user: None,
+            environment: provider.map(|p| EnvironmentConfig {
+                database_provider: p.to_string(),
+                database_version: "1".into(),
+                database_port: None,
+                display_name: None,
+            }),
+            runtime: None,
+            storage: recordsize.map(|rs| StorageConfig {
+                compression: None,
+                enable_reflink: false,
+                recordsize: Some(rs.to_string()),
+            }),
+            compute: None,
+            deleted_branch_retention_days: None,
+        }
+    }
+
+    #[test]
+    fn zfs_recordsize_defaults_per_provider() {
+        assert_eq!(
+            zfs_recordsize_for(&config_with(Some("duckdb"), None)),
+            "128K"
+        );
+        assert_eq!(
+            zfs_recordsize_for(&config_with(Some("duckdb-server"), None)),
+            "128K"
+        );
+        assert_eq!(
+            zfs_recordsize_for(&config_with(Some("clickhouse"), None)),
+            "128K"
+        );
+        assert_eq!(
+            zfs_recordsize_for(&config_with(Some("postgres"), None)),
+            "16K"
+        );
+        // Unknown / unset provider keeps the Postgres-shaped default.
+        assert_eq!(zfs_recordsize_for(&config_with(Some("mysql"), None)), "16K");
+        assert_eq!(zfs_recordsize_for(&config_with(None, None)), "16K");
+    }
+
+    #[test]
+    fn zfs_recordsize_explicit_override_wins_over_provider_default() {
+        // Override beats both the duckdb and postgres defaults.
+        assert_eq!(
+            zfs_recordsize_for(&config_with(Some("duckdb"), Some("16K"))),
+            "16K"
+        );
+        assert_eq!(
+            zfs_recordsize_for(&config_with(Some("postgres"), Some("1M"))),
+            "1M"
+        );
+        // Blank/whitespace override is ignored (falls back to the default).
+        assert_eq!(
+            zfs_recordsize_for(&config_with(Some("duckdb"), Some("  "))),
+            "128K"
+        );
     }
 
     #[test]

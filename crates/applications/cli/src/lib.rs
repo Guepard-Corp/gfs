@@ -795,6 +795,13 @@ enum StorageAction {
         #[arg(long = "volume")]
         volumes: Vec<String>,
     },
+    /// Move the repository's active workspace onto its own ZFS dataset, so
+    /// its commits become ZFS snapshots instead of full copies. Stop the
+    /// database first; the old directory is kept as `data.pre-zfs`.
+    ZfsWorkspace {
+        #[arg(long)]
+        path: Option<PathBuf>,
+    },
 }
 
 // ---------------------------------------------------------------------------
@@ -1296,6 +1303,9 @@ async fn run_storage(action: StorageAction, json_output: bool) -> Result<()> {
     {
         return commands::cmd_storage_reclaim::run(yes, wait_secs, volumes, json_output).await;
     }
+    if let StorageAction::ZfsWorkspace { path } = action {
+        return commands::cmd_storage_zfs_workspace::run(path).await;
+    }
 
     #[cfg(target_os = "macos")]
     {
@@ -1306,7 +1316,10 @@ async fn run_storage(action: StorageAction, json_output: bool) -> Result<()> {
 
     #[cfg(target_os = "linux")]
     {
-        if gfs_storage_btrfs::is_btrfs(storage_action_path(&action)) {
+        let action_path = storage_action_path(&action);
+        if let Some(storage) = gfs_storage_zfs::ZfsStorage::for_path(action_path).await {
+            dispatch_storage(&storage, action, json_output).await
+        } else if gfs_storage_btrfs::is_btrfs(action_path) {
             let storage = gfs_storage_btrfs::BtrfsStorage::new();
             dispatch_storage(&storage, action, json_output).await
         } else {
@@ -1333,7 +1346,9 @@ fn storage_action_path(action: &StorageAction) -> &std::path::Path {
         | StorageAction::Status { id }
         | StorageAction::Quota { id } => std::path::Path::new(id),
         StorageAction::Clone { source, .. } => std::path::Path::new(source),
-        StorageAction::Reclaim { .. } => std::path::Path::new("."),
+        StorageAction::Reclaim { .. } | StorageAction::ZfsWorkspace { .. } => {
+            std::path::Path::new(".")
+        }
     }
 }
 
@@ -1442,8 +1457,8 @@ async fn dispatch_storage(
                 println_safe!("free_bytes  : {}", quota.free_bytes)?;
             }
         }
-        StorageAction::Reclaim { .. } => {
-            anyhow::bail!("`storage reclaim` is handled before the storage adapter is chosen")
+        StorageAction::Reclaim { .. } | StorageAction::ZfsWorkspace { .. } => {
+            anyhow::bail!("this `storage` action is handled before the storage adapter is chosen")
         }
     }
     Ok(())
