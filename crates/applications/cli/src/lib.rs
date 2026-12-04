@@ -369,6 +369,12 @@ enum TopLevel {
         /// Database name (if provider is set)
         #[arg(long)]
         database_name: Option<String>,
+
+        /// Engine setting in effect from first boot, as NAME=VALUE (repeatable),
+        /// e.g. --param max_connections=200. Recorded in [compute.params], so
+        /// every later rebuild re-applies it.
+        #[arg(long = "param", value_name = "NAME=VALUE", value_parser = parse_param)]
+        params: Vec<(String, String)>,
     },
 
     /// Lazily clone a read-only remote database (copy-on-read; data fetched on first read)
@@ -805,6 +811,16 @@ enum StorageAction {
 ///
 /// Precedence: explicit `--output` wins; otherwise falls back to global `--json`;
 /// otherwise defaults to `"table"`.
+/// Parse an `--param NAME=VALUE` engine setting.
+fn parse_param(s: &str) -> std::result::Result<(String, String), String> {
+    match s.split_once('=') {
+        Some((name, value)) if !name.is_empty() && !value.is_empty() => {
+            Ok((name.to_string(), value.to_string()))
+        }
+        _ => Err(format!("expected NAME=VALUE, got '{s}'")),
+    }
+}
+
 fn resolve_output_format(cmd_output: Option<String>, json_output: bool) -> String {
     match cmd_output {
         Some(fmt) => fmt,
@@ -896,6 +912,7 @@ where
                 database_user,
                 database_password,
                 database_name,
+                params,
             } => {
                 let credentials =
                     gfs_domain::usecases::repository::init_repo_usecase::DatabaseCredentials {
@@ -913,6 +930,7 @@ where
                     None,
                     None,
                     Default::default(),
+                    params.into_iter().collect(),
                 )
                 .await
                 .map_err(|e| anyhow::anyhow!("{}", e))?;
@@ -1494,6 +1512,21 @@ fn print_volume_status(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_param_splits_on_the_first_equals_and_refuses_a_bare_name() {
+        assert_eq!(
+            parse_param("max_connections=200"),
+            Ok(("max_connections".into(), "200".into()))
+        );
+        assert_eq!(
+            parse_param("search_path=a=b"),
+            Ok(("search_path".into(), "a=b".into()))
+        );
+        assert!(parse_param("max_connections").is_err());
+        assert!(parse_param("=200").is_err());
+        assert!(parse_param("max_connections=").is_err());
+    }
 
     #[tokio::test]
     async fn run_version_succeeds() {
