@@ -82,6 +82,25 @@ jobs:
           rm -f .cow-probe-src .cow-probe-dst
           echo "runner filesystem: $fs — no reflink, byte-copy path exercised" 
 
+      # GFS links DuckDB 2.0 and must leave 1.x files readable by 1.x. Only a
+      # real 1.x engine can check that, so CI installs the last 1.x release and
+      # GFS_REQUIRE_DUCKDB_1X makes those tests fail rather than skip without it.
+      - name: Install DuckDB 1.5.6 CLI
+        if: matrix.os != 'windows-latest'
+        run: |
+          case "${{ runner.os }}" in
+            Linux) asset=duckdb_cli-linux-amd64.gz; sum=cce2687a38681db644c248198b99ecd86170ff47e324c5f33e50c0042f142839 ;;
+            macOS) asset=duckdb_cli-osx-universal.gz; sum=3216da127ae2b0d43a273e2c7db638236c846e3778d9b1e8c6e0f57753ecdd22 ;;
+          esac
+          mkdir -p "$RUNNER_TEMP/duckdb-1x"
+          curl -fsSL -o "$RUNNER_TEMP/duckdb-1x/cli.gz" "https://github.com/duckdb/duckdb/releases/download/v1.5.6/$asset"
+          echo "$sum  $RUNNER_TEMP/duckdb-1x/cli.gz" | shasum -a 256 -c -
+          gunzip -c "$RUNNER_TEMP/duckdb-1x/cli.gz" > "$RUNNER_TEMP/duckdb-1x/duckdb"
+          chmod +x "$RUNNER_TEMP/duckdb-1x/duckdb"
+          "$RUNNER_TEMP/duckdb-1x/duckdb" --version
+          echo "GFS_DUCKDB_1X_CLI=$RUNNER_TEMP/duckdb-1x/duckdb" >> "$GITHUB_ENV"
+          echo "GFS_REQUIRE_DUCKDB_1X=1" >> "$GITHUB_ENV"
+
       - name: Run tests
         if: matrix.os == 'ubuntu-latest'
         run: cargo test --locked --verbose

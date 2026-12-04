@@ -259,6 +259,22 @@ pub trait LocalEngine: Send + Sync {
         params: &ConnectionParams,
     ) -> std::result::Result<String, ProviderError>;
 
+    /// One-time setup at `gfs init`, before the user's process has opened the
+    /// database.
+    ///
+    /// Most embedded engines create their own file on first write, so there is
+    /// nothing to do here — hence the no-op default, which leaves SQLite and
+    /// every other provider untouched. The exception is a file-format property
+    /// that is fixed when the file is created and immutable afterwards (DuckDB's
+    /// `block_size`): GFS cannot apply it to a file the user's application will
+    /// write later, so when the caller has asked for one the engine lays down an
+    /// empty file carrying it. Implementations must be idempotent and must never
+    /// touch a file that already exists — the user may be bringing their own.
+    fn initialize(&self, params: &ConnectionParams) -> std::result::Result<(), ProviderError> {
+        let _ = params;
+        Ok(())
+    }
+
     /// Quiesce the database and hold it quiescent until the returned guard is
     /// dropped.
     ///

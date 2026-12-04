@@ -12,6 +12,7 @@ GFS brings Git-like version control to your databases. Commit database states, c
 - PostgreSQL (versions 13-18)
 - MySQL (versions 8.0-8.1)
 - SQLite (version 3) — file-based; needs no container runtime
+- DuckDB (versions 1.5 and 2.0) — file-based; needs no container runtime. A 1.x file stays in the 1.x format
 
 ## Installation
 
@@ -124,11 +125,15 @@ gfs init --database-provider mysql --database-version 8.0
 This creates a `.gfs` directory in your project and, for a container-backed
 provider, starts a container with the database.
 
-SQLite starts nothing — it is a file this process opens:
+SQLite and DuckDB start nothing — each is a file this process opens:
 
 ```shell
 gfs init --database-provider sqlite --database-version 3
+gfs init --database-provider duckdb --database-version 2.0   # or 1.5
 ```
+
+DuckDB admits one writing process at a time, so `gfs commit` is refused as
+busy while your application holds the database open; close it, then commit.
 
 ### 3. Check status
 

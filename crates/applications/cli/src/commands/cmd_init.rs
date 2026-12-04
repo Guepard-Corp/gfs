@@ -33,6 +33,7 @@ pub async fn init(
     image: Option<String>,
     platform: Option<String>,
     labels: std::collections::BTreeMap<String, String>,
+    duckdb_block_size: Option<u64>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     tracing::trace!("Initializing Guepard environment at: {:?}", path);
 
@@ -114,6 +115,8 @@ pub async fn init(
         None
     };
 
+    let duckdb_version = database_version.clone();
+
     let use_case =
         InitRepositoryUseCase::new(repository.clone(), compute.clone(), registry.clone());
     use_case
@@ -135,6 +138,37 @@ pub async fn init(
             },
         )
         .await?;
+
+    // Embedded DuckDB: apply the advanced create-time block size now, by laying
+    // down an empty file carrying it. The engine fixes block size at creation
+    // and cannot change it later, and GFS otherwise leaves the file for the
+    // user's process to create. `initialize` is a no-op when no size is
+    // requested, for every other embedded engine (SQLite keeps the default
+    // no-op), and when a database already exists.
+    if let Some(block_size) = duckdb_block_size
+        && embedded
+        && let Some(provider) = provider_display.as_deref().and_then(|name| {
+            registry
+                .list()
+                .iter()
+                .find(|n| n.eq_ignore_ascii_case(name))
+                .cloned()
+                .and_then(|n| registry.get(&n))
+        })
+        && let Some(engine) = provider.local_engine()
+    {
+        let mut params = repo_layout::local_connection_params(&target_path)?;
+        params.env.push((
+            containers::duckdb::ENV_BLOCK_SIZE.to_string(),
+            block_size.to_string(),
+        ));
+        if let Some(version) = duckdb_version {
+            params
+                .env
+                .push((containers::duckdb::ENV_VERSION.to_string(), version));
+        }
+        engine.initialize(&params)?;
+    }
 
     // Kubernetes runtime: ensure mount_point is set to PVC name so commits snapshot PVCs
     // instead of trying to snapshot a host filesystem path.

@@ -44,6 +44,18 @@ jobs:
       - name: Build
         run: cargo build --locked --verbose --release
 
+      # See pr.yml: the DuckDB 1.x compatibility tests need a real 1.x engine.
+      - name: Install DuckDB 1.5.6 CLI
+        run: |
+          mkdir -p "$RUNNER_TEMP/duckdb-1x"
+          curl -fsSL -o "$RUNNER_TEMP/duckdb-1x/cli.gz" https://github.com/duckdb/duckdb/releases/download/v1.5.6/duckdb_cli-linux-amd64.gz
+          echo "cce2687a38681db644c248198b99ecd86170ff47e324c5f33e50c0042f142839  $RUNNER_TEMP/duckdb-1x/cli.gz" | sha256sum -c -
+          gunzip -c "$RUNNER_TEMP/duckdb-1x/cli.gz" > "$RUNNER_TEMP/duckdb-1x/duckdb"
+          chmod +x "$RUNNER_TEMP/duckdb-1x/duckdb"
+          "$RUNNER_TEMP/duckdb-1x/duckdb" --version
+          echo "GFS_DUCKDB_1X_CLI=$RUNNER_TEMP/duckdb-1x/duckdb" >> "$GITHUB_ENV"
+          echo "GFS_REQUIRE_DUCKDB_1X=1" >> "$GITHUB_ENV"
+
       - name: Run tests
         run: cargo test --locked --verbose
 
