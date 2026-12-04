@@ -11,7 +11,7 @@ use gfs_domain::ports::compute::{ComputeDefinition, EnvVar, PortMapping};
 use gfs_domain::ports::database_provider::{
     CloneSpec, ConnectionParams, ContainerProvider, DataFormat, DatabaseProvider,
     DatabaseProviderArg, DatabaseProviderRegistry, ExportSpec, ImportSpec, ProviderError,
-    RemoteSource, Result, SIGTERM, SchemaExtractionSpec, StdinCommand, SupportedFeature,
+    RemoteSource, Result, RoleLogin, SIGTERM, SchemaExtractionSpec, StdinCommand, SupportedFeature,
 };
 
 const NAME: &str = "postgres";
@@ -239,6 +239,15 @@ fn shell_single_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
+/// The `-d` argument of the in-instance query commands: `database` when given
+/// (`gfs query --database`), else the container's configured POSTGRES_DB.
+fn instance_database_argument(database: Option<&str>) -> String {
+    match database.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(name) => gfs_domain::utils::shell::shell_single_quote(name),
+        None => r#""$POSTGRES_DB""#.to_string(),
+    }
+}
+
 /// Build the ephemeral tool-sidecar `ComputeDefinition` shared by export,
 /// import, schema-extraction, and clone: the database image with `PGPASSWORD`
 /// set and the data exchange directory mounted at `data_dir`.
@@ -325,10 +334,7 @@ impl PostgresqlProvider {
     }
 
     fn psql_stdin_instance_command(database: Option<&str>) -> String {
-        let db = match database.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(name) => gfs_domain::utils::shell::shell_single_quote(name),
-            None => r#""$POSTGRES_DB""#.to_string(),
-        };
+        let db = instance_database_argument(database);
         format!(
             r#"{MANAGEMENT_PASSWORD_FILE} psql -h 127.0.0.1 -U "$POSTGRES_USER" -d {db} -v ON_ERROR_STOP=1 -f -"#
         )
@@ -1195,6 +1201,32 @@ impl ContainerProvider for PostgresqlProvider {
         })
     }
 
+    /// Authenticates the way [`DatabaseProvider::query_client_command`]'s
+    /// session does, with the role's own username and password, and connects
+    /// over loopback TCP inside the instance like the administrative command,
+    /// so it works whether pg_hba trusts loopback or requires a password.
+    /// It is a real login (session_user is the role): unlike `SET ROLE`, the
+    /// SQL cannot `RESET ROLE` back to the administrative user. `-w` turns a
+    /// rejected password into an error instead of a prompt. The password is
+    /// the first line of stdin, read into `PGPASSWORD`, and psql reads the SQL
+    /// from the rest: neither is ever an argument of the exec.
+    fn query_in_instance_stdin_command_as(
+        &self,
+        sql: &str,
+        database: Option<&str>,
+        login: &RoleLogin<'_>,
+    ) -> std::result::Result<StdinCommand, ProviderError> {
+        let username = login.shell_quoted_username()?;
+        let stdin = login.stdin_with(sql)?;
+        let db = instance_database_argument(database);
+        Ok(StdinCommand {
+            command: format!(
+                r#"IFS= read -r PGPASSWORD && export PGPASSWORD && psql -w -h 127.0.0.1 -U {username} -d {db} -v ON_ERROR_STOP=1 -f -"#
+            ),
+            stdin,
+        })
+    }
+
     fn schema_extraction_spec(
         &self,
         params: &ConnectionParams,
@@ -1631,6 +1663,71 @@ mod tests {
     use super::*;
 
     #[test]
+    fn query_as_a_role_logs_in_with_that_roles_password_read_from_stdin() {
+        let command = PostgresqlProvider::new()
+            .query_in_instance_stdin_command_as("select 1", None, &OWNER)
+            .expect("command");
+        assert!(
+            command.command.starts_with(
+                "IFS= read -r PGPASSWORD && export PGPASSWORD && psql -w -h 127.0.0.1 -U 'owner' "
+            ),
+            "{command:?}"
+        );
+        assert!(command.command.ends_with(" -f -"), "{command:?}");
+        assert_eq!(command.stdin, "s3cret\nselect 1");
+        for leaked in ["s3cret", "select 1"] {
+            assert!(
+                !command.command.contains(leaked),
+                "{leaked} is in the exec arguments: {command:?}"
+            );
+        }
+        for admin in ["POSTGRES_USER", "POSTGRES_PASSWORD", "pgpass"] {
+            assert!(
+                !command.command.contains(admin),
+                "never the admin ({admin}): {command:?}"
+            );
+        }
+        assert!(
+            command.command.contains(r#"-d "$POSTGRES_DB""#),
+            "{command:?}"
+        );
+    }
+
+    const OWNER: RoleLogin<'static> = RoleLogin {
+        username: "owner",
+        password: "s3cret",
+    };
+
+    #[test]
+    fn query_as_a_role_quotes_the_login_and_targets_the_given_database() {
+        let login = RoleLogin {
+            username: "o'wner",
+            password: "pa'ss",
+        };
+        let command = PostgresqlProvider::new()
+            .query_in_instance_stdin_command_as("select 1", Some("app"), &login)
+            .expect("command");
+        assert!(
+            command.command.contains(r#"-U 'o'\''wner' "#),
+            "{command:?}"
+        );
+        assert!(command.command.contains("-d 'app' "), "{command:?}");
+        assert_eq!(command.stdin, "pa'ss\nselect 1");
+    }
+
+    #[test]
+    fn query_as_a_role_refuses_an_empty_role() {
+        let login = RoleLogin {
+            username: "  ",
+            password: "x",
+        };
+        let error = PostgresqlProvider::new()
+            .query_in_instance_stdin_command_as("select 1", None, &login)
+            .expect_err("an empty role is refused");
+        assert!(matches!(error, ProviderError::InvalidParams(_)), "{error}");
+    }
+
+    #[test]
     fn connection_string_defaults_the_user_and_the_database_but_never_the_password() {
         let provider = PostgresqlProvider::new();
         let params = ConnectionParams {
@@ -2034,6 +2131,10 @@ mod tests {
             "customer /query with its SQL on stdin: same search path as the customer's own session",
         ),
         (
+            "query_in_instance_stdin_command_as",
+            "customer /query logged in as the customer's own role, SQL and password on stdin: that role's own search path",
+        ),
+        (
             "psql_stdin_instance_command",
             "the psql of the customer /query on stdin; management SQL on stdin goes through pinned_instance_psql",
         ),
@@ -2322,6 +2423,19 @@ mod tests {
                         .command,
                     provider
                         .query_in_instance_stdin_command("SELECT 1;", Some("app"))
+                        .unwrap()
+                        .command,
+                ],
+            ),
+            (
+                "query_in_instance_stdin_command_as",
+                vec![
+                    provider
+                        .query_in_instance_stdin_command_as("SELECT 1;", None, &OWNER)
+                        .unwrap()
+                        .command,
+                    provider
+                        .query_in_instance_stdin_command_as("SELECT 1;", Some("app"), &OWNER)
                         .unwrap()
                         .command,
                 ],
