@@ -14,14 +14,15 @@ use gfs_domain::ports::compute::{
     Compute, InstanceId, InstanceState, InstanceStatus, LogsOptions, NoopCompute, RuntimeDescriptor,
 };
 use gfs_domain::ports::database_provider::{
-    ConnectionParams, DatabaseProviderRegistry, InMemoryDatabaseProviderRegistry,
-    embedded_provider_name,
+    ConnectionParams, ContainerProvider, DatabaseProviderRegistry,
+    InMemoryDatabaseProviderRegistry, embedded_provider_name,
 };
 use gfs_domain::ports::repository::{LogOptions, Repository};
 use gfs_domain::repo_utils::repo_layout;
 use gfs_domain::usecases::repository::{
     checkout_repo_usecase::CheckoutRepoUseCase,
     commit_repo_usecase::CommitRepoUseCase,
+    execute_query_usecase::{ExecuteQueryError, ExecuteQueryUseCase},
     export_repo_usecase::ExportRepoUseCase,
     extract_schema_usecase::ExtractSchemaUseCase,
     import_repo_usecase::ImportRepoUseCase,
@@ -1693,12 +1694,38 @@ async fn do_query(args: &serde_json::Value) -> Result<CallToolResult, McpError> 
     // Set up compute
     let compute = runtime_compute_for_repo(&repo_path).await?;
 
+    let container = provider
+        .require_container()
+        .map_err(|e| to_error_data(e.to_string()))?;
+
+    if let Some(sql) = query.as_deref()
+        && query_runs_in_instance(
+            &runtime.runtime_provider,
+            container,
+            sql,
+            database.as_deref(),
+        )
+    {
+        return match ExecuteQueryUseCase::new(compute, registry.clone())
+            .run(&repo_path, sql, database.as_deref())
+            .await
+        {
+            Ok(out) => json_ok(json!({
+                "success": true,
+                "stdout": out.stdout,
+                "exit_code": 0,
+            })),
+            Err(ExecuteQueryError::QueryFailed { exit_code, message }) => json_err(
+                &format!("Query failed with exit code {exit_code}: {message}"),
+                Some("QUERY_FAILED"),
+            ),
+            Err(e) => Err(to_error_data(e.to_string())),
+        };
+    }
+
     // Get connection info from the running container
     let instance_id = InstanceId(container_name.clone());
-    let default_port = provider
-        .require_container()
-        .map_err(|e| to_error_data(e.to_string()))?
-        .default_port();
+    let default_port = container.default_port();
 
     let conn_info = compute
         .get_connection_info(&instance_id, default_port)
@@ -1739,6 +1766,25 @@ async fn do_query(args: &serde_json::Value) -> Result<CallToolResult, McpError> 
         Some((conn_info.host.as_str(), conn_info.port)),
         query.as_deref(),
     )
+}
+
+/// Whether `query` runs inside the database instance instead of through a host
+/// client on its published port.
+///
+/// On Kubernetes, the Postgres pod's sealed pg_hba admits loopback and the pod
+/// network only, so a host client reaching it through the NodePort is refused.
+/// Inside the pod the client connects over loopback, as `gfs query` does there.
+/// A provider that cannot build the in-instance command keeps the host client.
+fn query_runs_in_instance(
+    runtime_provider: &str,
+    container: &dyn ContainerProvider,
+    sql: &str,
+    database: Option<&str>,
+) -> bool {
+    gfs_domain::model::config::is_kubernetes_provider(runtime_provider)
+        && container
+            .query_in_instance_stdin_command(sql, database)
+            .is_ok()
 }
 
 /// Run `query` with the provider's own client and capture the result, or
@@ -1971,6 +2017,31 @@ async fn do_diff_schema(args: &serde_json::Value) -> Result<CallToolResult, McpE
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_kubernetes_postgres_query_runs_inside_the_pod() {
+        let registry = InMemoryDatabaseProviderRegistry::new();
+        containers::register_all(&registry).expect("register providers");
+        let postgres = registry.get("postgres").expect("postgres provider");
+        let container = postgres.require_container().expect("postgres container");
+
+        assert!(query_runs_in_instance(
+            "kubernetes",
+            container,
+            "SELECT 1",
+            None
+        ));
+        assert!(query_runs_in_instance(
+            "k3s",
+            container,
+            "SELECT 1",
+            Some("app")
+        ));
+        assert!(
+            !query_runs_in_instance("docker", container, "SELECT 1", None),
+            "Docker keeps the host client on the published port"
+        );
+    }
 
     #[test]
     fn handler_get_info_returns_expected_server_name() {
