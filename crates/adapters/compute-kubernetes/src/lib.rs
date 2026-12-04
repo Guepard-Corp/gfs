@@ -3434,6 +3434,8 @@ mod tests {
         );
     }
 
+    // Renders the file with the init container's POSIX `sh` command, run on the host.
+    #[cfg(unix)]
     #[test]
     fn the_file_the_seal_renders_holds_three_scram_lines_and_no_trust() {
         let dir = tempfile::tempdir().unwrap();

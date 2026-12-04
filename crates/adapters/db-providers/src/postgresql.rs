@@ -1963,6 +1963,8 @@ mod tests {
         );
     }
 
+    // The command runs under the instance's POSIX `sh`; this checks what that shell expands.
+    #[cfg(unix)]
     #[test]
     fn inline_psql_command_hands_sql_to_psql_unexpanded() {
         let dir = tempfile::tempdir().expect("tempdir");

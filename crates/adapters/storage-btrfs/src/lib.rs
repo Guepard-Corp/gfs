@@ -4,6 +4,10 @@
 //! subvolumes. Compression is applied through
 //! `btrfs property set <path> compression <algo>` when configured.
 
+// Btrfs exists only on Linux: elsewhere the adapter compiles to stubs that
+// refuse, so its Linux helpers and imports are unused there by design.
+#![cfg_attr(not(target_os = "linux"), allow(dead_code, unused_imports))]
+
 use std::path::{Path, PathBuf};
 use std::process::Command as StdCommand;
 use std::time::{SystemTime, UNIX_EPOCH};
