@@ -514,10 +514,7 @@ impl<R: DatabaseProviderRegistry> CheckoutRepoUseCase<R> {
             }
         }
         let compute_data_path = definition.data_dir.to_string_lossy().into_owned();
-        let repair_target = definition
-            .user
-            .clone()
-            .or_else(|| container.data_dir_owner().map(str::to_string));
+        let repair_target = repair_owner(definition.user.as_deref(), container.data_dir_owner());
         let startup_probes = container.container_startup_probes();
         let probe_attempts = container.container_startup_probe_attempts();
 
@@ -786,6 +783,25 @@ impl<R: DatabaseProviderRegistry> CheckoutRepoUseCase<R> {
     }
 }
 
+/// Who a restored workspace is handed to before the database starts.
+///
+/// The container runs as the host user, so a restore made by that user is
+/// readable by the database. Except root: the image's entrypoint drops from
+/// root to its own database user, and a workspace handed to root is then
+/// unreadable. Measured on Linux with gfs run as root: checking out the
+/// current branch left the files root:root 0700, and Postgres panicked on
+/// "global/pg_control: Permission denied" (exit 133). Root gets the provider's
+/// own data owner instead.
+fn repair_owner(container_user: Option<&str>, data_dir_owner: Option<&str>) -> Option<String> {
+    let is_root = |u: &str| u.split(':').next().map(str::trim) == Some("0");
+    match container_user.filter(|u| !u.trim().is_empty()) {
+        Some(user) if !is_root(user) => Some(user.to_string()),
+        user => data_dir_owner
+            .map(str::to_string)
+            .or(user.map(str::to_string)),
+    }
+}
+
 fn paths_differ(active: &str, current_bind: &str) -> bool {
     let a = std::path::Path::new(active);
     let b = std::path::Path::new(current_bind);
@@ -802,6 +818,30 @@ fn paths_differ(active: &str, current_bind: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_restore_is_handed_to_the_host_user_unless_that_user_is_root() {
+        let pg = Some("postgres:postgres");
+        assert_eq!(
+            repair_owner(Some("1000:1000"), pg).as_deref(),
+            Some("1000:1000")
+        );
+        assert_eq!(
+            repair_owner(Some("0:0"), pg).as_deref(),
+            Some("postgres:postgres")
+        );
+        assert_eq!(
+            repair_owner(Some("0"), pg).as_deref(),
+            Some("postgres:postgres")
+        );
+        assert_eq!(repair_owner(None, pg).as_deref(), Some("postgres:postgres"));
+        assert_eq!(
+            repair_owner(Some(" "), pg).as_deref(),
+            Some("postgres:postgres")
+        );
+        // A provider without its own owner keeps the old behaviour.
+        assert_eq!(repair_owner(Some("0:0"), None).as_deref(), Some("0:0"));
+    }
 
     use std::path::PathBuf;
     use std::sync::Arc;
