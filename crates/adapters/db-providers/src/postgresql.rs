@@ -1000,9 +1000,13 @@ impl ContainerProvider for PostgresqlProvider {
     ) -> std::result::Result<ImportSpec, ProviderError> {
         let (user, password, db) = conn_creds(params)?;
 
+        // One transaction, stopping at the first error: a failed or cut import
+        // applies nothing and exits non-zero naming the statement. Without
+        // this, psql reports every statement's error and exits 0, and
+        // pg_restore carries on past errors, keeping whatever succeeded.
         let command = match format {
             "sql" => format!(
-                "psql -h {host} -p {port} -U {user} -d {db} -f /data/{file}",
+                "psql -v ON_ERROR_STOP=1 --single-transaction -h {host} -p {port} -U {user} -d {db} -f /data/{file}",
                 host = params.host,
                 port = params.port,
                 user = user,
@@ -1010,7 +1014,7 @@ impl ContainerProvider for PostgresqlProvider {
                 file = input_filename,
             ),
             "custom" => format!(
-                "pg_restore -h {host} -p {port} -U {user} -d {db} /data/{file}",
+                "pg_restore --exit-on-error --single-transaction -h {host} -p {port} -U {user} -d {db} /data/{file}",
                 host = params.host,
                 port = params.port,
                 user = user,
@@ -1018,7 +1022,7 @@ impl ContainerProvider for PostgresqlProvider {
                 file = input_filename,
             ),
             "csv" => format!(
-                "printf 'CREATE TABLE IF NOT EXISTS csv_import (id text, name text);\\n\\\\copy csv_import FROM ''/data/{}'' WITH (FORMAT csv, HEADER true);\\n' > /tmp/import.sql && psql -h {host} -p {port} -U {user} -d {db} -f /tmp/import.sql",
+                "printf 'CREATE TABLE IF NOT EXISTS csv_import (id text, name text);\\n\\\\copy csv_import FROM ''/data/{}'' WITH (FORMAT csv, HEADER true);\\n' > /tmp/import.sql && psql -v ON_ERROR_STOP=1 --single-transaction -h {host} -p {port} -U {user} -d {db} -f /tmp/import.sql",
                 input_filename,
                 host = params.host,
                 port = params.port,
@@ -1032,6 +1036,7 @@ impl ContainerProvider for PostgresqlProvider {
             definition: sidecar_definition(self.definition().image, password, SIDECAR_DATA_DIR),
             command,
             input_filename: input_filename.to_string(),
+            atomic: true,
         })
     }
 
@@ -1914,6 +1919,8 @@ mod tests {
         };
         let spec = provider.import_spec(&params, "sql", "import.sql").unwrap();
         assert!(spec.command.contains("psql"));
+        assert!(spec.command.contains("-v ON_ERROR_STOP=1"));
+        assert!(spec.command.contains("--single-transaction"));
         assert!(spec.command.contains("-f /data/import.sql"));
         assert!(spec.command.contains("-h 172.17.0.2"));
         assert!(spec.command.contains("-U myuser"));
@@ -1932,6 +1939,8 @@ mod tests {
             .import_spec(&params, "custom", "import.dump")
             .unwrap();
         assert!(spec.command.contains("pg_restore"));
+        assert!(spec.command.contains("--exit-on-error"));
+        assert!(spec.command.contains("--single-transaction"));
         assert!(spec.command.contains("/data/import.dump"));
         assert_eq!(spec.input_filename, "import.dump");
     }
@@ -3047,7 +3056,10 @@ mod tests {
         assert!(spec.command.contains("/data/import.csv"));
         assert!(spec.command.contains("FORMAT csv"));
         assert!(spec.command.contains("HEADER true"));
-        assert!(spec.command.contains("psql"));
+        assert!(
+            spec.command
+                .contains("psql -v ON_ERROR_STOP=1 --single-transaction")
+        );
         assert_eq!(spec.input_filename, "import.csv");
     }
 

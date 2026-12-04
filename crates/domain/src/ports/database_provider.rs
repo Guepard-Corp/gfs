@@ -148,6 +148,10 @@ pub struct ImportSpec {
     pub command: String,
     /// Expected name of the input file inside `definition.data_dir`.
     pub input_filename: String,
+    /// Whether `command` loads the file as one transaction, so that a failure
+    /// leaves the database as it was. Decides what a failed import reports
+    /// about the statements that ran before the failure.
+    pub atomic: bool,
 }
 
 /// Sidecar spec for extracting schema metadata from a database.

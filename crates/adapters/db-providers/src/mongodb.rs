@@ -408,12 +408,13 @@ impl ContainerProvider for MongodbProvider {
         };
         let command = format!(
             "set -eu\n{SIDECAR_PASSWORD_FILE}mongorestore {server} --archive={archive}{gzip} \
-             --nsExclude='admin.*' --nsExclude='config.*' --nsExclude='local.*'"
+             --stopOnError --nsExclude='admin.*' --nsExclude='config.*' --nsExclude='local.*'"
         );
         Ok(ImportSpec {
             definition: self.credentialed_sidecar(params)?,
             command,
             input_filename: input_filename.to_string(),
+            atomic: false,
         })
     }
 
@@ -767,6 +768,12 @@ mod tests {
             .unwrap();
 
         assert!(plain.command.contains("mongorestore"));
+        // Without it mongorestore skips a document it cannot insert and exits 0.
+        assert!(
+            plain.command.contains(" --stopOnError "),
+            "{}",
+            plain.command
+        );
         assert!(plain.command.contains("--archive='/data/shop.archive'"));
         assert!(!plain.command.contains("--gzip"));
         assert!(
