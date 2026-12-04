@@ -29,7 +29,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        pg: [16, 17, 18]
+        pg: [14, 15, 16, 17, 18]
     steps:
       - uses: actions/checkout@v6
         with:
@@ -42,7 +42,9 @@ jobs:
       - name: Build the extension image
         run: docker build --build-arg PG_MAJOR=${{ matrix.pg }} -t gfs-postgres:ci-${{ matrix.pg }} crates/extensions/gfs
 
+      # v0.5.3 does not build on PostgreSQL 14 and 15, so they have no earlier extension to upgrade from.
       - name: Build the v0.5.3 image the upgrade starts from
+        if: matrix.pg >= 16
         run: |
           git worktree add /tmp/gfs-v0.5.3 v0.5.3
           docker build --build-arg PG_MAJOR=${{ matrix.pg }} -t gfs-postgres:v0.5.3-${{ matrix.pg }} /tmp/gfs-v0.5.3/crates/extensions/gfs
@@ -52,9 +54,12 @@ jobs:
           GFS_IMAGE: gfs-postgres:ci-${{ matrix.pg }}
           SRC_IMAGE: postgres:${{ matrix.pg }}
           OLD_IMAGE: gfs-postgres:v0.5.3-${{ matrix.pg }}
+          PG_MAJOR: ${{ matrix.pg }}
         run: |
           status=0
-          for script in definer_privilege hydrate_privilege search_path upkeep_owner shadow_owner typed_predicate upgrade; do
+          scripts="definer_privilege hydrate_privilege search_path upkeep_owner shadow_owner typed_predicate preload"
+          if [ "$PG_MAJOR" -ge 16 ]; then scripts="$scripts upgrade"; fi
+          for script in $scripts; do
             echo "::group::${script}_test.sh"
             crates/extensions/gfs/${script}_test.sh || status=1
             echo "::endgroup::"

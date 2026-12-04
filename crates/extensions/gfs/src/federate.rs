@@ -76,14 +76,7 @@ unsafe fn swap_query(query: *mut pg_sys::Query) -> i32 {
                     (*rte).relid = foreign;
                     (*rte).relkind = pg_sys::RELKIND_FOREIGN_TABLE as c_char;
                     (*rte).inh = false;
-                    if (*rte).perminfoindex > 0 {
-                        if let Some(pi) =
-                            PgList::<pg_sys::RTEPermissionInfo>::from_pg((*query).rteperminfos)
-                                .get_ptr(((*rte).perminfoindex - 1) as usize)
-                        {
-                            (*pi).relid = foreign;
-                        }
-                    }
+                    retarget_permission_info(query, rte, foreign);
                     n += 1;
                 }
             }
@@ -97,4 +90,28 @@ unsafe fn swap_query(query: *mut pg_sys::Query) -> i32 {
         }
     }
     n
+}
+
+#[cfg(any(feature = "pg16", feature = "pg17", feature = "pg18"))]
+unsafe fn retarget_permission_info(
+    query: *mut pg_sys::Query,
+    rte: *mut pg_sys::RangeTblEntry,
+    foreign: pg_sys::Oid,
+) {
+    if (*rte).perminfoindex > 0 {
+        if let Some(pi) = PgList::<pg_sys::RTEPermissionInfo>::from_pg((*query).rteperminfos)
+            .get_ptr(((*rte).perminfoindex - 1) as usize)
+        {
+            (*pi).relid = foreign;
+        }
+    }
+}
+
+// Before PostgreSQL 16 the permissions to check live on the RTE itself, under the relid swapped above.
+#[cfg(any(feature = "pg14", feature = "pg15"))]
+unsafe fn retarget_permission_info(
+    _query: *mut pg_sys::Query,
+    _rte: *mut pg_sys::RangeTblEntry,
+    _foreign: pg_sys::Oid,
+) {
 }
