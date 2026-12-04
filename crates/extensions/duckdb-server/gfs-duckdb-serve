@@ -1,0 +1,41 @@
+#!/bin/sh
+# PID 1 of a gfs-duckdb-server container: serve $DUCKDB_DATABASE over Quack.
+#
+# The DuckDB CLI exits at end of stdin, so it is fed a stdin that never ends.
+# PID 1 gets no default signal handlers from the kernel, which is why a bare
+# `duckdb -serve` ignores `docker stop` and is SIGKILLed with its WAL
+# un-checkpointed. Here SIGTERM/SIGINT are trapped: the WAL is checkpointed
+# through the server, then stdin is closed so DuckDB shuts down cleanly.
+set -eu
+
+: "${QUACK_PASSWORD:?QUACK_PASSWORD must be set (at least 4 characters)}"
+DUCKDB_DATABASE="${DUCKDB_DATABASE:-/var/lib/duckdb/db.duckdb}"
+DUCKDB_PORT="${DUCKDB_PORT:-9494}"
+
+quote() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/''/g")"; }
+
+# Binding 0.0.0.0 is what makes the published port reachable; Quack calls that
+# `allow_other_hostname`. TLS is left to the deployment (see the provider docs).
+# The token is read with getenv() so it never appears in a process argument,
+# which `ps` on the host would show.
+setup="SET extension_directories=[$(quote "$GFS_DUCKDB_EXTENSIONS")]; \
+SET autoinstall_known_extensions=false; LOAD quack; LOAD httpfs; \
+CALL quack_serve($(quote "quack:0.0.0.0:${DUCKDB_PORT}"), allow_other_hostname=true, \
+disable_ssl=true, token=getenv('QUACK_PASSWORD'));"
+
+fifo="$(mktemp -u)"
+mkfifo "$fifo"
+duckdb "$DUCKDB_DATABASE" -cmd "$setup" <"$fifo" >/dev/null &
+server=$!
+# Hold the write end open: DuckDB keeps reading until this descriptor closes.
+exec 3>"$fifo"
+
+stop() {
+    gfs-duckdb-sql -c "CHECKPOINT" >/dev/null 2>&1 || true
+    exec 3>&-
+    wait "$server" || true
+    exit 0
+}
+trap stop TERM INT
+
+wait "$server"
