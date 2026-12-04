@@ -30,7 +30,22 @@ while IFS= read -r header; do
 done < "$work/headers"
 awk -v step=keep -v created_file="$work/created" -f "$work/bulk.awk" "$work/created" "$work/documents" > "$work/kept"
 if [ -s "$work/kept" ]; then
-  split -l 1000 "$work/kept" "$work/chunk."
+  # At most 500 documents and @BULK_BYTES@ bytes per request, whole action and
+  # document pairs: one request over http.max_content_length is refused (413).
+  LC_ALL=C awk -v dir="$work" -v limit=@BULK_BYTES@ '
+    NR % 2 == 1 { pair = $0 "\n"; next }
+    {
+      pair = pair $0 "\n"
+      if (out == "" || lines == 1000 || (size > 0 && size + length(pair) > limit)) {
+        if (out != "") close(out)
+        out = sprintf("%s/chunk.%06d", dir, ++chunks)
+        lines = 0
+        size = 0
+      }
+      printf "%s", pair > out
+      lines += 2
+      size += length(pair)
+    }' "$work/kept"
   for chunk in "$work"/chunk.*; do
     es -X POST "$base/_bulk?refresh=wait_for" --data-binary @"$chunk" > "$work/response"
     if grep -q '"errors":true' "$work/response"; then
