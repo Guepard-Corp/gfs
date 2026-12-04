@@ -6,8 +6,8 @@ use gfs_domain::ports::compute::{
 };
 use gfs_domain::ports::database_provider::{
     ConnectionParams, ContainerProvider, DataFormat, DatabaseProvider, DatabaseProviderArg,
-    DatabaseProviderRegistry, ExportSpec, ImportSpec, ProviderError, Result, SIGTERM,
-    SchemaExtractionSpec, StdinCommand, SupportedFeature,
+    DatabaseProviderRegistry, ExportSpec, ImportSpec, InInstanceExport, InInstanceImport,
+    ProviderError, Result, SIGTERM, SchemaExtractionSpec, StdinCommand, SupportedFeature,
 };
 use gfs_domain::utils::shell::shell_single_quote;
 
@@ -407,6 +407,41 @@ impl ContainerProvider for ElasticsearchProvider {
         })
     }
 
+    fn import_in_instance(
+        &self,
+        format: &str,
+        input_filename: &str,
+    ) -> std::result::Result<Option<InInstanceImport>, ProviderError> {
+        Self::require_bulk_format(format)?;
+        // The sidecar's script, reading the file from standard input and
+        // reaching the node over loopback with the container's own password.
+        let read_input = if input_filename.ends_with(".gz") {
+            "gzip -dc"
+        } else {
+            "cat"
+        };
+        Ok(Some(InInstanceImport {
+            command: IMPORT_SCRIPT
+                .replace("@BULK@", BULK_AWK.trim_end())
+                .replace("@BASE_URL@", &shell_single_quote(IN_INSTANCE_BASE_URL))
+                .replace("@READ_INPUT@", read_input),
+        }))
+    }
+
+    fn export_in_instance(
+        &self,
+        format: &str,
+    ) -> std::result::Result<Option<InInstanceExport>, ProviderError> {
+        Self::require_bulk_format(format)?;
+        Ok(Some(InInstanceExport {
+            command: EXPORT_SCRIPT
+                .replace("@HITS@", HITS_AWK.trim_end())
+                .replace("@BASE_URL@", &shell_single_quote(IN_INSTANCE_BASE_URL))
+                .replace("@OUTPUT@", "/dev/stdout"),
+            output_filename: DUMP_FILENAME.into(),
+        }))
+    }
+
     fn schema_extraction_spec(
         &self,
         _params: &ConnectionParams,
@@ -437,6 +472,46 @@ mod tests {
             port: 19200,
             env: vec![(ENV_PASSWORD.to_string(), "s3cret".to_string())],
         }
+    }
+
+    /// Inside the node's container: loopback, the bulk file on stdin, the dump
+    /// on stdout, and nothing of it under /data.
+    #[test]
+    fn in_instance_commands_use_loopback_and_the_standard_streams() {
+        let p = ElasticsearchProvider::new();
+        let import = p
+            .import_in_instance("ndjson", "dump.ndjson.gz")
+            .unwrap()
+            .unwrap();
+        assert!(
+            import.command.contains("base='http://127.0.0.1:9200'"),
+            "{}",
+            import.command
+        );
+        assert!(
+            import.command.contains("gzip -dc > \"$work/dump.ndjson\""),
+            "{}",
+            import.command
+        );
+        assert!(!import.command.contains("/data/"), "{}", import.command);
+        let plain = p
+            .import_in_instance("ndjson", "dump.ndjson")
+            .unwrap()
+            .unwrap();
+        assert!(plain.command.contains("cat > \"$work/dump.ndjson\""));
+
+        let export = p.export_in_instance("ndjson").unwrap().unwrap();
+        assert!(export.command.contains("base='http://127.0.0.1:9200'"));
+        assert!(
+            export
+                .command
+                .contains("gzip -c \"$work/dump.ndjson\" > /dev/stdout"),
+            "{}",
+            export.command
+        );
+        assert!(!export.command.contains("/data/"), "{}", export.command);
+        assert_eq!(export.output_filename, DUMP_FILENAME);
+        assert!(p.import_in_instance("csv", "a.csv").is_err());
     }
 
     #[test]

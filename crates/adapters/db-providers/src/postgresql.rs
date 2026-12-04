@@ -10,11 +10,16 @@ use gfs_domain::model::db_user::{
 use gfs_domain::ports::compute::{ComputeDefinition, EnvVar, PortMapping};
 use gfs_domain::ports::database_provider::{
     CloneSpec, ConnectionParams, ContainerProvider, DataFormat, DatabaseProvider,
-    DatabaseProviderArg, DatabaseProviderRegistry, ExportSpec, ImportSpec, ProviderError,
-    RemoteSource, Result, SIGTERM, SchemaExtractionSpec, StdinCommand, SupportedFeature,
+    DatabaseProviderArg, DatabaseProviderRegistry, ExportSpec, ImportSpec, InInstanceExport,
+    InInstanceImport, ProviderError, RemoteSource, Result, SIGTERM, SchemaExtractionSpec,
+    StdinCommand, SupportedFeature,
 };
 
 const NAME: &str = "postgres";
+
+/// Loopback, which the Kubernetes startup seal admits before any external rule.
+/// The login reads the mounted password file, as every management login does.
+const IN_INSTANCE_TARGET: &str = r#"-h 127.0.0.1 -U "$POSTGRES_USER" -d "$POSTGRES_DB""#;
 
 /// Default PostgreSQL image. The tag here is only a fallback base — every
 /// provisioning and sidecar-task site re-tags it with the repository's
@@ -1035,6 +1040,43 @@ impl ContainerProvider for PostgresqlProvider {
         })
     }
 
+    fn import_in_instance(
+        &self,
+        format: &str,
+        _input_filename: &str,
+    ) -> std::result::Result<Option<InInstanceImport>, ProviderError> {
+        // The sidecar's command, with the file on standard input.
+        let command = match format {
+            "sql" => format!("{MANAGEMENT_PASSWORD_FILE} psql {IN_INSTANCE_TARGET} -f -"),
+            "custom" => format!("{MANAGEMENT_PASSWORD_FILE} pg_restore {IN_INSTANCE_TARGET}"),
+            "csv" => format!(
+                "{MANAGEMENT_PASSWORD_FILE} psql {IN_INSTANCE_TARGET} \
+                 -c 'CREATE TABLE IF NOT EXISTS csv_import (id text, name text);' \
+                 -c '\\copy csv_import FROM pstdin WITH (FORMAT csv, HEADER true)'"
+            ),
+            other => return Err(ProviderError::UnsupportedFormat(other.to_string())),
+        };
+        Ok(Some(InInstanceImport { command }))
+    }
+
+    fn export_in_instance(
+        &self,
+        format: &str,
+    ) -> std::result::Result<Option<InInstanceExport>, ProviderError> {
+        let (pg_format, filename, schema_flag) = match format {
+            "sql" => ("plain", "export.sql", ""),
+            "custom" => ("custom", "export.dump", ""),
+            "schema" => ("plain", "schema.sql", " --schema-only"),
+            other => return Err(ProviderError::UnsupportedFormat(other.to_string())),
+        };
+        Ok(Some(InInstanceExport {
+            command: format!(
+                "{MANAGEMENT_PASSWORD_FILE} pg_dump {IN_INSTANCE_TARGET} --format={pg_format}{schema_flag}"
+            ),
+            output_filename: filename.to_string(),
+        }))
+    }
+
     // -----------------------------------------------------------------------
     // Lazy clone (RFC 008)
     // -----------------------------------------------------------------------
@@ -2048,6 +2090,14 @@ mod tests {
         (
             "export_spec",
             "data step: pg_dump, which empties its own search path before it reads",
+        ),
+        (
+            "import_in_instance",
+            "data steps on Kubernetes: the same customer file as import_spec, on stdin inside the pod",
+        ),
+        (
+            "export_in_instance",
+            "data step on Kubernetes: pg_dump inside the pod, which empties its own search path",
         ),
         (
             "supported_export_formats",
@@ -3064,6 +3114,50 @@ mod tests {
             .unwrap();
         assert!(spec.command.contains("/data/demo-small-en-20170815.sql"));
         assert_eq!(spec.input_filename, "demo-small-en-20170815.sql");
+    }
+
+    /// Inside the database's container: loopback (which the startup seal
+    /// admits), the file on stdin and the dump on stdout.
+    #[test]
+    fn in_instance_commands_use_loopback_and_the_standard_streams() {
+        let p = PostgresqlProvider::new();
+        let sql = p.import_in_instance("sql", "f.sql").unwrap().unwrap();
+        assert!(sql.command.contains("-h 127.0.0.1"), "{}", sql.command);
+        assert!(sql.command.ends_with(" -f -"), "{}", sql.command);
+        let custom = p.import_in_instance("custom", "f.dump").unwrap().unwrap();
+        assert!(custom.command.contains("pg_restore"));
+        assert!(
+            !custom.command.contains("/data/"),
+            "reads stdin: {}",
+            custom.command
+        );
+        let csv = p.import_in_instance("csv", "f.csv").unwrap().unwrap();
+        assert!(
+            csv.command.contains(r"\copy csv_import FROM pstdin"),
+            "{}",
+            csv.command
+        );
+        for (format, file) in [
+            ("sql", "export.sql"),
+            ("custom", "export.dump"),
+            ("schema", "schema.sql"),
+        ] {
+            let e = p.export_in_instance(format).unwrap().unwrap();
+            assert!(e.command.contains("pg_dump -h 127.0.0.1"), "{}", e.command);
+            assert!(!e.command.contains(" -f "), "writes stdout: {}", e.command);
+            assert_eq!(e.output_filename, file);
+        }
+        assert!(
+            p.export_in_instance("schema")
+                .unwrap()
+                .unwrap()
+                .command
+                .contains("--schema-only")
+        );
+        assert!(matches!(
+            p.import_in_instance("xml", "f.xml"),
+            Err(ProviderError::UnsupportedFormat(_))
+        ));
     }
 
     #[test]

@@ -12,15 +12,18 @@
 
 use crate::println_safe;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
-use gfs_compute_docker::DockerCompute;
 use gfs_db_providers::postgresql::MANAGEMENT_SEARCH_PATH_PIN;
+use gfs_domain::adapters::gfs_repository::GfsRepository;
 use gfs_domain::model::config::GfsConfig;
-use gfs_domain::ports::compute::{Compute, InstanceId};
+use gfs_domain::ports::compute::InstanceId;
+use gfs_domain::ports::repository::Repository;
 use serde_json::json;
 
 use crate::cli_utils::get_repo_dir;
+use crate::commands::compute_support::compute_for_repo;
 use crate::output::{bold, cyan, dimmed, green, red, yellow};
 
 /// Run one SQL statement inside the clone's container and return raw stdout.
@@ -48,7 +51,12 @@ pub(crate) async fn run_sql(repo_path: &Path, sql: &str) -> Result<String> {
         .as_ref()
         .context("no runtime configured for this repository")?;
 
-    let compute = DockerCompute::new().map_err(|e| anyhow::anyhow!("{e}"))?;
+    // The repository's own runtime. A hardcoded Docker client fails on a
+    // Kubernetes clone, and `materialize_clone` reads any failure here as
+    // "not a clone", so an export of a lazy clone came out with whole tables
+    // empty and no error.
+    let repository: Arc<dyn Repository> = Arc::new(GfsRepository::new());
+    let compute = compute_for_repo(&repository, repo_path).await?;
     let id = InstanceId(runtime.container_name.clone());
 
     let cmd = source_sql_command(sql);

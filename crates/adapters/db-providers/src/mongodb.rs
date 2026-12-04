@@ -4,8 +4,8 @@ use std::sync::Arc;
 use gfs_domain::ports::compute::{ComputeDefinition, EnvVar, InstanceProfile, PortMapping};
 use gfs_domain::ports::database_provider::{
     ConnectionParams, ContainerProvider, DataFormat, DatabaseProvider, DatabaseProviderArg,
-    DatabaseProviderRegistry, ExportSpec, ImportSpec, ProviderError, Result, SIGTERM,
-    SchemaExtractionSpec, StdinCommand, SupportedFeature,
+    DatabaseProviderRegistry, ExportSpec, ImportSpec, InInstanceExport, InInstanceImport,
+    ProviderError, Result, SIGTERM, SchemaExtractionSpec, StdinCommand, SupportedFeature,
 };
 use gfs_domain::utils::shell::shell_single_quote;
 
@@ -42,6 +42,10 @@ printf '%s' "$MONGO_INITDB_ROOT_PASSWORD" | sed "s/'/''/g; 1s/^/password: '/; \$
 
 const SIDECAR_CREDENTIALS: &str = "--username=\"$MONGO_INITDB_ROOT_USERNAME\" \
      --config=\"$config\" --authenticationDatabase=admin";
+
+/// The database tools inside the database's own container, over loopback, with
+/// the sidecar's credentials taken from that container's environment.
+const IN_INSTANCE_TOOL_SERVER: &str = "--host=127.0.0.1 --port=27017";
 
 const IN_INSTANCE_MONGOSH: &str =
     "HOME=\"/tmp/gfs-mongosh-$(id -u)\" mongosh --quiet --host 127.0.0.1 --port 27017";
@@ -417,6 +421,44 @@ impl ContainerProvider for MongodbProvider {
         })
     }
 
+    fn import_in_instance(
+        &self,
+        format: &str,
+        input_filename: &str,
+    ) -> std::result::Result<Option<InInstanceImport>, ProviderError> {
+        Self::require_archive_format(format)?;
+        let gzip = if input_filename.ends_with(".gz") {
+            " --gzip"
+        } else {
+            ""
+        };
+        // `--archive` with no file reads the archive from standard input.
+        Ok(Some(InInstanceImport {
+            command: format!(
+                "{SIDECAR_PASSWORD_FILE}mongorestore {IN_INSTANCE_TOOL_SERVER} {SIDECAR_CREDENTIALS} \
+                 --archive{gzip} --nsExclude='admin.*' --nsExclude='config.*' --nsExclude='local.*'"
+            ),
+        }))
+    }
+
+    fn export_in_instance(
+        &self,
+        format: &str,
+    ) -> std::result::Result<Option<InInstanceExport>, ProviderError> {
+        Self::require_archive_format(format)?;
+        // The sidecar's scope, read from the container's own environment:
+        // the whole server for the admin database, else that database.
+        // `--archive` with no file writes the archive to standard output.
+        Ok(Some(InInstanceExport {
+            command: format!(
+                "{SIDECAR_PASSWORD_FILE}if [ \"${{{ENV_DB}:-{DEFAULT_DB}}}\" = {DEFAULT_DB} ]; then set --; \
+                 else set -- --db=\"${ENV_DB}\"; fi\n\
+                 mongodump {IN_INSTANCE_TOOL_SERVER} {SIDECAR_CREDENTIALS} --archive --gzip \"$@\""
+            ),
+            output_filename: DUMP_FILENAME.into(),
+        }))
+    }
+
     fn schema_extraction_spec(
         &self,
         _params: &ConnectionParams,
@@ -442,6 +484,87 @@ pub fn register(registry: &impl DatabaseProviderRegistry) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Inside the database's container: loopback, the archive on stdin and
+    /// stdout, and the password through a config file, never the command line.
+    #[test]
+    fn in_instance_commands_use_loopback_and_the_standard_streams() {
+        let p = MongodbProvider::new();
+        let import = p
+            .import_in_instance("archive", "dump.archive.gz")
+            .unwrap()
+            .unwrap();
+        assert!(
+            import
+                .command
+                .contains("mongorestore --host=127.0.0.1 --port=27017"),
+            "{}",
+            import.command
+        );
+        assert!(
+            import.command.contains(" --archive --gzip "),
+            "{}",
+            import.command
+        );
+        assert!(!import.command.contains("/data/"), "{}", import.command);
+        assert!(!import.command.contains("--password"), "{}", import.command);
+        let plain = p
+            .import_in_instance("archive", "dump.archive")
+            .unwrap()
+            .unwrap();
+        assert!(!plain.command.contains("--gzip"), "{}", plain.command);
+
+        let export = p.export_in_instance("archive").unwrap().unwrap();
+        assert!(
+            export
+                .command
+                .contains("mongodump --host=127.0.0.1 --port=27017"),
+            "{}",
+            export.command
+        );
+        assert!(
+            export.command.contains("--archive --gzip"),
+            "{}",
+            export.command
+        );
+        let dump = export.command.lines().last().unwrap();
+        assert!(!dump.contains('>'), "writes stdout: {dump}");
+        assert_eq!(export.output_filename, DUMP_FILENAME);
+        assert!(p.import_in_instance("sql", "x.sql").is_err());
+        assert!(p.export_in_instance("sql").is_err());
+    }
+
+    /// The export's scope follows the container's database the way the
+    /// sidecar's follows the repository's: everything for admin.
+    #[cfg(unix)]
+    #[test]
+    fn the_in_instance_export_scope_follows_the_container_database() {
+        let command = MongodbProvider::new()
+            .export_in_instance("archive")
+            .unwrap()
+            .unwrap()
+            .command;
+        let scope_of = |database: Option<&str>| {
+            let script = command.replace("mongodump ", "printf '%s|' ");
+            let mut run = std::process::Command::new("sh");
+            run.arg("-c")
+                .arg(script)
+                .env("MONGO_INITDB_ROOT_PASSWORD", "pw");
+            match database {
+                Some(name) => run.env(ENV_DB, name),
+                None => run.env_remove(ENV_DB),
+            };
+            let output = run.output().unwrap();
+            String::from_utf8(output.stdout).unwrap()
+        };
+        assert!(!scope_of(None).contains("--db="), "{}", scope_of(None));
+        assert!(!scope_of(Some("admin")).contains("--db="));
+        assert!(
+            scope_of(Some("crm")).contains("--db=crm|"),
+            "{}",
+            scope_of(Some("crm"))
+        );
+    }
 
     fn params_with(user: &str, password: &str, database: &str) -> ConnectionParams {
         ConnectionParams {
