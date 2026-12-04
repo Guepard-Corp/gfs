@@ -15,7 +15,7 @@ use gfs_domain::ports::compute::{
 };
 use gfs_domain::ports::database_provider::{
     ConnectionParams, DatabaseProviderRegistry, InMemoryDatabaseProviderRegistry,
-    embedded_provider_name,
+    embedded_provider_name, run_with_stdin,
 };
 use gfs_domain::ports::repository::{LogOptions, Repository};
 use gfs_domain::repo_utils::repo_layout;
@@ -1755,7 +1755,7 @@ fn run_query_client(
     query: Option<&str>,
 ) -> Result<CallToolResult, McpError> {
     // If no query provided, return connection info for the client
-    if query.is_none() {
+    let Some(query) = query else {
         let connection_string = provider
             .connection_string(params)
             .map_err(|e| to_error_data(format!("failed to build connection string: {e}")))?;
@@ -1771,15 +1771,18 @@ fn run_query_client(
             "connection_info": info,
             "note": "No query provided. Use the connection info above to connect, or provide a query parameter to execute SQL."
         }));
-    }
+    };
 
     // Build the query command
     let mut cmd = provider
-        .query_client_command(params, query)
+        .query_client_command(params, Some(query))
         .map_err(|e| to_error_data(format!("failed to build query command: {e}")))?;
 
-    // Execute the command and capture output
-    let output = cmd.output().map_err(|e| {
+    // Execute the command with the SQL on its stdin and capture its output:
+    // this server's own stdout carries the MCP protocol.
+    cmd.stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let output = run_with_stdin(&mut cmd, query).map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
             let client_name = cmd.get_program().to_string_lossy();
             to_error_data(format!(
