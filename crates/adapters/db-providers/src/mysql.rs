@@ -75,6 +75,48 @@ impl DatabaseProvider for MysqlProvider {
         NAME
     }
 
+    /// Files the server rewrites on its own after a commit, found by committing,
+    /// switching branches, and comparing each workspace with its snapshot with
+    /// no user work done. User tables (`<database>/*.ibd`) and the data
+    /// dictionary (`mysql.ibd`, which holds table definitions, users, grants,
+    /// routines and views) are not here, so changes to them are still refused.
+    /// The snapshot preparation flushes dirty pages first, which is what keeps
+    /// those files equal to the commit when nobody wrote to them.
+    fn engine_owned_paths(&self) -> &'static [&'static str] {
+        &[
+            // Doublewrite buffer: a scratch copy of pages on their way to their
+            // tablespaces, only read during crash recovery. One pair per buffer
+            // pool instance at the default 16 KiB page size; a server configured
+            // with more instances has more files and is refused conservatively.
+            "#ib_16384_0.dblwr",
+            "#ib_16384_1.dblwr",
+            // Redo log, rewritten at every checkpoint and at shutdown. A change
+            // committed after the snapshot is also written to its table's .ibd,
+            // by the flush before the comparison or by the shutdown, where it
+            // is caught.
+            "#innodb_redo/",
+            // Temporary tablespaces, emptied or recreated at every start.
+            "#innodb_temp/",
+            "ibtmp1",
+            // Undo tablespaces: old row versions kept for rollback and
+            // consistent reads, purged in the background.
+            "undo_001",
+            "undo_002",
+            // System tablespace: transaction-system header, rollback segments
+            // and the change buffer, all rewritten by the server. The provider
+            // starts the server with innodb_file_per_table, so user tables live
+            // in their own .ibd files unless created with TABLESPACE
+            // innodb_system, which this check does not see.
+            "ibdata1",
+            // List of cached page numbers dumped at shutdown to warm the buffer
+            // pool on the next start; no data.
+            "ib_buffer_pool",
+            // Symlink to the server's socket, recreated by the official image's
+            // entrypoint at every start; no data.
+            "mysql.sock",
+        ]
+    }
+
     fn connection_string(
         &self,
         params: &ConnectionParams,
@@ -394,8 +436,27 @@ impl ContainerProvider for MysqlProvider {
         SIGTERM
     }
 
+    /// Writes everything InnoDB holds in memory into its files before the
+    /// snapshot, so they match what the server holds afterwards: without it
+    /// the server writes them after the commit and the next checkout reports
+    /// the tables changed. Waits until no page is dirty and the last checkpoint
+    /// has reached the end of the redo log: a checkpoint also saves AUTO_INCREMENT
+    /// counters into the data dictionary (`mysql.ibd`), which dirties a page
+    /// again. Flushes as hard as it can for at most 50 checks 0.1 s apart (about
+    /// five seconds, more when the server is slow to answer them), then puts the
+    /// two flushing targets back; writes are never blocked, and a writer that
+    /// keeps dirtying pages is captured by the freeze that follows, which crash
+    /// recovery replays from the redo log. Lowering the target lowers
+    /// `innodb_max_dirty_pages_pct_lwm` with it, hence both are restored.
     fn prepare_for_snapshot(&self, _params: &ConnectionParams) -> Result<Vec<String>> {
-        Ok(vec![])
+        Ok(vec![r#"s() { MYSQL_PWD="$MYSQL_ROOT_PASSWORD" mysql -h 127.0.0.1 -u root -N -r -e "$1"; }
+settled() { s "SHOW ENGINE INNODB STATUS" | awk '/^Log sequence number/ { lsn = $4 } /^Last checkpoint at/ { checkpoint = $4 } /^Modified db pages/ && $4 != 0 { dirty = 1 } END { exit !(lsn != "" && lsn == checkpoint && !dirty) }'; }
+set -- $(s "SELECT @@GLOBAL.innodb_max_dirty_pages_pct, @@GLOBAL.innodb_max_dirty_pages_pct_lwm") && [ $# -eq 2 ] || exit 1
+s "SET GLOBAL innodb_max_dirty_pages_pct = 0" || exit 1
+i=0
+until settled || [ $i -ge 50 ]; do sleep 0.1; i=$((i + 1)); done
+s "SET GLOBAL innodb_max_dirty_pages_pct = $1, innodb_max_dirty_pages_pct_lwm = $2""#
+            .to_string()])
     }
 
     fn data_dir_owner(&self) -> Option<&'static str> {
@@ -673,6 +734,66 @@ mod tests {
     fn default_signal_is_sigterm() {
         let provider = MysqlProvider::new();
         assert_eq!(provider.default_signal(), SIGTERM);
+    }
+
+    #[test]
+    fn prepare_for_snapshot_waits_for_a_settled_engine_for_at_most_fifty_checks() {
+        let commands = MysqlProvider::new()
+            .prepare_for_snapshot(&ConnectionParams::default())
+            .unwrap();
+        assert_eq!(commands.len(), 1);
+        let script = &commands[0];
+        assert!(script.contains("SET GLOBAL innodb_max_dirty_pages_pct = 0"));
+        assert!(script.contains("Modified db pages") && script.contains("Last checkpoint at"));
+        assert!(script.contains("until settled || [ $i -ge 50 ]; do sleep 0.1;"));
+        assert!(script.contains(
+            "SET GLOBAL innodb_max_dirty_pages_pct = $1, innodb_max_dirty_pages_pct_lwm = $2"
+        ));
+    }
+
+    /// The dirty check ignores InnoDB's own files, and nothing else: a user
+    /// table, the data dictionary or a new file is still uncommitted work.
+    #[test]
+    fn only_innodb_files_are_ignored_by_the_dirty_check() {
+        use gfs_domain::repo_utils::repo_layout::{collect_file_entries, workspace_changes};
+
+        let workspace = tempfile::tempdir().unwrap();
+        let files = [
+            "#ib_16384_0.dblwr",
+            "#ib_16384_1.dblwr",
+            "#innodb_redo/#ib_redo9",
+            "#innodb_temp/temp_1.ibt",
+            "ibtmp1",
+            "undo_001",
+            "undo_002",
+            "ibdata1",
+            "ib_buffer_pool",
+            "mysql.sock",
+            "mysql.ibd",
+            "shop/t.ibd",
+            "auto.cnf",
+        ];
+        for file in files {
+            let path = workspace.path().join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, "committed").unwrap();
+        }
+        let baseline = collect_file_entries(workspace.path(), "").unwrap();
+        for file in files {
+            std::fs::write(workspace.path().join(file), "rewritten after the commit").unwrap();
+        }
+        std::fs::write(workspace.path().join("shop/new.ibd"), "new table").unwrap();
+
+        let changed = workspace_changes(
+            workspace.path(),
+            &baseline,
+            MysqlProvider::new().engine_owned_paths(),
+        )
+        .unwrap();
+        assert_eq!(
+            changed,
+            ["auto.cnf", "mysql.ibd", "shop/new.ibd", "shop/t.ibd"]
+        );
     }
 
     #[test]
