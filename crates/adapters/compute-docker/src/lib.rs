@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 use async_trait::async_trait;
 use futures_util::{StreamExt, TryStreamExt};
 use gfs_domain::ports::compute::{
-    Compute, ComputeCapabilities, ComputeDefinition, ComputeError, ExecOutput,
+    Compute, ComputeCapabilities, ComputeDefinition, ComputeError, ComputeResources, ExecOutput,
     InstanceConnectionInfo, InstanceId, InstanceState, InstanceStatus, LogEntry, LogStream,
     LogsOptions, Result, RuntimeDescriptor, StartOptions,
 };
@@ -124,6 +124,20 @@ fn resolve_host_bind_path(path: &Path) -> Result<std::path::PathBuf> {
     };
 
     Ok(absolute.canonicalize().unwrap_or(absolute))
+}
+
+/// Container memory limit in bytes for a definition's declared resources, or
+/// `None` when it declares none. Mirrors the k8s adapter's
+/// `resource_requirements_for`: memory is a hard limit (the container cannot
+/// exceed it, so an OOM stays contained), while CPU is left unbounded -- Docker
+/// has no request/floor concept and k8s leaves CPU burstable. A zero in either
+/// dimension is "no declaration", not a 0-byte limit.
+fn memory_limit_bytes(resources: Option<ComputeResources>) -> Option<i64> {
+    let declared = resources?;
+    if declared.cpu_millicores == 0 || declared.memory_mb == 0 {
+        return None;
+    }
+    Some(i64::from(declared.memory_mb) * 1024 * 1024)
 }
 
 /// Host alias every container gets, mapped to the Docker host.
@@ -900,6 +914,10 @@ impl Compute for DockerCompute {
             binds: if binds.is_empty() { None } else { Some(binds) },
             port_bindings: Some(port_bindings),
             extra_hosts: Some(vec![HOST_ALIAS.to_string()]),
+            memory: memory_limit_bytes(definition.resources),
+            // No swap, as under a Kubernetes limit. Left unset, Docker lets the
+            // container swap as much again, so the limit would not bind.
+            memory_swap: memory_limit_bytes(definition.resources),
             ..Default::default()
         };
 
@@ -2624,6 +2642,46 @@ mod management_password_file_tests {
         assert_eq!(
             DockerCompute::format_read_only_bind_spec(true, "/host/pg", "/run/guepard/pg"),
             "/host/pg:/run/guepard/pg:ro,Z,U"
+        );
+    }
+}
+
+#[cfg(test)]
+mod memory_limit_tests {
+    use super::memory_limit_bytes;
+    use gfs_domain::ports::compute::ComputeResources;
+
+    #[test]
+    fn declared_resources_become_a_byte_limit() {
+        assert_eq!(
+            memory_limit_bytes(Some(ComputeResources {
+                cpu_millicores: 500,
+                memory_mb: 1024
+            })),
+            Some(1024 * 1024 * 1024)
+        );
+    }
+
+    #[test]
+    fn no_declaration_is_no_limit() {
+        assert_eq!(memory_limit_bytes(None), None);
+    }
+
+    #[test]
+    fn a_zero_dimension_is_no_declaration() {
+        assert_eq!(
+            memory_limit_bytes(Some(ComputeResources {
+                cpu_millicores: 0,
+                memory_mb: 1024
+            })),
+            None
+        );
+        assert_eq!(
+            memory_limit_bytes(Some(ComputeResources {
+                cpu_millicores: 500,
+                memory_mb: 0
+            })),
+            None
         );
     }
 }

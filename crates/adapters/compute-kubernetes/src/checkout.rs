@@ -341,6 +341,7 @@ fn checkout_definition(
     // the pod from the provider default would drop the limits exactly the way
     // it used to drop the tuning parameters.
     def.resources = cfg.compute_resources();
+    container.fit_to_resources(&mut def);
     // Same reasoning for the discovery labels. `gfs.role` and `gfs.remote` are
     // known only to whoever created the repository, so unlike the provider and
     // version they cannot be recomputed here -- the repository's record is the

@@ -33,6 +33,15 @@ pub enum InitRepoError {
     #[error("database_version is required when database_provider is set")]
     DatabaseVersionRequired,
 
+    #[error(
+        "{provider} needs at least {minimum} MiB of memory to run under a memory limit; {declared} MiB was declared"
+    )]
+    BelowMinimumMemory {
+        provider: String,
+        declared: u32,
+        minimum: u32,
+    },
+
     #[error("'{version}' is not a supported {provider} version. Supported: {supported}")]
     UnsupportedDatabaseVersion {
         provider: String,
@@ -288,6 +297,17 @@ impl<R: DatabaseProviderRegistry> InitRepositoryUseCase<R> {
                     });
                 }
             }
+
+            let minimum = resolved.container().and_then(|c| c.minimum_memory_mb());
+            if let (Some(declared), Some(minimum)) = (provision.resources, minimum)
+                && declared.memory_mb < minimum
+            {
+                return Err(InitRepoError::BelowMinimumMemory {
+                    provider: resolved.name().to_string(),
+                    declared: declared.memory_mb,
+                    minimum,
+                });
+            }
         }
 
         self.repository.init(&path, mount_point).await?;
@@ -465,6 +485,7 @@ impl<R: DatabaseProviderRegistry> InitRepositoryUseCase<R> {
         gfs_labels.extend(provision.labels);
         definition.labels = gfs_labels;
         definition.resources = provision.resources;
+        container.fit_to_resources(&mut definition);
 
         // Record the spec with the repository before the container is built.
         // A declaration applied only at first provision is not a guarantee:
@@ -595,7 +616,8 @@ mod tests {
     use crate::adapters::gfs_repository::GfsRepository;
     use crate::model::config::{EnvironmentConfig, RuntimeConfig};
     use crate::ports::compute::{
-        Compute, ComputeDefinition, InstanceId, InstanceState, InstanceStatus, StartOptions,
+        Compute, ComputeDefinition, ComputeResources, InstanceId, InstanceState, InstanceStatus,
+        StartOptions,
     };
     use crate::ports::database_provider::{
         ConnectionParams, ContainerProvider, DatabaseProvider, DatabaseProviderArg,
@@ -985,6 +1007,9 @@ mod tests {
         fn prepare_for_snapshot(&self, _: &ConnectionParams) -> RegistryResult<Vec<String>> {
             Ok(vec![])
         }
+        fn minimum_memory_mb(&self) -> Option<u32> {
+            Some(1024)
+        }
     }
 
     struct MockRegistry;
@@ -1250,6 +1275,48 @@ mod tests {
             matches!(err, InitRepoError::Compute(_)),
             "expected a compute error, got: {err}"
         );
+    }
+
+    #[tokio::test]
+    async fn a_declaration_below_the_engine_minimum_is_refused() {
+        let repository = Arc::new(MockRepository::default());
+        let usecase = InitRepositoryUseCase::new(repository, None, Arc::new(MockRegistry));
+        let dir = tempfile::tempdir().unwrap();
+        let declare = |mb| ProvisionSpec {
+            resources: Some(ComputeResources::try_new(250, mb).unwrap()),
+            ..Default::default()
+        };
+        let run = |spec| {
+            usecase.run(
+                dir.path().to_path_buf(),
+                None,
+                Some("postgres".into()),
+                Some("17".into()),
+                None,
+                DatabaseCredentials::default(),
+                None,
+                None,
+                spec,
+            )
+        };
+
+        let err = run(declare(512))
+            .await
+            .expect_err("512 MiB is below the floor");
+        assert!(
+            matches!(
+                err,
+                InitRepoError::BelowMinimumMemory {
+                    declared: 512,
+                    minimum: 1024,
+                    ..
+                }
+            ),
+            "got: {err}"
+        );
+        // At the floor the check passes; this mock has no compute, so init stops there.
+        let err = run(declare(1024)).await.expect_err("no compute");
+        assert!(matches!(err, InitRepoError::Compute(_)), "got: {err}");
     }
 
     #[tokio::test]
