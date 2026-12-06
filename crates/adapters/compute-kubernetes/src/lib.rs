@@ -1333,6 +1333,8 @@ impl KubernetesCompute {
                         // Lazy-clone dblink/pg_dump reach external hosts; k3s CoreDNS
                         // is often broken on agents — use the node's resolver.
                         dns_policy: Some("Default".to_string()),
+                        automount_service_account_token: Some(false),
+                        enable_service_links: Some(false),
                         // Run as root so the postgres entrypoint can chown its data dir on
                         // a freshly-provisioned (root-owned) PVC, then drop to the postgres
                         // user itself. The image bakes in USER postgres (uid 100), which
@@ -3770,6 +3772,14 @@ mod tests {
             .template
             .spec
             .unwrap()
+    }
+
+    #[test]
+    fn a_database_pod_mounts_no_api_token_and_receives_no_service_links() {
+        let pod = provider_pod(definition_with_resources(None));
+
+        assert_eq!(pod.automount_service_account_token, Some(false));
+        assert_eq!(pod.enable_service_links, Some(false));
     }
 
     fn mirrored(mut definition: ComputeDefinition) -> ComputeDefinition {
