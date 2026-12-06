@@ -28,6 +28,59 @@ pub enum RegistryError {
     Internal(String),
 }
 
+/// A database role's own login, for running a query as that role.
+#[derive(Clone, Copy)]
+pub struct RoleLogin<'a> {
+    pub username: &'a str,
+    pub password: &'a str,
+}
+
+impl<'a> RoleLogin<'a> {
+    /// The username, trimmed; an empty one is refused.
+    pub fn validated_username(&self) -> std::result::Result<&'a str, ProviderError> {
+        let username = self.username.trim();
+        if username.is_empty() {
+            return Err(ProviderError::InvalidParams(
+                "a query run as a role needs a role name".into(),
+            ));
+        }
+        Ok(username)
+    }
+
+    /// The validated username, single-quoted for a `sh -c` command line. The
+    /// password never goes on a command line: see [`Self::stdin_with`].
+    pub fn shell_quoted_username(&self) -> std::result::Result<String, ProviderError> {
+        Ok(crate::utils::shell::shell_single_quote(
+            self.validated_username()?,
+        ))
+    }
+
+    /// The stdin of a role-scoped query command: the password on the first
+    /// line, which the command reads into its client's password variable,
+    /// then `sql` for the client to read. A password the first line cannot
+    /// carry (a line break, or a NUL no shell variable can hold) is refused.
+    pub fn stdin_with(&self, sql: &str) -> std::result::Result<String, ProviderError> {
+        if self.password.contains(['\n', '\r', '\0']) {
+            return Err(ProviderError::InvalidParams(
+                "a role's password cannot contain a line break or a NUL".into(),
+            ));
+        }
+        if sql.trim().is_empty() {
+            return Err(ProviderError::InvalidParams("empty SQL".into()));
+        }
+        Ok(format!("{}\n{sql}", self.password))
+    }
+}
+
+impl std::fmt::Debug for RoleLogin<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RoleLogin")
+            .field("username", &self.username)
+            .field("password", &"<redacted>")
+            .finish()
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum ProviderError {
     #[error("missing required env var for connection string: '{0}'")]
@@ -709,6 +762,30 @@ pub trait ContainerProvider: Send + Sync {
         Err(ProviderError::UnsupportedFormat("query_in_instance".into()))
     }
 
+    /// Like [`Self::query_in_instance_stdin_command`], but logged in as `login`
+    /// rather than the instance's administrative user: a host that hands
+    /// people a least-privilege role runs their SQL as that role, so what it
+    /// creates belongs to them and it cannot use administrative privileges.
+    /// It authenticates the way a client session does, with the role's own
+    /// username and password, so it does not depend on how the instance's
+    /// host-based auth treats local connections. The password and the SQL
+    /// reach the command on stdin ([`RoleLogin::stdin_with`]), never in its
+    /// arguments.
+    ///
+    /// The default refuses. A provider must never satisfy this by running as
+    /// its administrative user, which is the thing the caller is avoiding.
+    fn query_in_instance_stdin_command_as(
+        &self,
+        sql: &str,
+        database: Option<&str>,
+        login: &RoleLogin<'_>,
+    ) -> std::result::Result<StdinCommand, ProviderError> {
+        let _ = (sql, database, login);
+        Err(ProviderError::UnsupportedFormat(
+            "query_in_instance as a role".into(),
+        ))
+    }
+
     /// Compute definition used for provisioning (image, env, ports, data dir, etc.).
     fn definition(&self) -> ComputeDefinition;
 
@@ -1116,6 +1193,80 @@ mod tests {
         assert_eq!(params.get_env("USER"), Some("alice"));
         assert_eq!(params.get_env("PASSWORD"), Some("secret"));
         assert_eq!(params.get_env("MISSING"), None);
+    }
+
+    #[test]
+    fn a_provider_that_cannot_run_as_a_role_refuses_instead_of_using_its_admin() {
+        let provider = TestProvider {
+            name: "test".into(),
+        };
+        let login = RoleLogin {
+            username: "owner",
+            password: "s3cret",
+        };
+        let error = provider
+            .query_in_instance_stdin_command_as("select 1", None, &login)
+            .expect_err("the default refuses");
+        assert!(
+            matches!(error, ProviderError::UnsupportedFormat(_)),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_role_login_refuses_an_empty_username_and_keeps_its_password_out_of_debug() {
+        let empty = RoleLogin {
+            username: "  ",
+            password: "s3cret",
+        };
+        assert!(matches!(
+            empty.validated_username(),
+            Err(ProviderError::InvalidParams(_))
+        ));
+        let login = RoleLogin {
+            username: " owner ",
+            password: "s3cret",
+        };
+        assert_eq!(login.validated_username().unwrap(), "owner");
+        assert!(!format!("{login:?}").contains("s3cret"));
+    }
+
+    #[test]
+    fn a_role_login_puts_its_password_on_the_first_stdin_line_and_quotes_only_the_username() {
+        let login = RoleLogin {
+            username: "o'wner",
+            password: "pa'ss word",
+        };
+        assert_eq!(
+            login.stdin_with("select 1;\nselect 2;").unwrap(),
+            "pa'ss word\nselect 1;\nselect 2;"
+        );
+        assert_eq!(login.shell_quoted_username().unwrap(), r#"'o'\''wner'"#);
+    }
+
+    #[test]
+    fn a_role_login_refuses_a_password_its_first_stdin_line_cannot_carry() {
+        for password in ["two\nlines", "carriage\rreturn", "nul\0byte"] {
+            let login = RoleLogin {
+                username: "owner",
+                password,
+            };
+            assert!(
+                matches!(
+                    login.stdin_with("select 1"),
+                    Err(ProviderError::InvalidParams(_))
+                ),
+                "{password:?}"
+            );
+        }
+        let login = RoleLogin {
+            username: "owner",
+            password: "s3cret",
+        };
+        assert!(matches!(
+            login.stdin_with("  "),
+            Err(ProviderError::InvalidParams(_))
+        ));
     }
 
     #[test]
