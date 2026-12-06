@@ -446,6 +446,20 @@ fn task_container_exit_code(pod: &Pod) -> Option<i32> {
         })
 }
 
+/// `command` reading exactly `len` bytes of stdin, and all of them.
+///
+/// `head -c` ends the input after the file, whether or not the exec protocol
+/// can close stdin. The trailing `cat` drains what the command left unread
+/// when it stops early, an import failing on its first statement: otherwise
+/// nothing reads the rest, the upload blocks for good, and the exec never
+/// returns. Measured on k3s: a 40 MB import that failed at once hung until
+/// the client's 295 s write timeout, and without that timeout indefinitely.
+/// The command's own exit code is kept, and it runs in a subshell so an
+/// `exit` of its own cannot skip the drain.
+fn stdin_bounded_command(command: &str, len: u64) -> String {
+    format!("head -c {len} | {{\n(\n{command}\n)\nrc=$?\ncat >/dev/null\nexit $rc\n}}")
+}
+
 /// Map a kube exec status-channel result to the command's real exit code.
 ///
 /// kube reports a non-zero exit as `status = "Failure"` with an `ExitCode` cause
@@ -2063,6 +2077,82 @@ impl KubernetesCompute {
     }
 }
 
+impl KubernetesCompute {
+    /// Run `command` under `/bin/sh -c` in the instance's `db` container, with
+    /// stdout and stderr attached, and stdin too when `stdin` is set.
+    ///
+    /// `bulk` is for moving a file through the exec. It widens the stream
+    /// buffers from their 1 KiB default, and uses a client without the default
+    /// 295 s write timeout, which stays armed on the upgraded connection: an
+    /// upload waits whenever the command stops reading (a long statement in the
+    /// middle of a file), and a wait past 295 s failed with "broken pipe" (seen
+    /// on k3s while the upload was blocked). A command that is merely silent is
+    /// not affected: a 320 s pg_sleep import passed with the default client too.
+    async fn attach_db_shell(
+        &self,
+        instance: &str,
+        command: &str,
+        stdin: bool,
+        bulk: bool,
+    ) -> Result<kube::api::AttachedProcess> {
+        let pod = self.wait_ready_pod_name(instance).await?;
+        let mut ap = AttachParams::default()
+            .container("db")
+            .stderr(true)
+            .stdout(true)
+            .stdin(stdin)
+            .tty(false);
+        let pods = if bulk {
+            const BULK_BUF: usize = 1 << 20;
+            ap = ap
+                .max_stdin_buf_size(BULK_BUF)
+                .max_stdout_buf_size(BULK_BUF)
+                .max_stderr_buf_size(BULK_BUF);
+            let mut config = kube::Config::infer()
+                .await
+                .map_err(|e| ComputeError::NotAvailable(format!("kubernetes config: {e}")))?;
+            config.read_timeout = None;
+            config.write_timeout = None;
+            let client = Client::try_from(config).map_err(|e| {
+                ComputeError::NotAvailable(format!("kubernetes client unavailable: {e}"))
+            })?;
+            Api::<Pod>::namespaced(client, &self.namespace)
+        } else {
+            self.api_pods()
+        };
+        // The kubelet stream can still reject the WebSocket upgrade (400) for a
+        // moment after the pod reports Ready; retry transient upgrade failures.
+        let mut attempt = 0;
+        loop {
+            match pods
+                .exec(
+                    &pod,
+                    vec!["/bin/sh".to_string(), "-c".to_string(), command.to_string()],
+                    &ap,
+                )
+                .await
+            {
+                Ok(a) => return Ok(a),
+                Err(e) if attempt < 5 => {
+                    attempt += 1;
+                    // Exponential backoff (200ms, 400ms, 800ms, …) instead of a
+                    // flat 2s. The upgrade rejection right after a pod reports
+                    // Ready is almost always transient and clears in well under
+                    // a second, so a short first retry avoids adding a fixed ~2s
+                    // tail to the common case while still backing off if the
+                    // failure genuinely persists.
+                    let backoff = std::time::Duration::from_millis(200u64 << (attempt - 1));
+                    tokio::time::sleep(backoff).await;
+                    tracing::debug!("k8s exec upgrade retry {attempt}/5 in {backoff:?}: {e}");
+                }
+                Err(e) => {
+                    return Err(ComputeError::Internal(format!("k8s exec failed: {e}")));
+                }
+            }
+        }
+    }
+}
+
 #[async_trait]
 impl Compute for KubernetesCompute {
     async fn instances_for_repo(&self, repo: &Path) -> Result<Vec<InstanceId>> {
@@ -2361,6 +2451,99 @@ impl Compute for KubernetesCompute {
         self.exec_impl(id, command, Some(stdin)).await
     }
 
+    fn supports_exec_streaming(&self) -> bool {
+        true
+    }
+
+    async fn exec_streaming(
+        &self,
+        id: &InstanceId,
+        command: &str,
+        stdin_from: Option<&Path>,
+        stdout_to: Option<&Path>,
+    ) -> Result<ExecOutput> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (command, input) = match stdin_from {
+            Some(path) => {
+                let file = tokio::fs::File::open(path)
+                    .await
+                    .map_err(ComputeError::Io)?;
+                let len = file.metadata().await.map_err(ComputeError::Io)?.len();
+                (stdin_bounded_command(command, len), Some(file))
+            }
+            None => (command.to_string(), None),
+        };
+        let mut attached = self
+            .attach_db_shell(&id.0, &command, input.is_some(), true)
+            .await?;
+        let status = attached.take_status();
+        let stdin = attached.stdin();
+        let stdout = attached.stdout();
+        let stderr = attached.stderr();
+
+        // All three at once: a command that fills its stderr while its stdin is
+        // still being written must not stall either side.
+        // The writer is handed back, not dropped: on an exec protocol that
+        // cannot close stdin alone, dropping it closes the whole connection
+        // and loses the command's output and exit status. `head -c` ends the
+        // input instead.
+        let feed = async {
+            let mut kept = None;
+            if let (Some(mut file), Some(mut writer)) = (input, stdin) {
+                tokio::io::copy(&mut file, &mut writer).await?;
+                writer.flush().await?;
+                kept = Some(writer);
+            }
+            Ok::<_, std::io::Error>(kept)
+        };
+        let drain_stdout = async {
+            let Some(mut reader) = stdout else {
+                return Ok(String::new());
+            };
+            match stdout_to {
+                Some(dest) => {
+                    let mut file = tokio::fs::File::create(dest).await?;
+                    tokio::io::copy(&mut reader, &mut file).await?;
+                    file.flush().await?;
+                    Ok(String::new())
+                }
+                None => {
+                    let mut buf = Vec::new();
+                    reader.read_to_end(&mut buf).await?;
+                    Ok::<_, std::io::Error>(String::from_utf8_lossy(&buf).into_owned())
+                }
+            }
+        };
+        let drain_stderr = async {
+            let mut buf = Vec::new();
+            if let Some(mut reader) = stderr {
+                reader.read_to_end(&mut buf).await?;
+            }
+            Ok::<_, std::io::Error>(String::from_utf8_lossy(&buf).into_owned())
+        };
+        let (fed, stdout, stderr) = tokio::join!(feed, drain_stdout, drain_stderr);
+        let exit_code = match status {
+            Some(fut) => exit_code_from_exec_status(fut.await),
+            None => 1,
+        };
+        let fed = fed.map(drop);
+        let stdout = stdout.map_err(ComputeError::Io)?;
+        let stderr = stderr.map_err(ComputeError::Io)?;
+        // The command can stop reading early (an error on its first statement);
+        // the broken pipe is not the failure, the command's exit code is.
+        if let Err(e) = fed
+            && exit_code == 0
+        {
+            return Err(ComputeError::Io(e));
+        }
+        Ok(ExecOutput {
+            exit_code,
+            stdout,
+            stderr,
+        })
+    }
+
     async fn describe_runtime(&self) -> Result<RuntimeDescriptor> {
         Ok(RuntimeDescriptor {
             provider: "kubernetes".to_string(),
@@ -2476,46 +2659,9 @@ impl KubernetesCompute {
         command: &str,
         stdin: Option<&[u8]>,
     ) -> Result<ExecOutput> {
-        let pod = self.wait_ready_pod_name(&id.0).await?;
-        let pods = self.api_pods();
-        let ap = AttachParams::default()
-            .container("db")
-            .stderr(true)
-            .stdout(true)
-            .stdin(stdin.is_some())
-            .tty(false);
-        // The kubelet stream can still reject the WebSocket upgrade (400) for a
-        // moment after the pod reports Ready; retry transient upgrade failures.
-        let mut attached = {
-            let mut attempt = 0;
-            loop {
-                match pods
-                    .exec(
-                        &pod,
-                        vec!["/bin/sh".to_string(), "-c".to_string(), command.to_string()],
-                        &ap,
-                    )
-                    .await
-                {
-                    Ok(a) => break a,
-                    Err(e) if attempt < 5 => {
-                        attempt += 1;
-                        // Exponential backoff (200ms, 400ms, 800ms, …) instead of a
-                        // flat 2s. The upgrade rejection right after a pod reports
-                        // Ready is almost always transient and clears in well under
-                        // a second, so a short first retry avoids adding a fixed ~2s
-                        // tail to the common case while still backing off if the
-                        // failure genuinely persists.
-                        let backoff = std::time::Duration::from_millis(200u64 << (attempt - 1));
-                        tokio::time::sleep(backoff).await;
-                        tracing::debug!("k8s exec upgrade retry {attempt}/5 in {backoff:?}: {e}");
-                    }
-                    Err(e) => {
-                        return Err(ComputeError::Internal(format!("k8s exec failed: {e}")));
-                    }
-                }
-            }
-        };
+        let mut attached = self
+            .attach_db_shell(&id.0, command, stdin.is_some(), false)
+            .await?;
 
         // Take the status channel BEFORE draining stdout/stderr; the kubelet sends
         // the exec `Status` (carrying the real exit code) on the v4 error channel
@@ -2726,6 +2872,48 @@ fn _unused(_p: &Path) {}
 
 #[cfg(test)]
 mod tests {
+    /// Run the wrapped command in a real shell: it gets exactly `len` bytes,
+    /// keeps its exit code, and the rest of the input is read even when the
+    /// command quits early, so the writer never blocks.
+    #[test]
+    fn a_stdin_bounded_command_reads_all_its_input_and_keeps_its_exit_code() {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        let run = |inner: &str, input: &[u8], len: u64| {
+            let mut child = Command::new("/bin/sh")
+                .arg("-c")
+                .arg(super::stdin_bounded_command(inner, len))
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            // Larger than a pipe buffer. If nothing drained the input after the
+            // command quit, this write would fail with a broken pipe (here) or
+            // block (over a Kubernetes exec).
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(input)
+                .expect("all of the input must be read");
+            let out = child.wait_with_output().unwrap();
+            (
+                out.status.code(),
+                String::from_utf8_lossy(&out.stdout).trim().to_string(),
+            )
+        };
+        let big = vec![b'x'; 1 << 20];
+        assert_eq!(
+            run("wc -c", &big, 1 << 20),
+            (Some(0), (1 << 20).to_string())
+        );
+        assert_eq!(
+            run("head -c 1 >/dev/null; exit 3", &big, 1 << 20).0,
+            Some(3)
+        );
+        assert_eq!(run("cat", b"abcdef", 3), (Some(0), "abc".to_string()));
+    }
+
     use gfs_domain::ports::compute::ComputeResources;
 
     use super::*;

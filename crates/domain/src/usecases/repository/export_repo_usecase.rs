@@ -199,6 +199,40 @@ impl<R: DatabaseProviderRegistry> ExportRepoUseCase<R> {
 
         let instance_id = InstanceId(container_name);
 
+        // A runtime that cannot take a file back from a task container
+        // (Kubernetes) streams the dump out of the database's own container.
+        if self.compute.supports_exec_streaming()
+            && let Some(in_instance) = container
+                .export_in_instance(format)
+                .map_err(|e| ExportRepoError::UnsupportedFormat(e.to_string()))?
+        {
+            std::fs::create_dir_all(&output_dir)
+                .map_err(|e| ExportRepoError::Config(format!("cannot create output dir: {e}")))?;
+            let file_path = output_dir.join(&in_instance.output_filename);
+            let output = self
+                .compute
+                .exec_streaming(&instance_id, &in_instance.command, None, Some(&file_path))
+                .await;
+            let output = match output {
+                Ok(o) if o.exit_code == 0 => o,
+                failed => {
+                    // A dump cut short must not be left where a good one is expected.
+                    let _ = std::fs::remove_file(&file_path);
+                    let o = failed?;
+                    return Err(ExportRepoError::TaskFailed {
+                        exit_code: o.exit_code,
+                        stderr: o.stderr.trim_end().to_string(),
+                    });
+                }
+            };
+            return Ok(ExportOutput {
+                file_path,
+                format: format.to_string(),
+                stdout: String::new(),
+                stderr: output.stderr,
+            });
+        }
+
         // 3. Get internal connection info for the sidecar.
         let conn_info = self
             .compute
@@ -233,11 +267,17 @@ impl<R: DatabaseProviderRegistry> ExportRepoUseCase<R> {
             .run_task(&spec.definition, &spec.command, Some(&instance_id))
             .await?;
 
-        // 7. Check exit code.
+        // 7. Check exit code. A Kubernetes task returns its pod log as stdout,
+        // so stdout stands in when stderr is empty.
         if output.exit_code != 0 {
+            let said = if output.stderr.trim().is_empty() {
+                &output.stdout
+            } else {
+                &output.stderr
+            };
             return Err(ExportRepoError::TaskFailed {
                 exit_code: output.exit_code,
-                stderr: output.stderr,
+                stderr: said.trim_end().to_string(),
             });
         }
 
@@ -270,16 +310,52 @@ mod tests {
     };
     use crate::ports::database_provider::{
         ConnectionParams, ContainerProvider, DatabaseProvider, DatabaseProviderArg,
-        DatabaseProviderRegistry, ExportSpec, ProviderError, Result as RegistryResult, SIGTERM,
-        SupportedFeature,
+        DatabaseProviderRegistry, ExportSpec, InInstanceExport, ProviderError,
+        Result as RegistryResult, SIGTERM, SupportedFeature,
     };
 
+    #[derive(Default)]
     struct MockCompute {
         exit_code: i32,
+        /// Streams the way the Kubernetes runtime does.
+        streaming: bool,
+        /// What a streamed command writes to stdout.
+        stream_stdout: Vec<u8>,
+        stream_stderr: String,
+        /// Each streamed command, with the file it was given as stdin.
+        streamed: std::sync::Mutex<Vec<(String, Option<PathBuf>)>>,
+        ran_task: std::sync::atomic::AtomicBool,
     }
 
     #[async_trait]
     impl Compute for MockCompute {
+        fn supports_exec_streaming(&self) -> bool {
+            self.streaming
+        }
+        async fn exec_streaming(
+            &self,
+            _: &InstanceId,
+            command: &str,
+            stdin_from: Option<&Path>,
+            stdout_to: Option<&Path>,
+        ) -> crate::ports::compute::Result<crate::ports::compute::ExecOutput> {
+            self.streamed
+                .lock()
+                .unwrap()
+                .push((command.to_string(), stdin_from.map(Path::to_path_buf)));
+            let stdout = match stdout_to {
+                Some(dest) => {
+                    std::fs::write(dest, &self.stream_stdout).unwrap();
+                    String::new()
+                }
+                None => String::from_utf8_lossy(&self.stream_stdout).into_owned(),
+            };
+            Ok(crate::ports::compute::ExecOutput {
+                exit_code: self.exit_code,
+                stdout,
+                stderr: self.stream_stderr.clone(),
+            })
+        }
         async fn provision(
             &self,
             _: &ComputeDefinition,
@@ -396,9 +472,11 @@ mod tests {
             _: &str,
             _: Option<&InstanceId>,
         ) -> crate::ports::compute::Result<crate::ports::compute::ExecOutput> {
+            self.ran_task
+                .store(true, std::sync::atomic::Ordering::SeqCst);
             Ok(crate::ports::compute::ExecOutput {
                 exit_code: self.exit_code,
-                stdout: String::new(),
+                stdout: String::from_utf8_lossy(&self.stream_stdout).into_owned(),
                 stderr: String::new(),
             })
         }
@@ -463,6 +541,15 @@ mod tests {
         }
         fn prepare_for_snapshot(&self, _: &ConnectionParams) -> RegistryResult<Vec<String>> {
             Ok(vec![])
+        }
+        fn export_in_instance(
+            &self,
+            _: &str,
+        ) -> std::result::Result<Option<InInstanceExport>, ProviderError> {
+            Ok(Some(InInstanceExport {
+                command: "dump-to-stdout".into(),
+                output_filename: "export.sql".into(),
+            }))
         }
         fn export_spec(
             &self,
@@ -536,6 +623,92 @@ mod tests {
         config.save(dir).unwrap();
     }
 
+    fn repo_on_kubernetes(dir: &Path) {
+        let env = EnvironmentConfig {
+            database_provider: "postgres".into(),
+            database_version: "17".into(),
+            database_port: None,
+            display_name: None,
+        };
+        let runtime = RuntimeConfig {
+            runtime_provider: "kubernetes".into(),
+            runtime_version: "1".into(),
+            container_name: "container-1".into(),
+        };
+        create_repo_with_config(dir, &env, &runtime);
+    }
+
+    /// A streaming runtime's dump lands in the file byte for byte, binary
+    /// included, and no sidecar runs.
+    #[tokio::test]
+    async fn a_streaming_runtime_writes_the_dump_byte_for_byte() {
+        let dir = tempfile::tempdir().unwrap();
+        repo_on_kubernetes(dir.path());
+        let dump: Vec<u8> = b"PGDMP\x00\x01\xff\xfe binary".to_vec();
+        let compute = Arc::new(MockCompute {
+            streaming: true,
+            stream_stdout: dump.clone(),
+            ..Default::default()
+        });
+        let usecase = ExportRepoUseCase::new(compute.clone(), Arc::new(MockRegistry));
+        let out = dir.path().join("out");
+        let output = usecase
+            .run(dir.path(), Some(out.clone()), "sql")
+            .await
+            .unwrap_or_else(|e| panic!("streamed export failed: {e}"));
+        assert_eq!(output.file_path, out.join("export.sql"));
+        assert_eq!(std::fs::read(&output.file_path).unwrap(), dump);
+        assert_eq!(
+            *compute.streamed.lock().unwrap(),
+            vec![("dump-to-stdout".to_string(), None)]
+        );
+        assert!(!compute.ran_task.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    /// A dump that failed part way is not left where a good one is expected.
+    #[tokio::test]
+    async fn a_failed_streaming_export_leaves_no_file() {
+        let dir = tempfile::tempdir().unwrap();
+        repo_on_kubernetes(dir.path());
+        let compute = Arc::new(MockCompute {
+            exit_code: 1,
+            streaming: true,
+            stream_stdout: b"-- PostgreSQL database dump\nCREATE TABLE half".to_vec(),
+            stream_stderr: "pg_dump: error: connection lost".into(),
+            ..Default::default()
+        });
+        let usecase = ExportRepoUseCase::new(compute, Arc::new(MockRegistry));
+        let out = dir.path().join("out");
+        let message = match usecase.run(dir.path(), Some(out.clone()), "sql").await {
+            Err(e) => e.to_string(),
+            Ok(_) => panic!("exit 1 must fail the export"),
+        };
+        assert!(message.contains("connection lost"), "{message}");
+        assert!(
+            !out.join("export.sql").exists(),
+            "the partial dump must be removed"
+        );
+    }
+
+    /// A Kubernetes task's pod log arrives as stdout: a sidecar failure with
+    /// nothing on stderr still says why.
+    #[tokio::test]
+    async fn a_failed_sidecar_export_shows_the_reason_from_stdout() {
+        let dir = tempfile::tempdir().unwrap();
+        repo_on_kubernetes(dir.path());
+        let compute = Arc::new(MockCompute {
+            exit_code: 1,
+            stream_stdout: b"pg_dump: error: could not open output file".to_vec(),
+            ..Default::default()
+        });
+        let usecase = ExportRepoUseCase::new(compute, Arc::new(MockRegistry));
+        let message = match usecase.run(dir.path(), None, "sql").await {
+            Err(e) => e.to_string(),
+            Ok(_) => panic!("exit 1 must fail the export"),
+        };
+        assert!(message.contains("could not open output file"), "{message}");
+    }
+
     #[tokio::test]
     async fn export_success() {
         let dir = tempfile::tempdir().unwrap();
@@ -553,7 +726,10 @@ mod tests {
         create_repo_with_config(dir.path(), &env, &runtime);
 
         let usecase = ExportRepoUseCase::new(
-            Arc::new(MockCompute { exit_code: 0 }),
+            Arc::new(MockCompute {
+                exit_code: 0,
+                ..Default::default()
+            }),
             Arc::new(MockRegistry),
         );
         let output_dir = dir.path().join("export_out");
@@ -583,7 +759,10 @@ mod tests {
         create_repo_with_config(dir.path(), &env, &runtime);
 
         let usecase = ExportRepoUseCase::new(
-            Arc::new(MockCompute { exit_code: 1 }),
+            Arc::new(MockCompute {
+                exit_code: 1,
+                ..Default::default()
+            }),
             Arc::new(MockRegistry),
         );
         let output_dir = dir.path().join("export_out");
@@ -613,7 +792,10 @@ mod tests {
         config.save(dir.path()).unwrap();
 
         let usecase = ExportRepoUseCase::new(
-            Arc::new(MockCompute { exit_code: 0 }),
+            Arc::new(MockCompute {
+                exit_code: 0,
+                ..Default::default()
+            }),
             Arc::new(MockRegistry),
         );
         let result = usecase
@@ -649,7 +831,10 @@ mod tests {
         config.save(dir.path()).unwrap();
 
         let usecase = ExportRepoUseCase::new(
-            Arc::new(MockCompute { exit_code: 0 }),
+            Arc::new(MockCompute {
+                exit_code: 0,
+                ..Default::default()
+            }),
             Arc::new(MockRegistry),
         );
         let result = usecase
@@ -675,7 +860,10 @@ mod tests {
         create_repo_with_config(dir.path(), &env, &runtime);
 
         let usecase = ExportRepoUseCase::new(
-            Arc::new(MockCompute { exit_code: 0 }),
+            Arc::new(MockCompute {
+                exit_code: 0,
+                ..Default::default()
+            }),
             Arc::new(MockRegistry),
         );
         let result = usecase
@@ -701,7 +889,10 @@ mod tests {
         create_repo_with_config(dir.path(), &env, &runtime);
 
         let usecase = ExportRepoUseCase::new(
-            Arc::new(MockCompute { exit_code: 0 }),
+            Arc::new(MockCompute {
+                exit_code: 0,
+                ..Default::default()
+            }),
             Arc::new(MockRegistry),
         );
         let result = usecase
