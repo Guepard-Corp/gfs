@@ -15,7 +15,9 @@ use gfs_domain::ports::storage::{
     CloneOptions, MountStatus, Quota, Result, Snapshot, SnapshotId, SnapshotOptions, StorageError,
     StoragePort, VolumeId, VolumeStatus,
 };
-use k8s_openapi::api::core::v1::{PersistentVolumeClaim, PersistentVolumeClaimSpec};
+use k8s_openapi::api::core::v1::{
+    Node, PersistentVolume, PersistentVolumeClaim, PersistentVolumeClaimSpec,
+};
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 use kube::Client;
 use kube::api::{Api, DeleteParams, DynamicObject, ListParams, Patch, PatchParams};
@@ -133,6 +135,87 @@ fn refuse_quota_change(name: &str, current: u64, wanted: u64, used: Option<u64>)
              a PersistentVolumeClaim can only grow"
         )
     })
+}
+
+/// Annotation the scheduler writes on a claim once it has picked the node.
+const SELECTED_NODE: &str = "volume.kubernetes.io/selected-node";
+
+fn selected_node(pvc: &PersistentVolumeClaim) -> Option<String> {
+    pvc.metadata
+        .annotations
+        .as_ref()?
+        .get(SELECTED_NODE)
+        .filter(|n| !n.is_empty())
+        .cloned()
+}
+
+/// The `(label, value)` a PV's node affinity pins it to, when it names one value.
+fn pv_node_term(pv: &PersistentVolume) -> Option<(String, String)> {
+    let affinity = pv
+        .spec
+        .as_ref()?
+        .node_affinity
+        .as_ref()?
+        .required
+        .as_ref()?;
+    let expr = affinity
+        .node_selector_terms
+        .first()?
+        .match_expressions
+        .as_ref()?
+        .first()?;
+    match (expr.operator.as_str(), expr.values.as_deref()) {
+        ("In", Some([value])) => Some((expr.key.clone(), value.clone())),
+        _ => None,
+    }
+}
+
+/// The claim a snapshot restore creates.
+///
+/// With `node` set, the claim carries the scheduler's own selected-node
+/// annotation, so it is provisioned at once on that node. That matters for a
+/// volume grown after it was bound: its snapshot restores only at its own size
+/// (OpenEBS ZFS refuses any other: "clone volume size is not matching"), and a
+/// claim still waiting for a node is filtered against the node's free capacity,
+/// which a thin ZFS clone barely uses but a grown volume's size can exceed. A
+/// claim whose node is already chosen skips that filter.
+fn restore_pvc_manifest(
+    namespace: &str,
+    target: &str,
+    snapshot: &str,
+    size: String,
+    node: Option<&str>,
+) -> PersistentVolumeClaim {
+    PersistentVolumeClaim {
+        metadata: ObjectMeta {
+            name: Some(target.to_string()),
+            namespace: Some(namespace.to_string()),
+            labels: Some(BTreeMap::from([(
+                "app.kubernetes.io/name".to_string(),
+                "gfs".to_string(),
+            )])),
+            annotations: node.map(|n| BTreeMap::from([(SELECTED_NODE.to_string(), n.to_string())])),
+            ..Default::default()
+        },
+        spec: Some(PersistentVolumeClaimSpec {
+            access_modes: Some(vec!["ReadWriteOnce".to_string()]),
+            storage_class_name: k8s_storage_class(),
+            resources: Some(k8s_openapi::api::core::v1::VolumeResourceRequirements {
+                requests: Some(BTreeMap::from([(
+                    "storage".to_string(),
+                    k8s_openapi::apimachinery::pkg::api::resource::Quantity(size),
+                )])),
+                ..Default::default()
+            }),
+            data_source: Some(k8s_openapi::api::core::v1::TypedLocalObjectReference {
+                api_group: Some("snapshot.storage.k8s.io".to_string()),
+                kind: "VolumeSnapshot".to_string(),
+                name: snapshot.to_string(),
+            }),
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
 }
 
 /// Best-effort real disk usage for a ZFS-backed PV, as `(size_bytes, used_bytes)`.
@@ -487,6 +570,80 @@ impl KubernetesStorage {
         )))
     }
 
+    /// The node a PVC's volume lives on: the node the scheduler chose for it,
+    /// else the node its PV is pinned to. `None` when neither can be read.
+    pub async fn volume_node(&self, pvc_name: &str) -> Option<String> {
+        let pvc = self.api_pvcs().get(pvc_name).await.ok()?;
+        if let Some(node) = selected_node(&pvc) {
+            return Some(node);
+        }
+        let pv_name = pvc.spec.as_ref()?.volume_name.clone()?;
+        let pv = Api::<PersistentVolume>::all(self.client.clone())
+            .get(&pv_name)
+            .await
+            .ok()?;
+        let (key, value) = pv_node_term(&pv)?;
+        let nodes = Api::<Node>::all(self.client.clone())
+            .list(&ListParams::default().labels(&format!("{key}={value}")))
+            .await
+            .ok()?;
+        match nodes.items.as_slice() {
+            [node] => node.metadata.name.clone(),
+            _ => None,
+        }
+    }
+
+    /// Create PVC `target` from VolumeSnapshot `snapshot`, at the snapshot's own
+    /// restore size, on `node` when one is given.
+    pub async fn restore_pvc(
+        &self,
+        target: &str,
+        snapshot: &str,
+        node: Option<&str>,
+    ) -> Result<VolumeStatus> {
+        let target = target.trim();
+        if target.is_empty() {
+            return Err(StorageError::Internal("empty target pvc name".into()));
+        }
+        // Ask for exactly the snapshot's restore size when it is known: the CSI
+        // provisioner refuses less, and OpenEBS ZFS refuses anything else ("clone
+        // volume size is not matching"), so a snapshot taken after a quota raise
+        // does not fit the configured default.
+        let restore_size = self
+            .api_volume_snapshots()
+            .get(snapshot)
+            .await
+            .ok()
+            .and_then(|vs| {
+                Some(
+                    vs.data
+                        .get("status")?
+                        .get("restoreSize")?
+                        .as_str()?
+                        .to_string(),
+                )
+            });
+        let size = restore_size.unwrap_or_else(|| format!("{}Gi", k8s_pvc_size_gi()));
+        let pvc = restore_pvc_manifest(&self.namespace, target, snapshot, size, node);
+        self.api_pvcs()
+            .patch(
+                target,
+                &PatchParams::apply("gfs").force(),
+                &Patch::Apply(&pvc),
+            )
+            .await
+            .map_err(|e| {
+                StorageError::Internal(format!("failed to create PVC from snapshot: {e}"))
+            })?;
+        Ok(VolumeStatus {
+            id: VolumeId(target.to_string()),
+            mount_point: None,
+            status: MountStatus::Mounted,
+            size_bytes: 0,
+            used_bytes: 0,
+        })
+    }
+
     /// Source PVC recorded in a VolumeSnapshot's `spec.source.persistentVolumeClaimName`.
     ///
     /// Identifies which instance's volume (and therefore whose auth state) a
@@ -679,91 +836,12 @@ impl StoragePort for KubernetesStorage {
         target_id: VolumeId,
         options: CloneOptions,
     ) -> Result<VolumeStatus> {
-        let pvcs = self.api_pvcs();
-        let target = target_id.0.trim().to_string();
-        if target.is_empty() {
-            return Err(StorageError::Internal("empty target pvc name".into()));
-        }
-
-        // Ask for exactly the snapshot's restore size when it is known: the CSI
-        // provisioner refuses less, and OpenEBS ZFS refuses anything else ("clone
-        // volume size is not matching"), so a snapshot taken after a quota raise
-        // does not fit the configured default.
-        let restore_size = match options.from_snapshot.as_ref() {
-            Some(from) => self
-                .api_volume_snapshots()
-                .get(&from.0)
-                .await
-                .ok()
-                .and_then(|vs| {
-                    Some(
-                        vs.data
-                            .get("status")?
-                            .get("restoreSize")?
-                            .as_str()?
-                            .to_string(),
-                    )
-                }),
-            None => None,
-        };
-        let size = restore_size.unwrap_or_else(|| format!("{}Gi", k8s_pvc_size_gi()));
-
-        let mut spec = PersistentVolumeClaimSpec {
-            access_modes: Some(vec!["ReadWriteOnce".to_string()]),
-            storage_class_name: k8s_storage_class(),
-            resources: Some(k8s_openapi::api::core::v1::VolumeResourceRequirements {
-                requests: Some(BTreeMap::from([(
-                    "storage".to_string(),
-                    k8s_openapi::apimachinery::pkg::api::resource::Quantity(size),
-                )])),
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
-
-        if let Some(from) = options.from_snapshot {
-            // PVC from VolumeSnapshot
-            spec.data_source = Some(k8s_openapi::api::core::v1::TypedLocalObjectReference {
-                api_group: Some("snapshot.storage.k8s.io".to_string()),
-                kind: "VolumeSnapshot".to_string(),
-                name: from.0,
-            });
-        } else {
+        let Some(from) = options.from_snapshot else {
             return Err(StorageError::Internal(
                 "clone without from_snapshot is not supported for kubernetes storage".into(),
             ));
-        }
-
-        let pvc = PersistentVolumeClaim {
-            metadata: ObjectMeta {
-                name: Some(target.clone()),
-                namespace: Some(self.namespace.clone()),
-                labels: Some(BTreeMap::from([(
-                    "app.kubernetes.io/name".to_string(),
-                    "gfs".to_string(),
-                )])),
-                ..Default::default()
-            },
-            spec: Some(spec),
-            ..Default::default()
         };
-
-        // Apply-create (idempotent)
-        pvcs.patch(
-            &target,
-            &PatchParams::apply("gfs").force(),
-            &Patch::Apply(&pvc),
-        )
-        .await
-        .map_err(|e| StorageError::Internal(format!("failed to create PVC from snapshot: {e}")))?;
-
-        Ok(VolumeStatus {
-            id: VolumeId(target),
-            mount_point: None,
-            status: MountStatus::Mounted,
-            size_bytes: 0,
-            used_bytes: 0,
-        })
+        self.restore_pvc(&target_id.0, &from.0, None).await
     }
 
     async fn status(&self, id: &VolumeId) -> Result<VolumeStatus> {
@@ -943,5 +1021,40 @@ mod tests {
         );
         assert_eq!(refuse_quota_change("db-data", gi, gi, None), None);
         assert_eq!(refuse_quota_change("db-data", gi, 2 * gi, None), None);
+    }
+
+    #[test]
+    fn a_restore_pinned_to_a_node_carries_the_schedulers_annotation() {
+        let pvc =
+            restore_pvc_manifest("gfs", "db-data", "gfs-snap-1", "200Gi".into(), Some("dp-1"));
+        assert_eq!(selected_node(&pvc).as_deref(), Some("dp-1"));
+        let spec = pvc.spec.unwrap();
+        assert_eq!(spec.data_source.unwrap().name, "gfs-snap-1");
+        assert_eq!(
+            spec.resources.unwrap().requests.unwrap()["storage"].0,
+            "200Gi"
+        );
+
+        let unpinned = restore_pvc_manifest("gfs", "db-data", "gfs-snap-1", "1Gi".into(), None);
+        assert_eq!(selected_node(&unpinned), None);
+    }
+
+    #[test]
+    fn a_pv_names_its_node_only_through_one_single_value_term() {
+        let pv = |operator: &str, values: &[&str]| -> PersistentVolume {
+            serde_json::from_value(json!({"spec": {"nodeAffinity": {"required": {
+                "nodeSelectorTerms": [{"matchExpressions": [{
+                    "key": "openebs.io/nodeid", "operator": operator, "values": values
+                }]}]
+            }}}}))
+            .unwrap()
+        };
+        assert_eq!(
+            pv_node_term(&pv("In", &["dp-1"])),
+            Some(("openebs.io/nodeid".to_string(), "dp-1".to_string()))
+        );
+        assert_eq!(pv_node_term(&pv("In", &["dp-1", "dp-2"])), None);
+        assert_eq!(pv_node_term(&pv("NotIn", &["dp-1"])), None);
+        assert_eq!(pv_node_term(&PersistentVolume::default()), None);
     }
 }
