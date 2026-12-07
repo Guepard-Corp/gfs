@@ -919,8 +919,10 @@ impl StoragePort for KubernetesStorage {
             Some(pv) if !pv.is_empty() => zfs_dataset_usage(pv).await,
             _ => None,
         };
-        // Used is the live data (`referenced`), not `used`: snapshots are commit
-        // history, and a limit reported against them would read full on history alone.
+        // Used is the live data (`referenced`), the database's own size. Free is
+        // ZFS `available`, the room actually left: what `quota` charges differs
+        // from live data (it adds snapshots, and a clone pays only for the blocks
+        // it changed), and a thin volume is also capped by the pool's free space.
         let (used_bytes, free_bytes, zfs_limit) = usage.map_or((0, 0, 0), |u| {
             (u.referenced, u.size.saturating_sub(u.used), u.limit)
         });
