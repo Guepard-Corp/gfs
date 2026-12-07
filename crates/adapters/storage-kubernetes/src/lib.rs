@@ -218,27 +218,48 @@ fn restore_pvc_manifest(
     }
 }
 
-/// Best-effort real disk usage for a ZFS-backed PV, as `(size_bytes, used_bytes)`.
+/// One ZFS dataset's usage, as `zfs list -Hp` reports it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ZfsUsage {
+    /// `used + available`: the effective capacity under the dataset's quota.
+    size: u64,
+    /// `used`: live data plus the space its snapshots hold.
+    used: u64,
+    /// `referenced`: the live data alone, what a `refquota` limits.
+    referenced: u64,
+    /// The dataset's `refquota`, else its `quota` (0 when neither is set).
+    limit: u64,
+}
+
+/// Best-effort real disk usage for a ZFS-backed PV.
 ///
 /// OpenEBS ZFS LocalPV provisions each PV as a dataset named `<pool>/<pv-name>`
 /// on the **local** node, so usage is read by shelling `zfs` on the host this
 /// adapter runs on. This assumes the single-node topology where the engine
 /// daemon is co-located with the ZFS pool (it is); on any other layout the
 /// dataset won't resolve and the caller falls back to `0` rather than erroring.
-/// `size_bytes` is `used + available` (the effective per-volume capacity under
-/// its quota); `used_bytes` is the live consumption including snapshots; the
-/// third value is the dataset's `refquota`, else its `quota` (0 when neither).
-async fn zfs_dataset_usage(pv_name: &str) -> Option<(u64, u64, u64)> {
+async fn zfs_dataset_usage(pv_name: &str) -> Option<ZfsUsage> {
     let output = tokio::process::Command::new("zfs")
-        .args(["list", "-Hp", "-o", "name,used,available,quota,refquota"])
+        .args([
+            "list",
+            "-Hp",
+            "-o",
+            "name,used,available,quota,refquota,referenced",
+        ])
         .output()
         .await
         .ok()?;
     if !output.status.success() {
         return None;
     }
+    parse_zfs_usage(&String::from_utf8_lossy(&output.stdout), pv_name)
+}
+
+/// The usage of the dataset ending in `/<pv_name>` in `zfs list -Hp -o
+/// name,used,available,quota,refquota,referenced` output.
+fn parse_zfs_usage(listing: &str, pv_name: &str) -> Option<ZfsUsage> {
     let suffix = format!("/{pv_name}");
-    for line in String::from_utf8_lossy(&output.stdout).lines() {
+    for line in listing.lines() {
         let mut cols = line.split('\t');
         let Some(name) = cols.next() else { continue };
         if !name.ends_with(&suffix) {
@@ -249,9 +270,13 @@ async fn zfs_dataset_usage(pv_name: &str) -> Option<(u64, u64, u64)> {
         };
         let mut next = || cols.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
         let available = next();
-        let (quota, refquota) = (next(), next());
-        let limit = if refquota > 0 { refquota } else { quota };
-        return Some((used.saturating_add(available), used, limit));
+        let (quota, refquota, referenced) = (next(), next(), next());
+        return Some(ZfsUsage {
+            size: used.saturating_add(available),
+            used,
+            referenced,
+            limit: if refquota > 0 { refquota } else { quota },
+        });
     }
     None
 }
@@ -868,7 +893,7 @@ impl StoragePort for KubernetesStorage {
         let (size_bytes, used_bytes) = match pv_name.as_deref() {
             Some(pv) if !pv.is_empty() => zfs_dataset_usage(pv)
                 .await
-                .map_or((0, 0), |(size, used, _)| (size, used)),
+                .map_or((0, 0), |usage| (usage.size, usage.used)),
             _ => (0, 0),
         };
         Ok(VolumeStatus {
@@ -894,8 +919,11 @@ impl StoragePort for KubernetesStorage {
             Some(pv) if !pv.is_empty() => zfs_dataset_usage(pv).await,
             _ => None,
         };
-        let (used_bytes, free_bytes, zfs_limit) =
-            usage.map_or((0, 0, 0), |(size, used, limit)| (used, size - used, limit));
+        // Used is the live data (`referenced`), not `used`: snapshots are commit
+        // history, and a limit reported against them would read full on history alone.
+        let (used_bytes, free_bytes, zfs_limit) = usage.map_or((0, 0, 0), |u| {
+            (u.referenced, u.size.saturating_sub(u.used), u.limit)
+        });
         Ok(Quota {
             volume_id: id.clone(),
             limit_bytes: Some(zfs_limit)
@@ -976,6 +1004,27 @@ impl StoragePort for KubernetesStorage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zfs_usage_reads_referenced_and_prefers_refquota() {
+        let listing = "zfspv-pool\t5000\t900\t0\t0\t24\n\
+                       zfspv-pool/pvc-a\t397057536\t676684800\t1073741824\t0\t377885184\n\
+                       zfspv-pool/pvc-b\t100\t200\t1073741824\t2147483648\t90\n";
+        assert_eq!(
+            parse_zfs_usage(listing, "pvc-a"),
+            Some(ZfsUsage {
+                size: 397057536 + 676684800,
+                used: 397057536,
+                referenced: 377885184,
+                limit: 1073741824,
+            })
+        );
+        assert_eq!(
+            parse_zfs_usage(listing, "pvc-b").map(|u| u.limit),
+            Some(2147483648)
+        );
+        assert_eq!(parse_zfs_usage(listing, "pvc-c"), None);
+    }
 
     #[test]
     fn volumesnapshot_name_is_the_first_32_hex_of_the_hash() {

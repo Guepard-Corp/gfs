@@ -409,7 +409,7 @@ impl KubernetesStorage {
                 verdict: verdict(&state),
                 used_bytes: crate::zfs_dataset_usage(volume)
                     .await
-                    .map(|(_, used, _)| used),
+                    .map(|usage| usage.used),
             });
         }
         Ok(out)
