@@ -100,7 +100,21 @@ pub async fn run(path: Option<PathBuf>, action: ComputeAction, json_output: bool
     let repository: Arc<dyn gfs_domain::ports::repository::Repository> =
         Arc::new(gfs_domain::adapters::gfs_repository::GfsRepository::new());
     let compute = compute_for_repo(&repository, &repo_path).await?;
-    let id = resolve_id(Some(repo_path), &action)?;
+    let id = resolve_id(Some(repo_path.clone()), &action)?;
+    if matches!(action, ComputeAction::Stop { .. }) {
+        // What the preparation leaves in the data directory (MySQL's catalog
+        // record) lets the next checkout compare this workspace once its server
+        // has started again; a checkout prepares the same way before it stops one.
+        let registry = InMemoryDatabaseProviderRegistry::new();
+        if containers::register_all(&registry).is_ok() {
+            gfs_domain::usecases::repository::checkout_repo_usecase::prepare_running_database(
+                compute.as_ref(),
+                &registry,
+                &repo_path,
+            )
+            .await;
+        }
+    }
     dispatch_dyn(compute.as_ref(), &id, action, path, json_output).await
 }
 

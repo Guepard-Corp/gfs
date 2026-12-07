@@ -57,6 +57,58 @@ pub const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(120);
 // Use case
 // ---------------------------------------------------------------------------
 
+/// Run the provider's snapshot preparation in the repository's database, if
+/// it is running, ignoring failure.
+///
+/// Used before the database is stopped, as well as before a comparison: what
+/// the preparation writes into the data directory (MySQL's catalog record) is
+/// what a later checkout needs to compare that workspace once its server has
+/// started again.
+pub async fn prepare_running_database<R: DatabaseProviderRegistry + ?Sized>(
+    compute: &dyn Compute,
+    registry: &R,
+    path: &Path,
+) {
+    let Ok(Some(environment)) = repo_layout::get_environment_config(path) else {
+        return;
+    };
+    let Ok(Some(runtime)) = repo_layout::get_runtime_config(path) else {
+        return;
+    };
+    let Some(provider) = registry.get(&environment.database_provider) else {
+        return;
+    };
+    let Ok(container) = provider.require_container() else {
+        return;
+    };
+    let instance_id = InstanceId(runtime.container_name.clone());
+    if !matches!(
+        compute.status(&instance_id).await,
+        Ok(status) if status.state == InstanceState::Running
+    ) {
+        return;
+    }
+    let Ok(conn_info) = compute
+        .get_task_connection_info(&instance_id, container.default_port())
+        .await
+    else {
+        return;
+    };
+    let params = ConnectionParams {
+        host: conn_info.host,
+        port: conn_info.port,
+        env: conn_info.env,
+    };
+    if let Ok(commands) = container.prepare_for_snapshot(&params)
+        && let Err(e) = compute.prepare_for_snapshot(&instance_id, &commands).await
+    {
+        tracing::debug!(
+            error = %e,
+            "could not prepare the database; its data directory is used as it stands"
+        );
+    }
+}
+
 /// Use case for checking out a branch or commit.
 ///
 /// When the repo has a compute container configured, stops it before checkout
@@ -178,49 +230,7 @@ impl<R: DatabaseProviderRegistry> CheckoutRepoUseCase<R> {
     /// See the call site for why this precedes the dirty comparison and why it
     /// does not fail the checkout.
     async fn flush_before_comparing(&self, path: &Path) {
-        let Ok(Some(environment)) = repo_layout::get_environment_config(path) else {
-            return;
-        };
-        let Ok(Some(runtime)) = repo_layout::get_runtime_config(path) else {
-            return;
-        };
-        let Some(provider) = self.registry.get(&environment.database_provider) else {
-            return;
-        };
-        let Ok(container) = provider.require_container() else {
-            return;
-        };
-        let instance_id = InstanceId(runtime.container_name.clone());
-        if !matches!(
-            self.compute.status(&instance_id).await,
-            Ok(status) if status.state == InstanceState::Running
-        ) {
-            return;
-        }
-        let Ok(conn_info) = self
-            .compute
-            .get_task_connection_info(&instance_id, container.default_port())
-            .await
-        else {
-            return;
-        };
-        let params = ConnectionParams {
-            host: conn_info.host,
-            port: conn_info.port,
-            env: conn_info.env,
-        };
-        if let Ok(commands) = container.prepare_for_snapshot(&params)
-            && let Err(e) = self
-                .compute
-                .prepare_for_snapshot(&instance_id, &commands)
-                .await
-        {
-            tracing::debug!(
-                error = %e,
-                "could not flush the database before comparing the workspace; \
-                 comparing it as it stands"
-            );
-        }
+        prepare_running_database(self.compute.as_ref(), self.registry.as_ref(), path).await;
     }
 
     /// Check out `revision` (branch name or full 64-char commit hash) at `path`.
@@ -266,9 +276,13 @@ impl<R: DatabaseProviderRegistry> CheckoutRepoUseCase<R> {
         //
         // Best effort: a stopped database has already flushed on shutdown, and
         // one that cannot be reached is not writing either.
-        if !self.force && create_branch.is_none() {
-            self.flush_before_comparing(&path).await;
-        }
+        //
+        // Also when nothing is compared (a new branch, --force): the database
+        // is stopped below, and the preparation is also what lets a later
+        // checkout compare the workspace left here. MySQL records its catalog
+        // in it, without which that workspace reads as changed once its
+        // server has started.
+        self.flush_before_comparing(&path).await;
 
         let _repo_lock = RepoLock::acquire_waiting(&path, LOCK_WAIT).map_err(|e| match e {
             // "another operation", not "a commit": a second checkout holds this
