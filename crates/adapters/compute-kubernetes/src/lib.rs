@@ -58,6 +58,12 @@ fn k8s_storage_class() -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+/// The storage a new data PVC requests: the database's own size in bytes when
+/// it declared one, else `GFS_K8S_PVC_SIZE_GI`.
+fn pvc_size(volume_bytes: Option<u64>) -> String {
+    volume_bytes.map_or_else(|| format!("{}Gi", k8s_pvc_size_gi()), |b| b.to_string())
+}
+
 fn k8s_pvc_size_gi() -> String {
     std::env::var("GFS_K8S_PVC_SIZE_GI")
         .ok()
@@ -1412,7 +1418,8 @@ impl KubernetesCompute {
         None
     }
 
-    fn pvc_manifest(&self, instance: &str) -> PersistentVolumeClaim {
+    fn pvc_manifest(&self, instance: &str, volume_bytes: Option<u64>) -> PersistentVolumeClaim {
+        let size = pvc_size(volume_bytes);
         let labels = labels_for(instance);
         // PVC manifest only used for the default PVC naming path.
         let pvc_name = format!("{instance}-data");
@@ -1429,10 +1436,7 @@ impl KubernetesCompute {
                 resources: Some(k8s_openapi::api::core::v1::VolumeResourceRequirements {
                     requests: Some(BTreeMap::from([(
                         "storage".to_string(),
-                        k8s_openapi::apimachinery::pkg::api::resource::Quantity(format!(
-                            "{}Gi",
-                            k8s_pvc_size_gi()
-                        )),
+                        k8s_openapi::apimachinery::pkg::api::resource::Quantity(size),
                     )])),
                     ..Default::default()
                 }),
@@ -1453,7 +1457,7 @@ impl KubernetesCompute {
         Ok(())
     }
 
-    async fn ensure_pvc(&self, instance: &str) -> Result<()> {
+    async fn ensure_pvc(&self, instance: &str, volume_bytes: Option<u64>) -> Result<()> {
         let api = self.api_pvcs();
         let name = format!("{instance}-data");
         // Leave an existing claim as it is: re-applying the configured size to
@@ -1466,7 +1470,7 @@ impl KubernetesCompute {
         {
             return Ok(());
         }
-        let pvc = self.pvc_manifest(instance);
+        let pvc = self.pvc_manifest(instance, volume_bytes);
         let pp = PatchParams::apply("gfs").force();
         api.patch(&name, &pp, &Patch::Apply(&pvc))
             .await
@@ -1885,7 +1889,8 @@ impl KubernetesCompute {
             .map(|p| p.to_string_lossy().trim().starts_with("pvc:"))
             .unwrap_or(false);
         if !wants_override {
-            self.ensure_pvc(&instance).await?;
+            self.ensure_pvc(&instance, definition.profile.volume_bytes)
+                .await?;
         }
         self.ensure_service(&instance, definition).await?;
         self.ensure_statefulset(&instance, definition).await?;
@@ -2739,6 +2744,12 @@ mod tests {
     use gfs_domain::ports::compute::ComputeResources;
 
     use super::*;
+
+    #[test]
+    fn a_declared_volume_size_wins_over_the_configured_default() {
+        assert_eq!(pvc_size(Some(20 << 30)), "21474836480");
+        assert_eq!(pvc_size(None), format!("{}Gi", k8s_pvc_size_gi()));
+    }
 
     #[test]
     fn a_node_selector_reads_comma_separated_key_value_pairs() {

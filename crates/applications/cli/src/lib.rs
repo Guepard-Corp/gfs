@@ -369,6 +369,12 @@ enum TopLevel {
         /// Database name (if provider is set)
         #[arg(long)]
         database_name: Option<String>,
+
+        /// Size of the database's data volume on the Kubernetes runtime (e.g.
+        /// 20Gi). Default: GFS_K8S_PVC_SIZE_GI. It can be raised later with
+        /// `gfs storage set-quota`.
+        #[arg(long, value_parser = parse_quota_size)]
+        size: Option<u64>,
     },
 
     /// Lazily clone a read-only remote database (copy-on-read; data fetched on first read)
@@ -912,6 +918,7 @@ where
                 database_user,
                 database_password,
                 database_name,
+                size,
             } => {
                 let credentials =
                     gfs_domain::usecases::repository::init_repo_usecase::DatabaseCredentials {
@@ -929,6 +936,7 @@ where
                     None,
                     None,
                     Default::default(),
+                    size,
                 )
                 .await
                 .map_err(|e| anyhow::anyhow!("{}", e))?;
