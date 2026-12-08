@@ -231,6 +231,21 @@ struct ZfsUsage {
     limit: u64,
 }
 
+impl ZfsUsage {
+    /// `(used, free, limit)` as a quota reports them. Used is the live data
+    /// (`referenced`), the database's own size. Free is ZFS `available`, the
+    /// room actually left: what `quota` charges differs from live data (it adds
+    /// snapshots, and a clone pays only for the blocks it changed), and a thin
+    /// volume is also capped by the pool's free space.
+    fn reading(&self) -> (u64, u64, u64) {
+        (
+            self.referenced,
+            self.size.saturating_sub(self.used),
+            self.limit,
+        )
+    }
+}
+
 /// Best-effort real disk usage for a ZFS-backed PV.
 ///
 /// OpenEBS ZFS LocalPV provisions each PV as a dataset named `<pool>/<pv-name>`
@@ -919,13 +934,7 @@ impl StoragePort for KubernetesStorage {
             Some(pv) if !pv.is_empty() => zfs_dataset_usage(pv).await,
             _ => None,
         };
-        // Used is the live data (`referenced`), the database's own size. Free is
-        // ZFS `available`, the room actually left: what `quota` charges differs
-        // from live data (it adds snapshots, and a clone pays only for the blocks
-        // it changed), and a thin volume is also capped by the pool's free space.
-        let (used_bytes, free_bytes, zfs_limit) = usage.map_or((0, 0, 0), |u| {
-            (u.referenced, u.size.saturating_sub(u.used), u.limit)
-        });
+        let (used_bytes, free_bytes, zfs_limit) = usage.map_or((0, 0, 0), |u| u.reading());
         Ok(Quota {
             volume_id: id.clone(),
             limit_bytes: Some(zfs_limit)
@@ -1026,6 +1035,22 @@ mod tests {
             Some(2147483648)
         );
         assert_eq!(parse_zfs_usage(listing, "pvc-c"), None);
+    }
+
+    #[test]
+    fn a_reading_counts_live_data_not_the_history_snapshots_hold() {
+        // 5 GiB refquota; 300 MiB live, plus 1.2 GiB that commit snapshots hold.
+        let usage = ZfsUsage {
+            size: 1_610_612_736 + 3_758_096_384,
+            used: 1_610_612_736,
+            referenced: 314_572_800,
+            limit: 5_368_709_120,
+        };
+        assert_eq!(
+            usage.reading(),
+            (314_572_800, 3_758_096_384, 5_368_709_120),
+            "used is the live data; free is what ZFS says is left"
+        );
     }
 
     #[test]
