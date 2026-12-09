@@ -541,10 +541,16 @@ fn diff_foreign_keys(
     new_table: &Table,
     mutations: &mut Vec<SchemaMutation>,
 ) {
-    // One relationship per column: a composite key is one constraint name.
+    // One relationship per column: a composite key is one constraint name. A
+    // table also lists the keys that reference it; those belong to the table
+    // that holds them.
     let keys = |table: &Table| -> HashMap<String, String> {
         let mut grouped: HashMap<String, (Vec<String>, String, Vec<String>)> = HashMap::new();
-        for r in &table.relationships {
+        let held = table
+            .relationships
+            .iter()
+            .filter(|r| r.source_schema == table.schema && r.source_table_name == table.name);
+        for r in held {
             let entry = grouped.entry(r.constraint_name.clone()).or_insert_with(|| {
                 (
                     Vec::new(),
@@ -1164,6 +1170,35 @@ mod tests {
             (DiffEntity::PrimaryKey, DiffOperation::Drop, "public.orders")
         );
         assert!(m.is_breaking);
+    }
+
+    #[test]
+    fn a_key_is_reported_once_by_the_table_that_holds_it() {
+        // Recorded as a schema browser reads them: users also lists the key
+        // of orders that references it.
+        let mut both_ways = keyed_schema();
+        let incoming = both_ways.tables[1].relationships[0].clone();
+        both_ways.tables[0].relationships.push(incoming);
+
+        let mut no_fk = both_ways.clone();
+        for t in &mut no_fk.tables {
+            t.relationships.clear();
+        }
+        let m = only(&compute_schema_diff(&both_ways, &no_fk, "a", "b")).clone();
+        assert_eq!(m.target, "public.orders.orders_user_id_fkey");
+
+        // Recorded with outgoing keys only, the same database diffs clean.
+        let outgoing_only = keyed_schema();
+        assert!(
+            compute_schema_diff(&outgoing_only, &both_ways, "a", "b")
+                .mutations
+                .is_empty()
+        );
+        assert!(
+            compute_schema_diff(&both_ways, &outgoing_only, "b", "a")
+                .mutations
+                .is_empty()
+        );
     }
 
     #[test]

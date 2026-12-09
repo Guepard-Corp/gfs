@@ -852,18 +852,20 @@ impl DatabaseProvider for PostgresqlProvider {
                     COALESCE((
                         SELECT json_agg(json_build_object(
                             'id', con.oid::bigint, 'constraint_name', con.conname,
-                            'source_schema', n.nspname, 'source_table_name', c.relname,
+                            'source_schema', sn.nspname, 'source_table_name', sc.relname,
                             'source_column_name', sa.attname,
                             'target_table_schema', tn.nspname, 'target_table_name', tc.relname,
                             'target_column_name', ta.attname
                         ) ORDER BY con.conname, k.ord)
                         FROM pg_constraint con
+                        JOIN pg_class sc ON sc.oid = con.conrelid
+                        JOIN pg_namespace sn ON sn.oid = sc.relnamespace
                         CROSS JOIN LATERAL unnest(con.conkey, con.confkey) WITH ORDINALITY AS k(src, tgt, ord)
                         JOIN pg_attribute sa ON sa.attrelid = con.conrelid AND sa.attnum = k.src
                         JOIN pg_class tc ON tc.oid = con.confrelid
                         JOIN pg_namespace tn ON tn.oid = tc.relnamespace
                         JOIN pg_attribute ta ON ta.attrelid = con.confrelid AND ta.attnum = k.tgt
-                        WHERE con.conrelid = c.oid AND con.contype = 'f'
+                        WHERE (con.conrelid = c.oid OR con.confrelid = c.oid) AND con.contype = 'f'
                     ), '[]'::json) as relationships
                 FROM pg_class c
                 JOIN pg_namespace n ON n.oid = c.relnamespace
