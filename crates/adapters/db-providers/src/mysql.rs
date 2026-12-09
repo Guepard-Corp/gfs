@@ -7,7 +7,7 @@ use gfs_domain::ports::compute::{ComputeDefinition, EnvVar, PortMapping};
 use gfs_domain::ports::database_provider::{
     ConnectionParams, ContainerProvider, DataFormat, DatabaseProvider, DatabaseProviderArg,
     DatabaseProviderRegistry, ExportSpec, ImportSpec, ProviderError, Result, SIGTERM,
-    SchemaExtractionSpec, SupportedFeature,
+    SchemaExtractionSpec, StdinCommand, SupportedFeature,
 };
 
 const NAME: &str = "mysql";
@@ -530,6 +530,26 @@ impl ContainerProvider for MysqlProvider {
         ))
     }
 
+    fn query_in_instance_stdin_command(
+        &self,
+        sql: &str,
+        database: Option<&str>,
+    ) -> std::result::Result<StdinCommand, ProviderError> {
+        if sql.trim().is_empty() {
+            return Err(ProviderError::InvalidParams("empty SQL".into()));
+        }
+        let db = match database.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(name) => gfs_domain::utils::shell::shell_single_quote(name),
+            None => r#""${MYSQL_DATABASE:-mysql}""#.to_string(),
+        };
+        Ok(StdinCommand {
+            command: format!(
+                r#"MYSQL_PWD="${{MYSQL_ROOT_PASSWORD:-mysql}}" mysql -h 127.0.0.1 -u root --database={db}"#
+            ),
+            stdin: sql.to_string(),
+        })
+    }
+
     fn schema_extraction_spec(
         &self,
         params: &ConnectionParams,
@@ -609,6 +629,54 @@ pub fn register(registry: &impl DatabaseProviderRegistry) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_query_is_passed_on_stdin_never_in_the_command() {
+        let provider = MysqlProvider::new();
+        let sql = "SELECT 'secret-value' AS probe;";
+        let command = provider
+            .query_in_instance_stdin_command(sql, Some("catalog"))
+            .expect("stdin command");
+        assert_eq!(command.stdin, sql);
+        assert!(
+            command
+                .command
+                .contains("mysql -h 127.0.0.1 -u root --database='catalog'")
+        );
+        assert!(!command.command.contains("secret-value"));
+    }
+
+    #[test]
+    fn a_query_without_database_reads_the_default_database() {
+        let provider = MysqlProvider::new();
+        let command = provider
+            .query_in_instance_stdin_command("SELECT 1", None)
+            .expect("stdin command");
+        assert!(
+            command
+                .command
+                .contains(r#"--database="${MYSQL_DATABASE:-mysql}""#)
+        );
+    }
+
+    #[test]
+    fn a_database_name_starting_with_a_dash_stays_the_database_value() {
+        let provider = MysqlProvider::new();
+        let command = provider
+            .query_in_instance_stdin_command("SELECT 1", Some("--host=elsewhere"))
+            .expect("stdin command");
+        assert!(command.command.ends_with("--database='--host=elsewhere'"));
+    }
+
+    #[test]
+    fn an_empty_query_is_refused() {
+        let provider = MysqlProvider::new();
+        assert!(
+            provider
+                .query_in_instance_stdin_command("  ", None)
+                .is_err()
+        );
+    }
 
     #[test]
     fn connection_string_uses_defaults() {
