@@ -844,7 +844,7 @@ impl DatabaseProvider for PostgresqlProvider {
                 FROM pg_class c
                 JOIN pg_namespace n ON n.oid = c.relnamespace
                 LEFT JOIN pg_stat_user_tables s ON s.relid = c.oid
-                WHERE c.relkind = 'r'
+                WHERE c.relkind IN ('r', 'p')
                     AND n.nspname NOT IN ('pg_catalog', 'information_schema')
                 ORDER BY n.nspname, c.relname
             ) t;"
@@ -885,6 +885,25 @@ impl DatabaseProvider for PostgresqlProvider {
                 FROM information_schema.columns cols
                 WHERE table_schema NOT IN ('pg_catalog', 'information_schema')
                 ORDER BY table_schema, table_name, ordinal_position
+            ) t;"
+                .to_string(),
+        );
+
+        // Views query - returns JSON array of views. Their columns already come
+        // from the columns query; this names the relations they belong to.
+        queries.insert(
+            "views".to_string(),
+            "SELECT COALESCE(json_agg(row_to_json(t) ORDER BY t.schema, t.name), '[]'::json)::text FROM (
+                SELECT
+                    c.oid::bigint as id,
+                    n.nspname as schema,
+                    c.relname as name,
+                    pg_relation_is_updatable(c.oid, false) <> 0 as is_updatable,
+                    obj_description(c.oid, 'pg_class') as comment
+                FROM pg_class c
+                JOIN pg_namespace n ON n.oid = c.relnamespace
+                WHERE c.relkind = 'v'
+                    AND n.nspname NOT IN ('pg_catalog', 'information_schema')
             ) t;"
                 .to_string(),
         );
@@ -1210,6 +1229,9 @@ impl ContainerProvider for PostgresqlProvider {
         let columns_q = queries
             .get("columns")
             .ok_or_else(|| ProviderError::InvalidParams("missing columns query".into()))?;
+        let views_q = queries
+            .get("views")
+            .ok_or_else(|| ProviderError::InvalidParams("missing views query".into()))?;
 
         // Run schema extraction inside a container (no psql on host required).
         // Output uses delimiters for parsing.
@@ -1241,6 +1263,11 @@ echo "GFS_SCHEMA_COLUMNS"
 {columns_query}
 COLUMNS_EOF
 )"
+echo "GFS_SCHEMA_VIEWS"
+{pin} {password_file} psql -h {host} -p {port} -U {user} -d {db} -t -A -c "$(cat <<'VIEWS_EOF'
+{views_query}
+VIEWS_EOF
+)"
 echo "GFS_SCHEMA_DDL"
 {password_file} pg_dump -h {host} -p {port} -U {user} -d {db} --schema-only --no-owner --no-privileges || true"#,
             pin = MANAGEMENT_SEARCH_PATH_PIN,
@@ -1252,6 +1279,7 @@ echo "GFS_SCHEMA_DDL"
             schemas_query = schemas_q,
             tables_query = tables_q,
             columns_query = columns_q,
+            views_query = views_q,
         );
 
         Ok(Some(SchemaExtractionSpec {

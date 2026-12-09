@@ -12,7 +12,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use crate::model::config::GfsConfig;
-use crate::model::datasource::{Column, DatasourceMetadata, Schema, Table};
+use crate::model::datasource::{Column, DatasourceMetadata, Schema, Table, View};
 use crate::ports::compute::{Compute, ComputeError, InstanceId};
 use crate::ports::database_provider::{
     ConnectionParams, DatabaseProvider, DatabaseProviderRegistry,
@@ -76,6 +76,7 @@ const DELIM_VERSION: &str = "GFS_SCHEMA_VERSION";
 const DELIM_SCHEMAS: &str = "GFS_SCHEMA_SCHEMAS";
 const DELIM_TABLES: &str = "GFS_SCHEMA_TABLES";
 const DELIM_COLUMNS: &str = "GFS_SCHEMA_COLUMNS";
+const DELIM_VIEWS: &str = "GFS_SCHEMA_VIEWS";
 /// Optional trailing section carrying the schema-only DDL dump (raw SQL, not JSON).
 const DELIM_DDL: &str = "GFS_SCHEMA_DDL";
 
@@ -148,6 +149,7 @@ impl<R: DatabaseProviderRegistry> ExtractSchemaUseCase<R> {
             schemas,
             tables,
             columns,
+            views,
             ddl,
         } = parse_schema_output(&stdout).map_err(ExtractSchemaError::ExtractionFailed)?;
 
@@ -158,7 +160,7 @@ impl<R: DatabaseProviderRegistry> ExtractSchemaUseCase<R> {
             schemas,
             tables,
             columns,
-            views: None,
+            views,
             functions: None,
             indexes: None,
             triggers: None,
@@ -264,6 +266,9 @@ struct ParsedSchema {
     schemas: Vec<Schema>,
     tables: Vec<Table>,
     columns: Vec<Column>,
+    /// `None` when the provider emits no `GFS_SCHEMA_VIEWS` section, so a
+    /// recorded schema can tell "no views" from "views not recorded".
+    views: Option<Vec<View>>,
     /// Schema-only DDL dump. Empty when the sidecar emits no `GFS_SCHEMA_DDL`
     /// section.
     ddl: String,
@@ -277,6 +282,7 @@ fn parse_schema_output(stdout: &str) -> Result<ParsedSchema, String> {
         schemas: Vec::new(),
         tables: Vec::new(),
         columns: Vec::new(),
+        views: None,
         ddl: String::new(),
     };
 
@@ -290,6 +296,7 @@ fn parse_schema_output(stdout: &str) -> Result<ParsedSchema, String> {
             DELIM_SCHEMAS => Some("schemas"),
             DELIM_TABLES => Some("tables"),
             DELIM_COLUMNS => Some("columns"),
+            DELIM_VIEWS => Some("views"),
             DELIM_DDL => Some("ddl"),
             _ => None,
         };
@@ -351,6 +358,13 @@ fn flush_section(
             let json_str = extract_json(&content)?;
             parsed.columns = serde_json::from_str(&json_str)
                 .map_err(|e| format!("failed to parse columns: {e}"))?;
+        }
+        "views" => {
+            let json_str = extract_json(&content)?;
+            parsed.views = Some(
+                serde_json::from_str(&json_str)
+                    .map_err(|e| format!("failed to parse views: {e}"))?,
+            );
         }
         _ => {}
     }
@@ -452,6 +466,31 @@ CREATE TABLE public.users (
             parsed.ddl,
             "CREATE TABLE public.users (\n    id integer NOT NULL\n);"
         );
+    }
+
+    #[test]
+    fn a_views_section_is_recorded_and_its_absence_is_recorded_as_unknown() {
+        let base =
+            "GFS_SCHEMA_VERSION\nPostgreSQL 17\nGFS_SCHEMA_TABLES\n[]\nGFS_SCHEMA_COLUMNS\n[]\n";
+        assert!(parse_schema_output(base).unwrap().views.is_none());
+
+        let with_none = format!("{base}GFS_SCHEMA_VIEWS\n[]\n");
+        assert_eq!(
+            parse_schema_output(&with_none)
+                .unwrap()
+                .views
+                .map(|v| v.len()),
+            Some(0)
+        );
+
+        let with_one = format!(
+            "{base}GFS_SCHEMA_VIEWS\n[{{\"id\":7,\"schema\":\"public\",\"name\":\"v_users\",\"is_updatable\":true,\"comment\":null}}]\n"
+        );
+        let views = parse_schema_output(&with_one)
+            .unwrap()
+            .views
+            .expect("views");
+        assert_eq!(views[0].name, "v_users");
     }
 
     #[test]
