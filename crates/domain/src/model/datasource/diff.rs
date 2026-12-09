@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
-use super::{Column, DatasourceMetadata, Table, View};
+use super::{Column, DatasourceMetadata, Index, Table, View};
 
 /// Types of diff operations.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -75,6 +75,9 @@ pub fn compute_schema_diff(
 
     // Compare columns
     diff_columns(old_metadata, new_metadata, &mut mutations);
+
+    // Compare primary keys, foreign keys and indexes
+    diff_keys_and_indexes(old_metadata, new_metadata, &mut mutations);
 
     // Check for breaking changes
     let has_breaking_changes = mutations.iter().any(|m| m.is_breaking);
@@ -325,6 +328,206 @@ fn diff_views(
     }
 }
 
+/// Compare primary keys, foreign keys and indexes of the tables both sides
+/// hold; a table added or dropped already says its keys came or went.
+///
+/// A schema recorded without an index list (`indexes: None`) was extracted
+/// before keys were: its key lists are empty whatever the database held. Keys
+/// and indexes are therefore compared only when both sides carry an index list.
+///
+/// Like adding NOT NULL, adding a key or a unique index restricts what writers
+/// may store, so it is breaking; dropping one is breaking too, since readers
+/// relied on it. A plain index changes neither and never is.
+fn diff_keys_and_indexes(
+    old_metadata: &DatasourceMetadata,
+    new_metadata: &DatasourceMetadata,
+    mutations: &mut Vec<SchemaMutation>,
+) {
+    let (Some(old_indexes), Some(new_indexes)) = (&old_metadata.indexes, &new_metadata.indexes)
+    else {
+        return;
+    };
+    let tables = |metadata: &DatasourceMetadata| -> HashMap<String, Table> {
+        metadata
+            .tables
+            .iter()
+            .map(|t| (format!("{}.{}", t.schema, t.name), t.clone()))
+            .collect()
+    };
+    let (old_tables, new_tables) = (tables(old_metadata), tables(new_metadata));
+    for (name, old_table) in &old_tables {
+        if let Some(new_table) = new_tables.get(name) {
+            diff_primary_key(name, old_table, new_table, mutations);
+            diff_foreign_keys(name, old_table, new_table, mutations);
+        }
+    }
+    let shared: HashSet<&String> = old_tables
+        .keys()
+        .filter(|name| new_tables.contains_key(*name))
+        .collect();
+    let old = keyed_indexes(old_metadata, old_indexes, &shared);
+    let new = keyed_indexes(new_metadata, new_indexes, &shared);
+    for (name, index) in &old {
+        match new.get(name) {
+            None => mutations.push(index_mutation(name, DiffOperation::Drop, index, index)),
+            Some(now) if now.index_definition != index.index_definition => {
+                mutations.push(index_mutation(name, DiffOperation::Modify, index, now))
+            }
+            Some(_) => {}
+        }
+    }
+    for (name, index) in &new {
+        if !old.contains_key(name) {
+            mutations.push(index_mutation(name, DiffOperation::Add, index, index));
+        }
+    }
+}
+
+fn diff_primary_key(
+    table_name: &str,
+    old_table: &Table,
+    new_table: &Table,
+    mutations: &mut Vec<SchemaMutation>,
+) {
+    let columns = |table: &Table| -> Vec<String> {
+        table.primary_keys.iter().map(|k| k.name.clone()).collect()
+    };
+    let (old, new) = (columns(old_table), columns(new_table));
+    if old == new {
+        return;
+    }
+    let operation = match (old.is_empty(), new.is_empty()) {
+        (true, _) => DiffOperation::Add,
+        (_, true) => DiffOperation::Drop,
+        _ => DiffOperation::Modify,
+    };
+    let mut metadata = HashMap::new();
+    metadata.insert(
+        "columns".to_string(),
+        match operation {
+            DiffOperation::Add => new.join(","),
+            DiffOperation::Drop => old.join(","),
+            DiffOperation::Modify => format!("{}->{}", old.join(","), new.join(",")),
+        },
+    );
+    mutations.push(SchemaMutation {
+        entity: DiffEntity::PrimaryKey,
+        operation,
+        target: table_name.to_string(),
+        metadata,
+        is_breaking: true,
+    });
+}
+
+fn diff_foreign_keys(
+    table_name: &str,
+    old_table: &Table,
+    new_table: &Table,
+    mutations: &mut Vec<SchemaMutation>,
+) {
+    // One relationship per column: a composite key is one constraint name.
+    let keys = |table: &Table| -> HashMap<String, String> {
+        let mut grouped: HashMap<String, (Vec<String>, String, Vec<String>)> = HashMap::new();
+        for r in &table.relationships {
+            let entry = grouped.entry(r.constraint_name.clone()).or_insert_with(|| {
+                (
+                    Vec::new(),
+                    format!("{}.{}", r.target_table_schema, r.target_table_name),
+                    Vec::new(),
+                )
+            });
+            entry.0.push(r.source_column_name.clone());
+            entry.2.push(r.target_column_name.clone());
+        }
+        grouped
+            .into_iter()
+            .map(|(name, (from, target, to))| {
+                (
+                    name,
+                    format!("({})->{}({})", from.join(","), target, to.join(",")),
+                )
+            })
+            .collect()
+    };
+    let (old, new) = (keys(old_table), keys(new_table));
+    let mut push = |name: &str, operation: DiffOperation, references: String| {
+        let mut metadata = HashMap::new();
+        metadata.insert("references".to_string(), references);
+        mutations.push(SchemaMutation {
+            entity: DiffEntity::ForeignKey,
+            operation,
+            target: format!("{table_name}.{name}"),
+            metadata,
+            is_breaking: true,
+        });
+    };
+    for (name, references) in &old {
+        match new.get(name) {
+            None => push(name, DiffOperation::Drop, references.clone()),
+            Some(now) if now != references => {
+                push(name, DiffOperation::Modify, format!("{references}->{now}"))
+            }
+            Some(_) => {}
+        }
+    }
+    for (name, references) in &new {
+        if !old.contains_key(name) {
+            push(name, DiffOperation::Add, references.clone());
+        }
+    }
+}
+
+/// The indexes of the tables both sides hold, keyed `schema.table.index`.
+/// Primary-key indexes are left out: the primary key reports those.
+fn keyed_indexes<'a>(
+    metadata: &DatasourceMetadata,
+    indexes: &'a [Index],
+    shared: &HashSet<&String>,
+) -> HashMap<String, &'a Index> {
+    let table_of: HashMap<i64, String> = metadata
+        .tables
+        .iter()
+        .map(|t| (t.id, format!("{}.{}", t.schema, t.name)))
+        .collect();
+    indexes
+        .iter()
+        .filter(|index| !index.is_primary)
+        .filter_map(|index| {
+            let table = table_of.get(&index.table_id)?;
+            let name = index.name.as_ref()?;
+            shared
+                .contains(table)
+                .then(|| (format!("{table}.{name}"), index))
+        })
+        .collect()
+}
+
+fn index_mutation(
+    target: &str,
+    operation: DiffOperation,
+    old: &Index,
+    new: &Index,
+) -> SchemaMutation {
+    let mut metadata = HashMap::new();
+    if old.is_unique || new.is_unique {
+        metadata.insert(
+            "unique".to_string(),
+            if old.is_unique == new.is_unique {
+                "true".to_string()
+            } else {
+                format!("{}->{}", old.is_unique, new.is_unique)
+            },
+        );
+    }
+    SchemaMutation {
+        entity: DiffEntity::Index,
+        operation,
+        target: target.to_string(),
+        metadata,
+        is_breaking: old.is_unique || new.is_unique,
+    }
+}
+
 /// Check if a type change is narrowing (breaking).
 fn is_type_narrowing(old_type: &str, new_type: &str) -> bool {
     // Parse varchar lengths
@@ -548,6 +751,184 @@ mod tests {
         assert!(diff.mutations.is_empty(), "{:?}", diff.mutations);
         let back = compute_schema_diff(&new, &old, "b", "a");
         assert!(back.mutations.is_empty(), "{:?}", back.mutations);
+    }
+
+    fn keyed_table(name: &str, id: i64, pk: &[&str], fks: &[(&str, &str, &str, &str)]) -> Table {
+        let mut t = table(name);
+        t.id = id;
+        t.primary_keys = pk
+            .iter()
+            .map(|c| {
+                serde_json::from_value(serde_json::json!({
+                    "table_id": id, "name": c, "schema": "public", "table_name": name
+                }))
+                .expect("pk fixture")
+            })
+            .collect();
+        t.relationships = fks
+            .iter()
+            .map(|(constraint, column, target, target_column)| {
+                serde_json::from_value(serde_json::json!({
+                    "id": 1, "constraint_name": constraint, "source_schema": "public",
+                    "source_table_name": name, "source_column_name": column,
+                    "target_table_schema": "public", "target_table_name": target,
+                    "target_column_name": target_column
+                }))
+                .expect("fk fixture")
+            })
+            .collect();
+        t
+    }
+
+    fn index(table_id: i64, name: &str, unique: bool, primary: bool, definition: &str) -> Index {
+        serde_json::from_value(serde_json::json!({
+            "id": 100, "table_id": table_id, "schema": "public", "name": name,
+            "is_unique": unique, "is_primary": primary, "index_definition": definition,
+            "access_method": "btree", "comment": null
+        }))
+        .expect("index fixture")
+    }
+
+    /// users(id pk, email unique) and orders(id pk, user_id fk -> users, index on user_id).
+    fn keyed_schema() -> DatasourceMetadata {
+        let mut m = metadata(vec![]);
+        m.tables = vec![
+            keyed_table("users", 1, &["id"], &[]),
+            keyed_table(
+                "orders",
+                2,
+                &["id"],
+                &[("orders_user_id_fkey", "user_id", "users", "id")],
+            ),
+        ];
+        m.indexes = Some(vec![
+            index(
+                1,
+                "users_pkey",
+                true,
+                true,
+                "CREATE UNIQUE INDEX users_pkey ON public.users USING btree (id)",
+            ),
+            index(
+                1,
+                "users_email_key",
+                true,
+                false,
+                "CREATE UNIQUE INDEX users_email_key ON public.users USING btree (email)",
+            ),
+            index(
+                2,
+                "orders_pkey",
+                true,
+                true,
+                "CREATE UNIQUE INDEX orders_pkey ON public.orders USING btree (id)",
+            ),
+            index(
+                2,
+                "orders_user_idx",
+                false,
+                false,
+                "CREATE INDEX orders_user_idx ON public.orders USING btree (user_id)",
+            ),
+        ]);
+        m
+    }
+
+    fn only(diff: &SchemaDiff) -> &SchemaMutation {
+        assert_eq!(diff.mutations.len(), 1, "{:?}", diff.mutations);
+        &diff.mutations[0]
+    }
+
+    #[test]
+    fn dropping_a_foreign_key_a_unique_constraint_or_a_primary_key_is_breaking() {
+        let before = keyed_schema();
+
+        let mut no_fk = before.clone();
+        no_fk.tables[1].relationships.clear();
+        let m = only(&compute_schema_diff(&before, &no_fk, "a", "b")).clone();
+        assert_eq!(
+            (m.entity, m.operation, m.target.as_str()),
+            (
+                DiffEntity::ForeignKey,
+                DiffOperation::Drop,
+                "public.orders.orders_user_id_fkey"
+            )
+        );
+        assert!(m.is_breaking);
+
+        let mut no_unique = before.clone();
+        no_unique
+            .indexes
+            .as_mut()
+            .unwrap()
+            .retain(|i| i.name.as_deref() != Some("users_email_key"));
+        let m = only(&compute_schema_diff(&before, &no_unique, "a", "b")).clone();
+        assert_eq!(
+            (m.entity, m.operation, m.target.as_str()),
+            (
+                DiffEntity::Index,
+                DiffOperation::Drop,
+                "public.users.users_email_key"
+            )
+        );
+        assert!(m.is_breaking);
+
+        let mut no_pk = before.clone();
+        no_pk.tables[1].primary_keys.clear();
+        no_pk
+            .indexes
+            .as_mut()
+            .unwrap()
+            .retain(|i| i.name.as_deref() != Some("orders_pkey"));
+        let m = only(&compute_schema_diff(&before, &no_pk, "a", "b")).clone();
+        assert_eq!(
+            (m.entity, m.operation, m.target.as_str()),
+            (DiffEntity::PrimaryKey, DiffOperation::Drop, "public.orders")
+        );
+        assert!(m.is_breaking);
+    }
+
+    #[test]
+    fn a_plain_index_added_or_dropped_is_reported_and_never_breaking() {
+        let with = keyed_schema();
+        let mut without = with.clone();
+        without
+            .indexes
+            .as_mut()
+            .unwrap()
+            .retain(|i| i.name.as_deref() != Some("orders_user_idx"));
+        let dropped = compute_schema_diff(&with, &without, "a", "b");
+        let m = only(&dropped);
+        assert_eq!(
+            (&m.entity, &m.operation),
+            (&DiffEntity::Index, &DiffOperation::Drop)
+        );
+        assert!(!dropped.has_breaking_changes);
+        let added = compute_schema_diff(&without, &with, "b", "a");
+        assert_eq!(only(&added).operation, DiffOperation::Add);
+        assert!(!added.has_breaking_changes);
+    }
+
+    #[test]
+    fn a_schema_recorded_without_keys_diffs_clean_against_one_with_them() {
+        // Recorded before keys were extracted: empty key lists, no index list.
+        let new = keyed_schema();
+        let mut old = new.clone();
+        for t in &mut old.tables {
+            t.primary_keys.clear();
+            t.relationships.clear();
+        }
+        old.indexes = None;
+        assert!(
+            compute_schema_diff(&old, &new, "a", "b")
+                .mutations
+                .is_empty()
+        );
+        assert!(
+            compute_schema_diff(&new, &old, "b", "a")
+                .mutations
+                .is_empty()
+        );
     }
 
     #[test]

@@ -115,7 +115,7 @@ impl PrettyFormatter {
         for mutation in mutations {
             let table_name = match &mutation.entity {
                 DiffEntity::Table => mutation.target.clone(),
-                DiffEntity::Column => {
+                DiffEntity::Column | DiffEntity::ForeignKey | DiffEntity::Index => {
                     // Extract table name from "schema.table.column"
                     let parts: Vec<&str> = mutation.target.rsplitn(2, '.').collect();
                     if parts.len() == 2 {
