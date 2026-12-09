@@ -589,7 +589,7 @@ fi"#,
         };
         Ok(StdinCommand {
             command: format!(
-                r#"clickhouse-client --host 127.0.0.1 --user "${{CLICKHOUSE_USER:-default}}" --password "${{CLICKHOUSE_PASSWORD:-clickhouse}}" --database {db} --multiquery"#
+                r#"CLICKHOUSE_USER="${{CLICKHOUSE_USER:-default}}" CLICKHOUSE_PASSWORD="${{CLICKHOUSE_PASSWORD:-clickhouse}}" clickhouse-client --host 127.0.0.1 --database={db} --multiquery"#
             ),
             stdin: sql.to_string(),
         })
@@ -719,7 +719,7 @@ mod tests {
             .query_in_instance_stdin_command(sql, Some("events"))
             .expect("stdin command");
         assert_eq!(command.stdin, sql);
-        assert!(command.command.contains("--database 'events' --multiquery"));
+        assert!(command.command.contains("--database='events' --multiquery"));
         assert!(!command.command.contains("secret-value"));
     }
 
@@ -740,6 +740,32 @@ mod tests {
                 .query_in_instance_stdin_command("  ", None)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn a_database_name_starting_with_a_dash_stays_the_database_value() {
+        let provider = ClickhouseProvider::new();
+        let command = provider
+            .query_in_instance_stdin_command("SELECT 1", Some("--host=elsewhere"))
+            .expect("stdin command");
+        assert!(
+            command
+                .command
+                .contains("--database='--host=elsewhere' --multiquery")
+        );
+    }
+
+    #[test]
+    fn a_query_passes_the_credentials_in_the_environment_not_as_arguments() {
+        let provider = ClickhouseProvider::new();
+        let command = provider
+            .query_in_instance_stdin_command("SELECT 1", None)
+            .expect("stdin command");
+        assert!(!command.command.contains("--password"));
+        assert!(!command.command.contains("--user"));
+        assert!(command.command.contains(
+            r#"CLICKHOUSE_PASSWORD="${CLICKHOUSE_PASSWORD:-clickhouse}" clickhouse-client"#
+        ));
     }
 
     #[test]

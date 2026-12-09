@@ -544,7 +544,7 @@ impl ContainerProvider for MysqlProvider {
         };
         Ok(StdinCommand {
             command: format!(
-                r#"MYSQL_PWD="${{MYSQL_ROOT_PASSWORD:-mysql}}" mysql -h 127.0.0.1 -u root {db}"#
+                r#"MYSQL_PWD="${{MYSQL_ROOT_PASSWORD:-mysql}}" mysql -h 127.0.0.1 -u root --database={db}"#
             ),
             stdin: sql.to_string(),
         })
@@ -641,7 +641,7 @@ mod tests {
         assert!(
             command
                 .command
-                .contains("mysql -h 127.0.0.1 -u root 'catalog'")
+                .contains("mysql -h 127.0.0.1 -u root --database='catalog'")
         );
         assert!(!command.command.contains("secret-value"));
     }
@@ -652,7 +652,20 @@ mod tests {
         let command = provider
             .query_in_instance_stdin_command("SELECT 1", None)
             .expect("stdin command");
-        assert!(command.command.contains(r#""${MYSQL_DATABASE:-mysql}""#));
+        assert!(
+            command
+                .command
+                .contains(r#"--database="${MYSQL_DATABASE:-mysql}""#)
+        );
+    }
+
+    #[test]
+    fn a_database_name_starting_with_a_dash_stays_the_database_value() {
+        let provider = MysqlProvider::new();
+        let command = provider
+            .query_in_instance_stdin_command("SELECT 1", Some("--host=elsewhere"))
+            .expect("stdin command");
+        assert!(command.command.ends_with("--database='--host=elsewhere'"));
     }
 
     #[test]
