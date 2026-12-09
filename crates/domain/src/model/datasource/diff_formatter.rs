@@ -1,6 +1,6 @@
 //! Formatters for schema diff output (agentic, pretty, and JSON).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::IsTerminal;
 
 use serde::Serialize;
@@ -25,12 +25,7 @@ impl AgenticFormatter {
 
         // Sort mutations: entity type, then operation, then target
         let mut sorted = diff.mutations.clone();
-        sorted.sort_by(|a, b| {
-            entity_order(&a.entity)
-                .cmp(&entity_order(&b.entity))
-                .then_with(|| operation_order(&a.operation).cmp(&operation_order(&b.operation)))
-                .then_with(|| a.target.cmp(&b.target))
-        });
+        sorted.sort_by(display_order);
 
         // Format each mutation
         for mutation in sorted {
@@ -334,6 +329,14 @@ impl Color {
     }
 }
 
+/// The order mutations are shown in: entity type, then operation, then target.
+fn display_order(a: &SchemaMutation, b: &SchemaMutation) -> std::cmp::Ordering {
+    entity_order(&a.entity)
+        .cmp(&entity_order(&b.entity))
+        .then_with(|| operation_order(&a.operation).cmp(&operation_order(&b.operation)))
+        .then_with(|| a.target.cmp(&b.target))
+}
+
 /// Determine sort order for entities.
 fn entity_order(entity: &DiffEntity) -> u8 {
     match entity {
@@ -372,7 +375,11 @@ impl JsonFormatter {
             to_commit: diff.to_commit.clone(),
             has_breaking_changes: diff.has_breaking_changes,
             exit_code: diff.exit_code(),
-            mutations: &diff.mutations,
+            mutations: {
+                let mut sorted: Vec<&SchemaMutation> = diff.mutations.iter().collect();
+                sorted.sort_by(|a, b| display_order(a, b));
+                sorted.into_iter().map(JsonMutation::from).collect()
+            },
             summary: SchemaDiffSummary::from_diff(diff),
         };
         serde_json::to_string_pretty(&output)
@@ -387,8 +394,54 @@ struct JsonSchemaDiff<'a> {
     to_commit: String,
     has_breaking_changes: bool,
     exit_code: i32,
-    mutations: &'a [SchemaMutation],
+    mutations: Vec<JsonMutation<'a>>,
     summary: SchemaDiffSummary,
+}
+
+/// A mutation as JSON: its fields, with metadata in key order, plus `kind`,
+/// which names the object in the catalog vocabulary of database tools.
+#[derive(Serialize)]
+struct JsonMutation<'a> {
+    entity: &'a DiffEntity,
+    operation: &'a DiffOperation,
+    target: &'a str,
+    metadata: BTreeMap<&'a str, &'a str>,
+    is_breaking: bool,
+    kind: &'static str,
+}
+
+impl<'a> From<&'a SchemaMutation> for JsonMutation<'a> {
+    fn from(m: &'a SchemaMutation) -> Self {
+        Self {
+            entity: &m.entity,
+            operation: &m.operation,
+            target: &m.target,
+            metadata: m
+                .metadata
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_str()))
+                .collect(),
+            is_breaking: m.is_breaking,
+            kind: kind_of(m),
+        }
+    }
+}
+
+/// `table`, `column`, `view`, `materialized_view`, `primary_key`,
+/// `foreign_key`, `unique` (an index that is or was unique), `index` or
+/// `function`.
+fn kind_of(m: &SchemaMutation) -> &'static str {
+    match m.entity {
+        DiffEntity::Table => "table",
+        DiffEntity::Column => "column",
+        DiffEntity::View if m.metadata.contains_key("materialized") => "materialized_view",
+        DiffEntity::View => "view",
+        DiffEntity::PrimaryKey => "primary_key",
+        DiffEntity::ForeignKey => "foreign_key",
+        DiffEntity::Index if m.metadata.contains_key("unique") => "unique",
+        DiffEntity::Index => "index",
+        DiffEntity::Function => "function",
+    }
 }
 
 /// Summary statistics for schema diff.
@@ -632,6 +685,71 @@ mod tests {
         assert_eq!(mutations[1]["is_breaking"], true);
         assert_eq!(mutations[1]["metadata"]["type"], "varchar(255)");
         assert_eq!(mutations[1]["metadata"]["nullable"], "true");
+    }
+
+    #[test]
+    fn json_names_each_mutation_in_the_catalog_vocabulary_in_display_order() {
+        let mut diff = create_test_diff();
+        let with = |entity, target: &str, metadata: &[(&str, &str)]| SchemaMutation {
+            entity,
+            operation: DiffOperation::Add,
+            target: target.to_string(),
+            metadata: metadata
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+            is_breaking: false,
+        };
+        diff.mutations = vec![
+            with(DiffEntity::View, "public.v", &[]),
+            with(DiffEntity::View, "public.mv", &[("materialized", "true")]),
+            with(DiffEntity::Index, "public.t.i", &[]),
+            with(DiffEntity::Index, "public.t.u", &[("unique", "true")]),
+            with(DiffEntity::ForeignKey, "public.t.fk", &[]),
+            with(DiffEntity::PrimaryKey, "public.t", &[]),
+            with(
+                DiffEntity::Column,
+                "public.t.c",
+                &[("type", "int4"), ("nullable", "true")],
+            ),
+            with(DiffEntity::Table, "public.t", &[]),
+        ];
+        let parsed: serde_json::Value =
+            serde_json::from_str(&JsonFormatter::format(&diff).unwrap()).unwrap();
+        let kinds: Vec<&str> = parsed["mutations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["kind"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                "table",
+                "column",
+                "primary_key",
+                "foreign_key",
+                "index",
+                "unique",
+                "materialized_view",
+                "view"
+            ]
+        );
+        assert_eq!(parsed["mutations"][0]["entity"], "Table");
+
+        // Metadata keys come out in key order, run after run.
+        let keys = ["a", "b", "c", "d", "e", "f"];
+        diff.mutations = vec![with(
+            DiffEntity::Column,
+            "public.t.c",
+            &keys.map(|k| (k, "x")),
+        )];
+        let text = JsonFormatter::format(&diff).unwrap();
+        let at: Vec<usize> = keys
+            .iter()
+            .map(|k| text.find(&format!("\"{k}\": \"x\"")).unwrap())
+            .collect();
+        assert!(at.windows(2).all(|w| w[0] < w[1]), "{text}");
     }
 
     #[test]
