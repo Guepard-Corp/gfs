@@ -7,7 +7,7 @@ use gfs_domain::ports::compute::{ComputeDefinition, EnvVar, PortMapping};
 use gfs_domain::ports::database_provider::{
     ConnectionParams, ContainerProvider, DataFormat, DatabaseProvider, DatabaseProviderArg,
     DatabaseProviderRegistry, ExportSpec, ImportSpec, ProviderError, Result, SIGTERM,
-    SchemaExtractionSpec, SupportedFeature,
+    SchemaExtractionSpec, StdinCommand, SupportedFeature,
 };
 
 const NAME: &str = "clickhouse";
@@ -575,6 +575,26 @@ fi"#,
         ))
     }
 
+    fn query_in_instance_stdin_command(
+        &self,
+        sql: &str,
+        database: Option<&str>,
+    ) -> std::result::Result<StdinCommand, ProviderError> {
+        if sql.trim().is_empty() {
+            return Err(ProviderError::InvalidParams("empty SQL".into()));
+        }
+        let db = match database.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(name) => gfs_domain::utils::shell::shell_single_quote(name),
+            None => r#""${CLICKHOUSE_DB:-default}""#.to_string(),
+        };
+        Ok(StdinCommand {
+            command: format!(
+                r#"clickhouse-client --host 127.0.0.1 --user "${{CLICKHOUSE_USER:-default}}" --password "${{CLICKHOUSE_PASSWORD:-clickhouse}}" --database {db} --multiquery"#
+            ),
+            stdin: sql.to_string(),
+        })
+    }
+
     fn schema_extraction_spec(
         &self,
         params: &ConnectionParams,
@@ -690,6 +710,37 @@ pub fn register(registry: &impl DatabaseProviderRegistry) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_query_is_passed_on_stdin_never_in_the_command() {
+        let provider = ClickhouseProvider::new();
+        let sql = "SELECT 'secret-value' AS probe;";
+        let command = provider
+            .query_in_instance_stdin_command(sql, Some("events"))
+            .expect("stdin command");
+        assert_eq!(command.stdin, sql);
+        assert!(command.command.contains("--database 'events' --multiquery"));
+        assert!(!command.command.contains("secret-value"));
+    }
+
+    #[test]
+    fn a_query_without_database_reads_the_default_database() {
+        let provider = ClickhouseProvider::new();
+        let command = provider
+            .query_in_instance_stdin_command("SELECT 1", None)
+            .expect("stdin command");
+        assert!(command.command.contains(r#""${CLICKHOUSE_DB:-default}""#));
+    }
+
+    #[test]
+    fn an_empty_query_is_refused() {
+        let provider = ClickhouseProvider::new();
+        assert!(
+            provider
+                .query_in_instance_stdin_command("  ", None)
+                .is_err()
+        );
+    }
 
     #[test]
     fn the_server_also_logs_to_stdout_so_pod_logs_carry_its_log() {
