@@ -949,6 +949,8 @@ impl DatabaseProvider for PostgresqlProvider {
                     i.indisprimary as is_primary,
                     pg_get_indexdef(i.indexrelid) as index_definition,
                     am.amname as access_method,
+                    (SELECT json_agg(pg_get_indexdef(i.indexrelid, k.ord::int, true) ORDER BY k.ord)
+                        FROM generate_series(1, i.indnkeyatts) AS k(ord)) as columns,
                     obj_description(i.indexrelid, 'pg_class') as comment
                 FROM pg_index i
                 JOIN pg_class ic ON ic.oid = i.indexrelid
@@ -974,6 +976,23 @@ impl DatabaseProvider for PostgresqlProvider {
                 FROM pg_class c
                 JOIN pg_namespace n ON n.oid = c.relnamespace
                 WHERE c.relkind = 'v'
+                    AND n.nspname NOT IN ('pg_catalog', 'information_schema')
+            ) t;"
+                .to_string(),
+        );
+
+        queries.insert(
+            "materialized_views".to_string(),
+            "SELECT COALESCE(json_agg(row_to_json(t) ORDER BY t.schema, t.name), '[]'::json)::text FROM (
+                SELECT
+                    c.oid::bigint as id,
+                    n.nspname as schema,
+                    c.relname as name,
+                    c.relispopulated as is_populated,
+                    obj_description(c.oid, 'pg_class') as comment
+                FROM pg_class c
+                JOIN pg_namespace n ON n.oid = c.relnamespace
+                WHERE c.relkind = 'm'
                     AND n.nspname NOT IN ('pg_catalog', 'information_schema')
             ) t;"
                 .to_string(),
@@ -1306,6 +1325,9 @@ impl ContainerProvider for PostgresqlProvider {
         let views_q = queries
             .get("views")
             .ok_or_else(|| ProviderError::InvalidParams("missing views query".into()))?;
+        let materialized_views_q = queries.get("materialized_views").ok_or_else(|| {
+            ProviderError::InvalidParams("missing materialized views query".into())
+        })?;
 
         // Run schema extraction inside a container (no psql on host required).
         // Output uses delimiters for parsing.
@@ -1347,6 +1369,11 @@ echo "GFS_SCHEMA_VIEWS"
 {views_query}
 VIEWS_EOF
 )"
+echo "GFS_SCHEMA_MATERIALIZED_VIEWS"
+{pin} {password_file} psql -h {host} -p {port} -U {user} -d {db} -t -A -c "$(cat <<'MATERIALIZED_VIEWS_EOF'
+{materialized_views_query}
+MATERIALIZED_VIEWS_EOF
+)"
 echo "GFS_SCHEMA_DDL"
 {password_file} pg_dump -h {host} -p {port} -U {user} -d {db} --schema-only --no-owner --no-privileges || true"#,
             pin = MANAGEMENT_SEARCH_PATH_PIN,
@@ -1360,6 +1387,7 @@ echo "GFS_SCHEMA_DDL"
             columns_query = columns_q,
             indexes_query = indexes_q,
             views_query = views_q,
+            materialized_views_query = materialized_views_q,
         );
 
         Ok(Some(SchemaExtractionSpec {

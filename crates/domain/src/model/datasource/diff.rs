@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
-use super::{Column, DatasourceMetadata, Index, Table, View};
+use super::{Column, DatasourceMetadata, Index, MaterializedView, Table, View};
 
 /// Types of diff operations.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -72,6 +72,7 @@ pub fn compute_schema_diff(
     // Compare tables and views
     diff_tables(old_metadata, new_metadata, &mut mutations);
     let reported_views = diff_views(old_metadata, new_metadata, &mut mutations);
+    diff_materialized_views(old_metadata, new_metadata, &mut mutations);
 
     // Compare columns
     diff_columns(old_metadata, new_metadata, &reported_views, &mut mutations);
@@ -353,6 +354,45 @@ fn diff_views(
         });
     }
     reported
+}
+
+/// Compare materialized views, reported as VIEW lines with `materialized=true`.
+/// Like views, they are compared only when both sides list them.
+fn diff_materialized_views(
+    old_metadata: &DatasourceMetadata,
+    new_metadata: &DatasourceMetadata,
+    mutations: &mut Vec<SchemaMutation>,
+) {
+    let (Some(old_views), Some(new_views)) = (
+        &old_metadata.materialized_views,
+        &new_metadata.materialized_views,
+    ) else {
+        return;
+    };
+    let names = |views: &[MaterializedView]| -> HashSet<String> {
+        views
+            .iter()
+            .map(|v| format!("{}.{}", v.schema, v.name))
+            .collect()
+    };
+    let (old_names, new_names) = (names(old_views), names(new_views));
+    let mut push = |name: &String, operation: DiffOperation, is_breaking: bool| {
+        let mut metadata = HashMap::new();
+        metadata.insert("materialized".to_string(), "true".to_string());
+        mutations.push(SchemaMutation {
+            entity: DiffEntity::View,
+            operation,
+            target: name.clone(),
+            metadata,
+            is_breaking,
+        });
+    };
+    for name in old_names.difference(&new_names) {
+        push(name, DiffOperation::Drop, true);
+    }
+    for name in new_names.difference(&old_names) {
+        push(name, DiffOperation::Add, false);
+    }
 }
 
 /// Compare primary keys, foreign keys and indexes of the tables both sides
@@ -905,6 +945,51 @@ mod tests {
                 .mutations
                 .iter()
                 .all(|m| m.entity == DiffEntity::Column)
+        );
+    }
+
+    fn materialized(name: &str) -> MaterializedView {
+        serde_json::from_value(serde_json::json!({
+            "id": 3, "schema": "public", "name": name, "is_populated": true, "comment": null
+        }))
+        .expect("materialized view fixture")
+    }
+
+    #[test]
+    fn a_materialized_view_is_a_view_line_marked_materialized() {
+        let mut old = metadata(vec![]);
+        old.materialized_views = Some(vec![]);
+        let mut new = metadata(vec![]);
+        new.materialized_views = Some(vec![materialized("order_totals")]);
+        let added = compute_schema_diff(&old, &new, "a", "b");
+        let m = only(&added);
+        assert_eq!(
+            (&m.entity, &m.operation, m.target.as_str()),
+            (
+                &DiffEntity::View,
+                &DiffOperation::Add,
+                "public.order_totals"
+            )
+        );
+        assert_eq!(
+            m.metadata.get("materialized").map(String::as_str),
+            Some("true")
+        );
+        assert!(!added.has_breaking_changes);
+        assert!(compute_schema_diff(&new, &old, "b", "a").has_breaking_changes);
+
+        // A schema recorded without the list says nothing about them.
+        let mut unlisted = old.clone();
+        unlisted.materialized_views = None;
+        assert!(
+            compute_schema_diff(&unlisted, &new, "a", "b")
+                .mutations
+                .is_empty()
+        );
+        assert!(
+            compute_schema_diff(&new, &unlisted, "b", "a")
+                .mutations
+                .is_empty()
         );
     }
 

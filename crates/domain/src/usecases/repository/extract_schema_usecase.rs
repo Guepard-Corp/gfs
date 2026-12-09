@@ -12,7 +12,9 @@ use std::path::Path;
 use std::sync::Arc;
 
 use crate::model::config::GfsConfig;
-use crate::model::datasource::{Column, DatasourceMetadata, Index, Schema, Table, View};
+use crate::model::datasource::{
+    Column, DatasourceMetadata, Index, MaterializedView, Schema, Table, View,
+};
 use crate::ports::compute::{Compute, ComputeError, InstanceId};
 use crate::ports::database_provider::{
     ConnectionParams, DatabaseProvider, DatabaseProviderRegistry,
@@ -78,6 +80,7 @@ const DELIM_TABLES: &str = "GFS_SCHEMA_TABLES";
 const DELIM_COLUMNS: &str = "GFS_SCHEMA_COLUMNS";
 const DELIM_INDEXES: &str = "GFS_SCHEMA_INDEXES";
 const DELIM_VIEWS: &str = "GFS_SCHEMA_VIEWS";
+const DELIM_MATERIALIZED_VIEWS: &str = "GFS_SCHEMA_MATERIALIZED_VIEWS";
 /// Optional trailing section carrying the schema-only DDL dump (raw SQL, not JSON).
 const DELIM_DDL: &str = "GFS_SCHEMA_DDL";
 
@@ -152,6 +155,7 @@ impl<R: DatabaseProviderRegistry> ExtractSchemaUseCase<R> {
             columns,
             views,
             indexes,
+            materialized_views,
             ddl,
         } = parse_schema_output(&stdout).map_err(ExtractSchemaError::ExtractionFailed)?;
 
@@ -166,7 +170,7 @@ impl<R: DatabaseProviderRegistry> ExtractSchemaUseCase<R> {
             functions: None,
             indexes,
             triggers: None,
-            materialized_views: None,
+            materialized_views,
             types: None,
             foreign_tables: None,
             policies: None,
@@ -274,6 +278,8 @@ struct ParsedSchema {
     /// `None` when the provider emits no `GFS_SCHEMA_INDEXES` section. A
     /// schema recorded with one also carries its primary and foreign keys.
     indexes: Option<Vec<Index>>,
+    /// `None` when the provider emits no `GFS_SCHEMA_MATERIALIZED_VIEWS` section.
+    materialized_views: Option<Vec<MaterializedView>>,
     /// Schema-only DDL dump. Empty when the sidecar emits no `GFS_SCHEMA_DDL`
     /// section.
     ddl: String,
@@ -289,6 +295,7 @@ fn parse_schema_output(stdout: &str) -> Result<ParsedSchema, String> {
         columns: Vec::new(),
         views: None,
         indexes: None,
+        materialized_views: None,
         ddl: String::new(),
     };
 
@@ -304,6 +311,7 @@ fn parse_schema_output(stdout: &str) -> Result<ParsedSchema, String> {
             DELIM_COLUMNS => Some("columns"),
             DELIM_INDEXES => Some("indexes"),
             DELIM_VIEWS => Some("views"),
+            DELIM_MATERIALIZED_VIEWS => Some("materialized_views"),
             DELIM_DDL => Some("ddl"),
             _ => None,
         };
@@ -378,6 +386,13 @@ fn flush_section(
             parsed.views = Some(
                 serde_json::from_str(&json_str)
                     .map_err(|e| format!("failed to parse views: {e}"))?,
+            );
+        }
+        "materialized_views" => {
+            let json_str = extract_json(&content)?;
+            parsed.materialized_views = Some(
+                serde_json::from_str(&json_str)
+                    .map_err(|e| format!("failed to parse materialized views: {e}"))?,
             );
         }
         _ => {}
@@ -505,6 +520,26 @@ CREATE TABLE public.users (
             .views
             .expect("views");
         assert_eq!(views[0].name, "v_users");
+    }
+
+    #[test]
+    fn a_materialized_views_section_is_recorded_and_its_absence_is_recorded_as_unknown() {
+        let base =
+            "GFS_SCHEMA_VERSION\nPostgreSQL 17\nGFS_SCHEMA_TABLES\n[]\nGFS_SCHEMA_COLUMNS\n[]\n";
+        assert!(
+            parse_schema_output(base)
+                .unwrap()
+                .materialized_views
+                .is_none()
+        );
+        let with_one = format!(
+            "{base}GFS_SCHEMA_MATERIALIZED_VIEWS\n[{{\"id\":8,\"schema\":\"public\",\"name\":\"order_totals\",\"is_populated\":true,\"comment\":null}}]\nGFS_SCHEMA_DDL\nCREATE MATERIALIZED VIEW x;\n"
+        );
+        let parsed = parse_schema_output(&with_one).unwrap();
+        let views = parsed.materialized_views.expect("materialized views");
+        assert_eq!(views[0].name, "order_totals");
+        assert!(views[0].is_populated);
+        assert!(parsed.ddl.contains("MATERIALIZED VIEW"));
     }
 
     #[test]
