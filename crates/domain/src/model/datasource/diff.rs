@@ -71,10 +71,10 @@ pub fn compute_schema_diff(
 
     // Compare tables and views
     diff_tables(old_metadata, new_metadata, &mut mutations);
-    diff_views(old_metadata, new_metadata, &mut mutations);
+    let reported_views = diff_views(old_metadata, new_metadata, &mut mutations);
 
     // Compare columns
-    diff_columns(old_metadata, new_metadata, &mut mutations);
+    diff_columns(old_metadata, new_metadata, &reported_views, &mut mutations);
 
     // Compare primary keys, foreign keys and indexes
     diff_keys_and_indexes(old_metadata, new_metadata, &mut mutations);
@@ -145,10 +145,12 @@ fn diff_tables(
     }
 }
 
-/// Compare columns between old and new metadata.
+/// Compare columns between old and new metadata. The columns of a view added
+/// or dropped as a whole are left out: its VIEW line already says so.
 fn diff_columns(
     old_metadata: &DatasourceMetadata,
     new_metadata: &DatasourceMetadata,
+    reported_views: &HashSet<String>,
     mutations: &mut Vec<SchemaMutation>,
 ) {
     // Build column maps using schema.table.column as key
@@ -168,7 +170,9 @@ fn diff_columns(
 
     // Find dropped columns
     for (column_name, old_col) in &old_columns {
-        if !new_columns.contains_key(column_name) {
+        if !new_columns.contains_key(column_name)
+            && !reported_views.contains(&relation_key(old_col))
+        {
             let mut metadata = HashMap::new();
             metadata.insert("type".to_string(), shown_type(old_col));
             metadata.insert("nullable".to_string(), old_col.is_nullable.to_string());
@@ -185,7 +189,9 @@ fn diff_columns(
 
     // Find added columns
     for (column_name, new_col) in &new_columns {
-        if !old_columns.contains_key(column_name) {
+        if !old_columns.contains_key(column_name)
+            && !reported_views.contains(&relation_key(new_col))
+        {
             let mut metadata = HashMap::new();
             metadata.insert("type".to_string(), shown_type(new_col));
             metadata.insert("nullable".to_string(), new_col.is_nullable.to_string());
@@ -298,16 +304,23 @@ fn relations(metadata: &DatasourceMetadata) -> HashSet<String> {
         .collect()
 }
 
-/// Compare views. A schema recorded without a view list (`views: None`) says
-/// nothing about views, so they are compared only when both sides list them.
+/// Compare views, and return the views reported as added or dropped. A schema
+/// recorded without a view list (`views: None`) says nothing about views, so
+/// they are compared only when both sides list them.
+///
+/// A view on both sides whose columns changed is left to `diff_columns`: one
+/// COLUMN line per column, with its own breaking flag, as for a table.
 fn diff_views(
     old_metadata: &DatasourceMetadata,
     new_metadata: &DatasourceMetadata,
     mutations: &mut Vec<SchemaMutation>,
-) {
+) -> HashSet<String> {
+    let mut reported = HashSet::new();
     let (Some(old_views), Some(new_views)) = (&old_metadata.views, &new_metadata.views) else {
-        return;
+        return reported;
     };
+    // A table replaced by a view of the same name keeps its column lines.
+    let (old_relations, new_relations) = (relations(old_metadata), relations(new_metadata));
     let names = |views: &[View]| -> HashSet<String> {
         views
             .iter()
@@ -316,6 +329,9 @@ fn diff_views(
     };
     let (old_names, new_names) = (names(old_views), names(new_views));
     for name in old_names.difference(&new_names) {
+        if !new_relations.contains(name) {
+            reported.insert(name.clone());
+        }
         mutations.push(SchemaMutation {
             entity: DiffEntity::View,
             operation: DiffOperation::Drop,
@@ -325,6 +341,9 @@ fn diff_views(
         });
     }
     for name in new_names.difference(&old_names) {
+        if !old_relations.contains(name) {
+            reported.insert(name.clone());
+        }
         mutations.push(SchemaMutation {
             entity: DiffEntity::View,
             operation: DiffOperation::Add,
@@ -333,6 +352,7 @@ fn diff_views(
             is_breaking: false,
         });
     }
+    reported
 }
 
 /// Compare primary keys, foreign keys and indexes of the tables both sides
@@ -797,6 +817,68 @@ mod tests {
         assert!(!added.has_breaking_changes);
         let dropped = compute_schema_diff(&new, &old, "b", "a");
         assert!(dropped.has_breaking_changes, "{:?}", dropped.mutations);
+    }
+
+    #[test]
+    fn a_view_added_or_dropped_is_one_line_without_its_columns() {
+        let mut old = metadata(vec![]);
+        old.views = Some(vec![]);
+        let mut new = metadata(vec![
+            column("v_users", "id", "int4", true),
+            column("v_users", "email", "text", true),
+        ]);
+        new.views = Some(vec![view("v_users")]);
+        let m = only(&compute_schema_diff(&old, &new, "a", "b")).clone();
+        assert_eq!(
+            (m.entity, m.operation),
+            (DiffEntity::View, DiffOperation::Add)
+        );
+        let dropped = compute_schema_diff(&new, &old, "b", "a");
+        let m = only(&dropped);
+        assert_eq!(
+            (&m.entity, &m.operation),
+            (&DiffEntity::View, &DiffOperation::Drop)
+        );
+        assert!(m.is_breaking);
+
+        // Without a view list on one side, the view's columns are all there is.
+        let mut unlisted = old.clone();
+        unlisted.views = None;
+        let columns_only = compute_schema_diff(&new, &unlisted, "b", "a");
+        assert_eq!(
+            columns_only.mutations.len(),
+            2,
+            "{:?}",
+            columns_only.mutations
+        );
+        assert!(
+            columns_only
+                .mutations
+                .iter()
+                .all(|m| m.entity == DiffEntity::Column)
+        );
+    }
+
+    #[test]
+    fn a_column_change_of_a_view_on_both_sides_is_a_column_line() {
+        let mut old = metadata(vec![column("v_users", "id", "int4", true)]);
+        old.views = Some(vec![view("v_users")]);
+        let mut new = metadata(vec![
+            column("v_users", "id", "int4", true),
+            column("v_users", "email", "text", true),
+        ]);
+        new.views = Some(vec![view("v_users")]);
+        let m = only(&compute_schema_diff(&old, &new, "a", "b")).clone();
+        assert_eq!(
+            (m.entity, m.operation, m.target.as_str()),
+            (
+                DiffEntity::Column,
+                DiffOperation::Add,
+                "public.v_users.email"
+            )
+        );
+        let back = compute_schema_diff(&new, &old, "b", "a");
+        assert!(only(&back).is_breaking);
     }
 
     #[test]
