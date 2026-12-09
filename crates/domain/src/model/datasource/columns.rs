@@ -13,6 +13,11 @@ pub struct Column {
     pub ordinal_position: i32,
     pub data_type: String,
     pub format: String,
+    /// The type as the database writes it, length and precision included
+    /// (`character varying(100)`, `numeric(6,1)`). `None` when the provider
+    /// does not record it, as every schema recorded before it existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub full_type: Option<String>,
     pub is_identity: bool,
     pub identity_generation: Option<String>,
     pub is_generated: bool,

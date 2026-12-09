@@ -170,7 +170,7 @@ fn diff_columns(
     for (column_name, old_col) in &old_columns {
         if !new_columns.contains_key(column_name) {
             let mut metadata = HashMap::new();
-            metadata.insert("type".to_string(), old_col.data_type.clone());
+            metadata.insert("type".to_string(), shown_type(old_col));
             metadata.insert("nullable".to_string(), old_col.is_nullable.to_string());
 
             mutations.push(SchemaMutation {
@@ -187,7 +187,7 @@ fn diff_columns(
     for (column_name, new_col) in &new_columns {
         if !old_columns.contains_key(column_name) {
             let mut metadata = HashMap::new();
-            metadata.insert("type".to_string(), new_col.data_type.clone());
+            metadata.insert("type".to_string(), shown_type(new_col));
             metadata.insert("nullable".to_string(), new_col.is_nullable.to_string());
             if let Some(default) = &new_col.default_value {
                 metadata.insert("default".to_string(), default.to_string());
@@ -215,13 +215,20 @@ fn diff_columns(
             let mut changes = HashMap::new();
             let mut is_breaking = false;
 
-            // Check type change
-            if old_col.data_type != new_col.data_type {
-                let type_change = format!("{}->{}", old_col.data_type, new_col.data_type);
-                changes.insert("type".to_string(), type_change.clone());
+            // Check type change. Length and precision are compared only when
+            // both sides recorded them: a schema recorded without them says
+            // nothing about them.
+            let (old_type, new_type) = if old_col.full_type.is_some() && new_col.full_type.is_some()
+            {
+                (shown_type(old_col), shown_type(new_col))
+            } else {
+                (old_col.data_type.clone(), new_col.data_type.clone())
+            };
+            if old_type != new_type {
+                changes.insert("type".to_string(), format!("{old_type}->{new_type}"));
 
                 // Check if it's a narrowing change
-                if is_type_narrowing(&old_col.data_type, &new_col.data_type) {
+                if is_type_narrowing(&old_type, &new_type) {
                     is_breaking = true;
                 }
             }
@@ -528,14 +535,69 @@ fn index_mutation(
     }
 }
 
+/// A column's type with its length or precision, in the provider's short type
+/// name: `varchar(100)`, `numeric(6,1)`. The modifier comes from `full_type`;
+/// without one this is `data_type`. It never holds a space, so the agentic
+/// line format stays one `key=value` per field.
+fn shown_type(column: &Column) -> String {
+    let modifier = column.full_type.as_deref().and_then(|full| {
+        let open = full.find('(')?;
+        let close = open + full[open..].find(')')?;
+        Some(&full[open..=close])
+    });
+    match modifier {
+        Some(modifier) if !column.data_type.contains('(') => {
+            format!("{}{}", column.data_type, modifier)
+        }
+        _ => column.data_type.clone(),
+    }
+}
+
+/// Precision and scale of `numeric(p,s)` / `numeric(p)`; `None` for anything
+/// else, an unconstrained `numeric` included.
+fn numeric_precision(type_str: &str) -> Option<(u32, u32)> {
+    let inner = type_str
+        .strip_prefix("numeric(")
+        .or_else(|| type_str.strip_prefix("decimal("))?
+        .strip_suffix(')')?;
+    let mut parts = inner.split(',').map(|p| p.trim().parse::<u32>());
+    let precision = parts.next()?.ok()?;
+    let scale = parts.next().unwrap_or(Ok(0)).ok()?;
+    Some((precision, scale))
+}
+
+fn is_varchar(type_str: &str) -> bool {
+    type_str.starts_with("varchar") || type_str.starts_with("character varying")
+}
+
 /// Check if a type change is narrowing (breaking).
 fn is_type_narrowing(old_type: &str, new_type: &str) -> bool {
     // Parse varchar lengths
-    if let (Some(old_len), Some(new_len)) = (
+    match (
         extract_varchar_length(old_type),
         extract_varchar_length(new_type),
     ) {
-        return new_len < old_len; // varchar(255) -> varchar(100) is narrowing
+        (Some(old_len), Some(new_len)) => return new_len < old_len, // varchar(255) -> varchar(100)
+        (None, Some(_)) if is_varchar(old_type) => return true,     // unbounded -> bounded
+        _ => {}
+    }
+
+    // numeric(10,2) -> numeric(6,1) loses integer digits or scale; an
+    // unconstrained numeric -> numeric(p,s) can no longer hold every value.
+    match (numeric_precision(old_type), numeric_precision(new_type)) {
+        (Some((old_p, old_s)), Some((new_p, new_s))) => {
+            return new_s < old_s || new_p.saturating_sub(new_s) < old_p.saturating_sub(old_s);
+        }
+        (None, Some(_)) if old_type == "numeric" => return true,
+        _ => {}
+    }
+    if numeric_precision(old_type).is_some()
+        && matches!(
+            new_type,
+            "int2" | "int4" | "int8" | "smallint" | "integer" | "bigint"
+        )
+    {
+        return true;
     }
 
     // Common narrowing patterns
@@ -543,7 +605,7 @@ fn is_type_narrowing(old_type: &str, new_type: &str) -> bool {
         ("bigint", "int") | ("bigint", "smallint") | ("bigint", "integer") => true,
         ("int", "smallint") | ("integer", "smallint") => true,
         ("double precision", "real") => true,
-        ("text", s) if s.starts_with("varchar") => true,
+        ("text", s) if is_varchar(s) => true,
         ("numeric", "int") | ("numeric", "integer") | ("numeric", "bigint") => true,
         // PostgreSQL records `udt_name`, so these are the names it actually stores.
         ("int8", "int4") | ("int8", "int2") | ("int4", "int2") => true,
@@ -929,6 +991,74 @@ mod tests {
                 .mutations
                 .is_empty()
         );
+    }
+
+    fn typed(table: &str, name: &str, data_type: &str, full_type: Option<&str>) -> Column {
+        let mut c = column(table, name, data_type, true);
+        c.full_type = full_type.map(str::to_string);
+        c
+    }
+
+    #[test]
+    fn a_length_or_precision_change_is_reported_and_narrowing_one_is_breaking() {
+        let old = metadata(vec![
+            typed("users", "email", "varchar", Some("character varying(255)")),
+            typed("orders", "total", "numeric", Some("numeric(10,2)")),
+        ]);
+        let new = metadata(vec![
+            typed("users", "email", "varchar", Some("character varying(100)")),
+            typed("orders", "total", "numeric", Some("numeric(6,1)")),
+        ]);
+        let narrowed = compute_schema_diff(&old, &new, "a", "b");
+        assert_eq!(narrowed.mutations.len(), 2, "{:?}", narrowed.mutations);
+        assert!(
+            narrowed.mutations.iter().all(|m| m.is_breaking),
+            "{:?}",
+            narrowed.mutations
+        );
+        let email = narrowed
+            .mutations
+            .iter()
+            .find(|m| m.target == "public.users.email")
+            .expect("email change");
+        assert_eq!(email.metadata["type"], "varchar(255)->varchar(100)");
+
+        let widened = compute_schema_diff(&new, &old, "b", "a");
+        assert_eq!(widened.mutations.len(), 2, "{:?}", widened.mutations);
+        assert!(!widened.has_breaking_changes, "{:?}", widened.mutations);
+    }
+
+    #[test]
+    fn a_column_recorded_without_its_full_type_shows_no_type_change() {
+        let old = metadata(vec![typed("users", "email", "varchar", None)]);
+        let new = metadata(vec![typed(
+            "users",
+            "email",
+            "varchar",
+            Some("character varying(100)"),
+        )]);
+        assert!(
+            compute_schema_diff(&old, &new, "a", "b")
+                .mutations
+                .is_empty()
+        );
+        assert!(
+            compute_schema_diff(&new, &old, "b", "a")
+                .mutations
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn numeric_narrowing() {
+        assert!(is_type_narrowing("numeric(10,2)", "numeric(6,1)"));
+        assert!(is_type_narrowing("numeric(10,2)", "numeric(10,1)"));
+        assert!(!is_type_narrowing("numeric(6,1)", "numeric(10,2)"));
+        assert!(is_type_narrowing("numeric", "numeric(10,2)"));
+        assert!(!is_type_narrowing("numeric(10,2)", "numeric"));
+        assert!(is_type_narrowing("numeric(10,2)", "int4"));
+        assert!(is_type_narrowing("varchar", "varchar(10)"));
+        assert!(!is_type_narrowing("varchar(10)", "varchar"));
     }
 
     #[test]

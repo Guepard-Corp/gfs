@@ -893,6 +893,15 @@ impl DatabaseProvider for PostgresqlProvider {
                     ordinal_position,
                     udt_name as data_type,
                     udt_name as format,
+                    (
+                        SELECT format_type(a.atttypid, a.atttypmod)
+                        FROM pg_attribute a
+                        JOIN pg_class c ON c.oid = a.attrelid
+                        JOIN pg_namespace n ON n.oid = c.relnamespace
+                        WHERE n.nspname = cols.table_schema
+                            AND c.relname = cols.table_name
+                            AND a.attname = cols.column_name
+                    ) as full_type,
                     COALESCE(is_identity = 'YES', false) as is_identity,
                     identity_generation as identity_generation,
                     COALESCE(is_generated = 'ALWAYS', false) as is_generated,
