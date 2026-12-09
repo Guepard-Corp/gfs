@@ -356,7 +356,8 @@ fn diff_views(
 }
 
 /// Compare primary keys, foreign keys and indexes of the tables both sides
-/// hold; a table added or dropped already says its keys came or went.
+/// hold, and list those of a table added in the diff. A dropped table's TABLE
+/// DROP already says its keys went.
 ///
 /// A schema recorded without an index list (`indexes: None`) was extracted
 /// before keys were: its key lists are empty whatever the database held. Keys
@@ -370,10 +371,6 @@ fn diff_keys_and_indexes(
     new_metadata: &DatasourceMetadata,
     mutations: &mut Vec<SchemaMutation>,
 ) {
-    let (Some(old_indexes), Some(new_indexes)) = (&old_metadata.indexes, &new_metadata.indexes)
-    else {
-        return;
-    };
     let tables = |metadata: &DatasourceMetadata| -> HashMap<String, Table> {
         metadata
             .tables
@@ -382,6 +379,19 @@ fn diff_keys_and_indexes(
             .collect()
     };
     let (old_tables, new_tables) = (tables(old_metadata), tables(new_metadata));
+    if let Some(new_indexes) = &new_metadata.indexes {
+        list_keys_of_added_tables(
+            old_metadata,
+            new_metadata,
+            new_indexes,
+            &new_tables,
+            mutations,
+        );
+    }
+    let (Some(old_indexes), Some(new_indexes)) = (&old_metadata.indexes, &new_metadata.indexes)
+    else {
+        return;
+    };
     for (name, old_table) in &old_tables {
         if let Some(new_table) = new_tables.get(name) {
             diff_primary_key(name, old_table, new_table, mutations);
@@ -407,6 +417,45 @@ fn diff_keys_and_indexes(
         if !old.contains_key(name) {
             mutations.push(index_mutation(name, DiffOperation::Add, index, index));
         }
+    }
+}
+
+/// The keys and indexes of a table added in the diff, as additions. None is
+/// breaking: nothing could depend on a table that did not exist. Only the new
+/// side needs an index list, since the table is new whatever the old side
+/// recorded.
+fn list_keys_of_added_tables(
+    old_metadata: &DatasourceMetadata,
+    new_metadata: &DatasourceMetadata,
+    new_indexes: &[Index],
+    new_tables: &HashMap<String, Table>,
+    mutations: &mut Vec<SchemaMutation>,
+) {
+    let old_relations = relations(old_metadata);
+    let added: HashSet<&String> = new_tables
+        .keys()
+        .filter(|name| !old_relations.contains(*name))
+        .collect();
+    let first = mutations.len();
+    let mut names: Vec<&&String> = added.iter().collect();
+    names.sort();
+    for name in names {
+        let table = &new_tables[*name];
+        let mut empty = table.clone();
+        empty.primary_keys.clear();
+        empty.relationships.clear();
+        diff_primary_key(name, &empty, table, mutations);
+        diff_foreign_keys(name, &empty, table, mutations);
+    }
+    let mut indexes: Vec<_> = keyed_indexes(new_metadata, new_indexes, &added)
+        .into_iter()
+        .collect();
+    indexes.sort_by(|a, b| a.0.cmp(&b.0));
+    for (name, index) in indexes {
+        mutations.push(index_mutation(&name, DiffOperation::Add, index, index));
+    }
+    for mutation in &mut mutations[first..] {
+        mutation.is_breaking = false;
     }
 }
 
@@ -1051,6 +1100,64 @@ mod tests {
         let added = compute_schema_diff(&without, &with, "b", "a");
         assert_eq!(only(&added).operation, DiffOperation::Add);
         assert!(!added.has_breaking_changes);
+    }
+
+    #[test]
+    fn the_keys_and_indexes_of_a_new_table_are_listed_and_never_breaking() {
+        let mut before = keyed_schema();
+        before.tables.retain(|t| t.name == "users");
+        before.indexes.as_mut().unwrap().retain(|i| i.table_id == 1);
+        let after = keyed_schema();
+        let diff = compute_schema_diff(&before, &after, "a", "b");
+        let mut lines: Vec<(DiffEntity, String)> = diff
+            .mutations
+            .iter()
+            .map(|m| (m.entity.clone(), m.target.clone()))
+            .collect();
+        lines.sort();
+        assert_eq!(
+            lines,
+            vec![
+                (DiffEntity::Table, "public.orders".to_string()),
+                (DiffEntity::PrimaryKey, "public.orders".to_string()),
+                (
+                    DiffEntity::ForeignKey,
+                    "public.orders.orders_user_id_fkey".to_string()
+                ),
+                (
+                    DiffEntity::Index,
+                    "public.orders.orders_user_idx".to_string()
+                ),
+            ]
+        );
+        assert!(!diff.has_breaking_changes, "{:?}", diff.mutations);
+
+        // A unique index of a new table is listed, and still not breaking.
+        let mut unique = after.clone();
+        for i in unique.indexes.as_mut().unwrap() {
+            if i.name.as_deref() == Some("orders_user_idx") {
+                i.is_unique = true;
+            }
+        }
+        let diff = compute_schema_diff(&before, &unique, "a", "b");
+        assert!(diff.mutations.iter().any(|m| m.entity == DiffEntity::Index
+            && m.metadata.get("unique").map(String::as_str) == Some("true")));
+        assert!(!diff.has_breaking_changes, "{:?}", diff.mutations);
+
+        // Dropping the table stays TABLE DROP alone, breaking.
+        let dropped = compute_schema_diff(&after, &before, "b", "a");
+        let m = only(&dropped);
+        assert_eq!(
+            (&m.entity, &m.operation),
+            (&DiffEntity::Table, &DiffOperation::Drop)
+        );
+        assert!(m.is_breaking);
+
+        // A new side recorded without an index list lists no keys.
+        let mut unlisted = after.clone();
+        unlisted.indexes = None;
+        let diff = compute_schema_diff(&before, &unlisted, "a", "b");
+        assert_eq!(only(&diff).entity, DiffEntity::Table);
     }
 
     #[test]
