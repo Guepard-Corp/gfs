@@ -1,6 +1,6 @@
 //! MySQL provider: compute definition, connection string, and related behaviour.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use gfs_domain::ports::compute::{ComputeDefinition, EnvVar, PortMapping};
@@ -23,6 +23,115 @@ const ENV_DATABASE: &str = "MYSQL_DATABASE";
 
 const DEFAULT_ROOT_PASSWORD: &str = "mysql";
 const DEFAULT_DB: &str = "mysql";
+
+/// Flushes every dirty page and waits for a checkpoint at the end of the redo
+/// log; see [`ContainerProvider::prepare_for_snapshot`]. `settled` prints that
+/// log sequence number when the engine has settled.
+const FLUSH_SCRIPT: &str = r#"s() { MYSQL_PWD="$MYSQL_ROOT_PASSWORD" mysql -h 127.0.0.1 -u root -N -r -e "$1"; }
+settled() { s "SHOW ENGINE INNODB STATUS" | awk '/^Log sequence number/ { lsn = $4 } /^Last checkpoint at/ { checkpoint = $4 } /^Modified db pages/ && $4 != 0 { dirty = 1 } END { if (lsn != "" && lsn == checkpoint && !dirty) print lsn; else exit 1 }'; }
+set -- $(s "SELECT @@GLOBAL.innodb_max_dirty_pages_pct, @@GLOBAL.innodb_max_dirty_pages_pct_lwm") && [ $# -eq 2 ] || exit 1
+s "SET GLOBAL innodb_max_dirty_pages_pct = 0" || exit 1
+i=0
+until settled >/dev/null || [ $i -ge 50 ]; do sleep 0.1; i=$((i + 1)); done
+s "SET GLOBAL innodb_max_dirty_pages_pct = $1, innodb_max_dirty_pages_pct_lwm = $2" || exit 1"#;
+
+/// File next to `mysql.ibd` holding `lsn <n>` and `catalog <sha256>`: a digest
+/// of everything the data dictionary and the `mysql` schema hold for the user,
+/// taken once every page up to log sequence number `n` was on disk.
+///
+/// Every start of the server rewrites rows of `mysql.ibd` (character sets,
+/// collations, tablespace files, privilege tables) without changing what they
+/// say, so after a start the file never matches its commit. Comparing this
+/// digest instead tells a start from a change. It only describes the file while
+/// no page of the file is newer than `n`: a later start, or a change made after
+/// the digest, writes newer pages, and the file is then compared as it is.
+const CATALOG_FILE: &str = "gfs-catalog";
+
+/// Writes [`CATALOG_FILE`] after [`FLUSH_SCRIPT`]. It never fails the caller:
+/// when the engine has not settled, a transaction holds uncommitted changes, or
+/// a query fails, it writes `unsettled`, which matches nothing.
+///
+/// Left out of the digest, because the server rewrites them with no user
+/// action and they hold no object a user defines: the persistent statistics
+/// (`innodb_table_stats`, `innodb_index_stats`, recomputed in the background
+/// after writes), `gtid_executed` (one entry per transaction when GTIDs are on)
+/// and the `general_log` and `slow_log` tables. The last two are not even
+/// opened: opening a CSV table rewrites its `.CSM` file, which the dirty check
+/// would then report. Rows written to user tables are in their own `.ibd`
+/// files, which are compared byte for byte.
+///
+/// The `AUTO_INCREMENT=` clause of `SHOW CREATE TABLE` is dropped too: it shows
+/// the counter in memory, which a multi-row insert or a rolled-back one moves
+/// past what InnoDB persists, so a restart or a restored snapshot reports a
+/// lower value with no user action. An `ALTER TABLE ... AUTO_INCREMENT` still
+/// rewrites the table's `.ibd` (its serialized definition), where it is caught.
+const CATALOG_SCRIPT: &str = r#"q() { MYSQL_PWD="$MYSQL_ROOT_PASSWORD" mysql -h 127.0.0.1 -u root -N -B -r --init-command="SET SESSION information_schema_stats_expiry = 0" "$@"; }
+catalog() {
+  q -e "SELECT * FROM information_schema.SCHEMATA ORDER BY SCHEMA_NAME" &&
+  q -e "SELECT CONCAT('SHOW CREATE TABLE \`', REPLACE(TABLE_SCHEMA, '\`', '\`\`'), '\`.\`', REPLACE(TABLE_NAME, '\`', '\`\`'), '\`;') FROM information_schema.TABLES WHERE TABLE_TYPE = 'BASE TABLE' AND TABLE_SCHEMA NOT IN ('information_schema', 'performance_schema') AND NOT (TABLE_SCHEMA = 'mysql' AND TABLE_NAME IN ('general_log', 'slow_log')) ORDER BY TABLE_SCHEMA, TABLE_NAME" > /tmp/gfs-catalog.sql &&
+  q < /tmp/gfs-catalog.sql > /tmp/gfs-catalog.tables &&
+  sed 's/ AUTO_INCREMENT=[0-9]*//' /tmp/gfs-catalog.tables &&
+  q -e "SELECT CONCAT('SELECT * FROM \`mysql\`.\`', TABLE_NAME, '\`;') FROM information_schema.TABLES WHERE TABLE_SCHEMA = 'mysql' AND TABLE_TYPE = 'BASE TABLE' AND TABLE_NAME NOT IN ('innodb_table_stats', 'innodb_index_stats', 'gtid_executed', 'general_log', 'slow_log') ORDER BY TABLE_NAME" > /tmp/gfs-catalog.sql &&
+  q < /tmp/gfs-catalog.sql &&
+  q -e "SELECT * FROM information_schema.VIEWS ORDER BY TABLE_SCHEMA, TABLE_NAME" &&
+  q -e "SELECT * FROM information_schema.ROUTINES ORDER BY ROUTINE_SCHEMA, ROUTINE_NAME, ROUTINE_TYPE" &&
+  q -e "SELECT * FROM information_schema.PARAMETERS ORDER BY SPECIFIC_SCHEMA, SPECIFIC_NAME, ROUTINE_TYPE, ORDINAL_POSITION" &&
+  q -e "SELECT * FROM information_schema.TRIGGERS ORDER BY TRIGGER_SCHEMA, TRIGGER_NAME" &&
+  q -e "SELECT * FROM information_schema.EVENTS ORDER BY EVENT_SCHEMA, EVENT_NAME" &&
+  q -e "SELECT * FROM information_schema.COLUMN_STATISTICS ORDER BY SCHEMA_NAME, TABLE_NAME, COLUMN_NAME" &&
+  q -e "SELECT * FROM information_schema.RESOURCE_GROUPS ORDER BY RESOURCE_GROUP_NAME" &&
+  q -e "SELECT * FROM information_schema.ST_SPATIAL_REFERENCE_SYSTEMS ORDER BY SRS_ID"
+}
+dir=$(q -e "SELECT @@GLOBAL.datadir") && [ -n "$dir" ] || exit 0
+record=unsettled
+lsn=$(settled) &&
+[ "$(q -e "SELECT COUNT(*) FROM information_schema.INNODB_TRX WHERE trx_rows_modified > 0")" = 0 ] &&
+catalog > /tmp/gfs-catalog.out &&
+record="lsn $lsn
+catalog $(sha256sum < /tmp/gfs-catalog.out | cut -d ' ' -f 1)"
+printf '%s\n' "$record" > "$dir/gfs-catalog" && chown --reference="$dir/mysql.ibd" "$dir/gfs-catalog"
+exit 0"#;
+
+/// The catalog digest recorded next to `ibd`, if no page of `ibd` is newer
+/// than it; see [`CATALOG_FILE`].
+fn catalog_digest(ibd: &Path) -> Option<String> {
+    let record = std::fs::read_to_string(ibd.with_file_name(CATALOG_FILE)).ok()?;
+    let mut lines = record.lines();
+    let lsn: u64 = lines.next()?.strip_prefix("lsn ")?.parse().ok()?;
+    let digest = lines.next()?.strip_prefix("catalog ")?;
+    let is_sha256 = digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit());
+    (is_sha256 && newest_page_lsn(ibd)? <= lsn).then(|| digest.to_string())
+}
+
+/// The highest log sequence number stamped on any page of an InnoDB
+/// tablespace: the last change that reached the file.
+fn newest_page_lsn(ibd: &Path) -> Option<u64> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(ibd).ok()?;
+    // Page 0 holds the tablespace flags; bits 6-9 give the page size, 0 being
+    // the 16 KiB default.
+    let mut header = [0u8; 58];
+    file.read_exact(&mut header).ok()?;
+    let page_size_shift = (u32::from_be_bytes(header[54..58].try_into().ok()?) >> 6) & 0xF;
+    let page_size = if page_size_shift == 0 {
+        16384
+    } else {
+        512 << page_size_shift
+    };
+    let mut file = std::fs::File::open(ibd).ok()?;
+    // A partial page is a file being written, not one to vouch for.
+    let pages = file.metadata().ok()?.len() / page_size as u64;
+    if pages * page_size as u64 != file.metadata().ok()?.len() {
+        return None;
+    }
+    let mut page = vec![0u8; page_size];
+    let mut newest = 0;
+    for _ in 0..pages {
+        file.read_exact(&mut page).ok()?;
+        newest = newest.max(u64::from_be_bytes(page[16..24].try_into().ok()?));
+    }
+    Some(newest)
+}
 
 /// MySQL compute definition provider. Supplies the definition and
 /// provider-specific behaviour (connection string, name, default port).
@@ -73,6 +182,62 @@ impl Default for MysqlProvider {
 impl DatabaseProvider for MysqlProvider {
     fn name(&self) -> &str {
         NAME
+    }
+
+    /// Files the server rewrites on its own after a commit, found by committing,
+    /// switching branches, and comparing each workspace with its snapshot with
+    /// no user work done. User tables (`<database>/*.ibd`) and the data
+    /// dictionary (`mysql.ibd`, which holds table definitions, users, grants,
+    /// routines and views) are not here, so changes to them are still refused;
+    /// `mysql.ibd` goes through `holds_same_data` instead. The snapshot preparation flushes dirty pages first, which is what keeps
+    /// those files equal to the commit when nobody wrote to them.
+    fn engine_owned_paths(&self) -> &'static [&'static str] {
+        &[
+            // Doublewrite buffer: a scratch copy of pages on their way to their
+            // tablespaces, only read during crash recovery. One pair per buffer
+            // pool instance at the default 16 KiB page size; a server configured
+            // with more instances has more files and is refused conservatively.
+            "#ib_16384_0.dblwr",
+            "#ib_16384_1.dblwr",
+            // Redo log, rewritten at every checkpoint and at shutdown. A change
+            // committed after the snapshot is also written to its table's .ibd,
+            // by the flush before the comparison or by the shutdown, where it
+            // is caught.
+            "#innodb_redo/",
+            // Temporary tablespaces, emptied or recreated at every start.
+            "#innodb_temp/",
+            "ibtmp1",
+            // Undo tablespaces: old row versions kept for rollback and
+            // consistent reads, purged in the background.
+            "undo_001",
+            "undo_002",
+            // System tablespace: transaction-system header, rollback segments
+            // and the change buffer, all rewritten by the server. The provider
+            // starts the server with innodb_file_per_table, so user tables live
+            // in their own .ibd files unless created with TABLESPACE
+            // innodb_system, which this check does not see.
+            "ibdata1",
+            // List of cached page numbers dumped at shutdown to warm the buffer
+            // pool on the next start; no data.
+            "ib_buffer_pool",
+            // Symlink to the server's socket, recreated by the official image's
+            // entrypoint at every start; no data.
+            "mysql.sock",
+            // Written by the snapshot preparation, not by the server; read by
+            // `holds_same_data`.
+            CATALOG_FILE,
+        ]
+    }
+
+    /// `mysql.ibd` holds the same data when the catalog recorded with the
+    /// commit and the one recorded in the workspace are equal and both still
+    /// describe their file; see [`CATALOG_FILE`].
+    fn holds_same_data(&self, relative_path: &str, committed: &Path, current: &Path) -> bool {
+        relative_path == "mysql.ibd"
+            && matches!(
+                (catalog_digest(committed), catalog_digest(current)),
+                (Some(a), Some(b)) if a == b
+            )
     }
 
     fn connection_string(
@@ -394,8 +559,25 @@ impl ContainerProvider for MysqlProvider {
         SIGTERM
     }
 
+    /// Writes everything InnoDB holds in memory into its files before the
+    /// snapshot, so they match what the server holds afterwards: without it
+    /// the server writes them after the commit and the next checkout reports
+    /// the tables changed. Waits until no page is dirty and the last checkpoint
+    /// has reached the end of the redo log: a checkpoint also saves AUTO_INCREMENT
+    /// counters into the data dictionary (`mysql.ibd`), which dirties a page
+    /// again. Flushes as hard as it can for at most 50 checks 0.1 s apart (about
+    /// five seconds, more when the server is slow to answer them), then puts the
+    /// two flushing targets back; writes are never blocked, and a writer that
+    /// keeps dirtying pages is captured by the freeze that follows, which crash
+    /// recovery replays from the redo log. Lowering the target lowers
+    /// `innodb_max_dirty_pages_pct_lwm` with it, hence both are restored.
+    ///
+    /// Then it records the catalog next to `mysql.ibd`; see [`CATALOG_FILE`].
+    /// The checkout runs this before it compares a workspace and before it
+    /// stops the server, so the workspace a checkout leaves carries a catalog
+    /// that describes it.
     fn prepare_for_snapshot(&self, _params: &ConnectionParams) -> Result<Vec<String>> {
-        Ok(vec![])
+        Ok(vec![format!("{FLUSH_SCRIPT}\n{CATALOG_SCRIPT}")])
     }
 
     fn data_dir_owner(&self) -> Option<&'static str> {
@@ -741,6 +923,162 @@ mod tests {
     fn default_signal_is_sigterm() {
         let provider = MysqlProvider::new();
         assert_eq!(provider.default_signal(), SIGTERM);
+    }
+
+    #[test]
+    fn prepare_for_snapshot_waits_for_a_settled_engine_for_at_most_fifty_checks() {
+        let commands = MysqlProvider::new()
+            .prepare_for_snapshot(&ConnectionParams::default())
+            .unwrap();
+        assert_eq!(commands.len(), 1);
+        let script = &commands[0];
+        assert!(script.contains("SET GLOBAL innodb_max_dirty_pages_pct = 0"));
+        assert!(script.contains("Modified db pages") && script.contains("Last checkpoint at"));
+        assert!(script.contains("until settled >/dev/null || [ $i -ge 50 ]; do sleep 0.1;"));
+        assert!(script.contains(
+            "SET GLOBAL innodb_max_dirty_pages_pct = $1, innodb_max_dirty_pages_pct_lwm = $2"
+        ));
+    }
+
+    /// The catalog is recorded only from a settled engine with no uncommitted
+    /// changes, after the flush, and covers what a user can define.
+    #[test]
+    fn prepare_for_snapshot_records_the_catalog_of_a_settled_engine() {
+        let script = &MysqlProvider::new()
+            .prepare_for_snapshot(&ConnectionParams::default())
+            .unwrap()[0];
+        let flushed = script.find("innodb_max_dirty_pages_pct_lwm = $2").unwrap();
+        let recorded = script.find("lsn=$(settled) &&").unwrap();
+        assert!(flushed < recorded);
+        assert!(script.contains("WHERE trx_rows_modified > 0\")\" = 0 ] &&"));
+        for source in [
+            "SHOW CREATE TABLE",
+            "information_schema.SCHEMATA",
+            "SELECT * FROM \\`mysql\\`.",
+            "information_schema.VIEWS",
+            "information_schema.ROUTINES",
+            "information_schema.PARAMETERS",
+            "information_schema.TRIGGERS",
+            "information_schema.EVENTS",
+        ] {
+            assert!(script.contains(source), "{source}");
+        }
+        assert!(script.contains("sed 's/ AUTO_INCREMENT=[0-9]*//'"));
+        assert!(script.contains("> \"$dir/gfs-catalog\""));
+        assert!(script.ends_with("exit 0"));
+    }
+
+    /// Writes an InnoDB-shaped file: 16 KiB pages, each stamped with an LSN.
+    fn tablespace(path: &std::path::Path, page_lsns: &[u64]) {
+        let mut bytes = Vec::new();
+        for lsn in page_lsns {
+            let mut page = vec![0u8; 16384];
+            page[16..24].copy_from_slice(&lsn.to_be_bytes());
+            bytes.extend(page);
+        }
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    fn catalog(dir: &std::path::Path, lsn: u64, digest: char) {
+        std::fs::write(
+            dir.join(CATALOG_FILE),
+            format!("lsn {lsn}\ncatalog {}\n", digest.to_string().repeat(64)),
+        )
+        .unwrap();
+    }
+
+    /// `mysql.ibd` rewritten by a start compares equal through its catalog,
+    /// and only while the catalog still describes the file.
+    #[test]
+    fn mysql_ibd_holds_the_same_data_only_with_equal_and_current_catalogs() {
+        let provider = MysqlProvider::new();
+        let committed = tempfile::tempdir().unwrap();
+        let current = tempfile::tempdir().unwrap();
+        let (c, w) = (
+            committed.path().join("mysql.ibd"),
+            current.path().join("mysql.ibd"),
+        );
+        tablespace(&c, &[100, 90]);
+        tablespace(&w, &[100, 200]);
+        let same = |p: &MysqlProvider| p.holds_same_data("mysql.ibd", &c, &w);
+
+        assert!(!same(&provider), "no catalog recorded");
+        catalog(committed.path(), 100, 'a');
+        catalog(current.path(), 200, 'a');
+        assert!(same(&provider));
+        assert!(
+            !provider.holds_same_data("shop/t.ibd", &c, &w),
+            "only mysql.ibd is compared this way"
+        );
+
+        catalog(current.path(), 200, 'b');
+        assert!(!same(&provider), "a change to the catalog");
+
+        catalog(current.path(), 199, 'a');
+        assert!(!same(&provider), "a page written after the catalog");
+
+        catalog(current.path(), 200, 'a');
+        tablespace(&c, &[100, 101]);
+        assert!(!same(&provider), "the commit's own catalog is stale");
+
+        tablespace(&c, &[100, 90]);
+        std::fs::write(current.path().join(CATALOG_FILE), "unsettled\n").unwrap();
+        assert!(!same(&provider), "recorded while the engine was busy");
+
+        std::fs::write(current.path().join(CATALOG_FILE), "lsn 200\ncatalog \n").unwrap();
+        std::fs::write(committed.path().join(CATALOG_FILE), "lsn 100\ncatalog \n").unwrap();
+        assert!(!same(&provider), "an empty digest proves nothing");
+
+        catalog(committed.path(), 100, 'a');
+        catalog(current.path(), 200, 'a');
+        std::fs::write(&w, vec![0u8; 16384 + 100]).unwrap();
+        assert!(!same(&provider), "a partial page");
+    }
+
+    /// The dirty check ignores InnoDB's own files, and nothing else: a user
+    /// table, the data dictionary or a new file is still uncommitted work.
+    #[test]
+    fn only_innodb_files_are_ignored_by_the_dirty_check() {
+        use gfs_domain::repo_utils::repo_layout::{collect_file_entries, workspace_changes};
+
+        let workspace = tempfile::tempdir().unwrap();
+        let files = [
+            "#ib_16384_0.dblwr",
+            "#ib_16384_1.dblwr",
+            "#innodb_redo/#ib_redo9",
+            "#innodb_temp/temp_1.ibt",
+            "ibtmp1",
+            "undo_001",
+            "undo_002",
+            "ibdata1",
+            "ib_buffer_pool",
+            "mysql.sock",
+            "gfs-catalog",
+            "mysql.ibd",
+            "shop/t.ibd",
+            "auto.cnf",
+        ];
+        for file in files {
+            let path = workspace.path().join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, "committed").unwrap();
+        }
+        let baseline = collect_file_entries(workspace.path(), "").unwrap();
+        for file in files {
+            std::fs::write(workspace.path().join(file), "rewritten after the commit").unwrap();
+        }
+        std::fs::write(workspace.path().join("shop/new.ibd"), "new table").unwrap();
+
+        let changed = workspace_changes(
+            workspace.path(),
+            &baseline,
+            MysqlProvider::new().engine_owned_paths(),
+        )
+        .unwrap();
+        assert_eq!(
+            changed,
+            ["auto.cnf", "mysql.ibd", "shop/new.ibd", "shop/t.ibd"]
+        );
     }
 
     #[test]
