@@ -1292,6 +1292,13 @@ fn sql_lit(s: &str) -> String {
     s.replace('\'', "''")
 }
 
+/// A value for a libpq keyword/value connection string: single-quoted with `\`
+/// and `'` escaped, so a space or a quote stays inside the value and no value
+/// can add a keyword of its own.
+fn conninfo_value(s: &str) -> String {
+    format!("'{}'", s.replace('\\', "\\\\").replace('\'', "\\'"))
+}
+
 /// Validate a database identifier and wrap it in double quotes for SQL.
 /// Rejects anything outside `[A-Za-z0-9_]{1,63}` — closes the identifier
 /// injection surface (v2 gap #3). Non-empty, ASCII alnum + underscore only.
@@ -1589,10 +1596,14 @@ fn build_clone_bootstrap_sql(remote: &RemoteSource) -> String {
     // remote (schema/table/key discovery).
     let mut conn = format!(
         "host={} port={} dbname={} user={} password={}",
-        remote.host, remote.port, remote.dbname, remote.user, remote.password,
+        conninfo_value(&remote.host),
+        remote.port,
+        conninfo_value(&remote.dbname),
+        conninfo_value(&remote.user),
+        conninfo_value(&remote.password),
     );
     if let Some(sslmode) = &remote.sslmode {
-        conn.push_str(&format!(" sslmode={sslmode}"));
+        conn.push_str(&format!(" sslmode={}", conninfo_value(sslmode)));
     }
 
     let sslmode_opt = remote
@@ -3092,6 +3103,18 @@ mod tests {
 
     // -- lazy clone ----------------------------------------------------------
 
+    #[test]
+    fn a_connection_string_value_keeps_spaces_quotes_and_backslashes_inside_it() {
+        assert_eq!(conninfo_value("p@ss"), "'p@ss'");
+        assert_eq!(conninfo_value(r"pa ss'x\y"), r"'pa ss\'x\\y'");
+        // A value cannot open a keyword of its own: the space stays quoted.
+        assert_eq!(conninfo_value("x host=other"), "'x host=other'");
+        let mut remote = sample_remote();
+        remote.password = "pa ss".into();
+        let sql = build_clone_bootstrap_sql(&remote);
+        assert!(sql.contains("password=''pa ss''"), "{sql}");
+    }
+
     fn sample_remote() -> RemoteSource {
         RemoteSource {
             host: "rds.example.com".into(),
@@ -3139,9 +3162,9 @@ mod tests {
         assert!(sql.contains("CREATE EXTENSION IF NOT EXISTS %I"));
         assert!(sql.contains("to_regclass(fq_remote) IS NULL"));
         // dblink introspection connection string is present.
-        assert!(
-            sql.contains("host=rds.example.com port=5432 dbname=shop user=reader password=p@ss")
-        );
+        assert!(sql.contains(
+            "host=''rds.example.com'' port=5432 dbname=''shop'' user=''reader'' password=''p@ss''"
+        ));
         // No leftover placeholders — every `__…__` substitution sentinel is gone.
         for ph in [
             "__RHOST__",
@@ -3163,7 +3186,7 @@ mod tests {
         remote.sslmode = Some("require".into());
         let sql = build_clone_bootstrap_sql(&remote);
         assert!(sql.contains(", sslmode 'require'"));
-        assert!(sql.contains("password=p@ss sslmode=require"));
+        assert!(sql.contains("password=''p@ss'' sslmode=''require''"));
     }
 
     #[test]
