@@ -1763,6 +1763,15 @@ mod tests {
         }
     }
 
+    // With a single registered dispatcher, tracing computes a callsite's interest from the default
+    // of whichever thread hits it first: a concurrent test with no subscriber caches "never".
+    fn keep_every_callsite_enabled_across_threads() {
+        static GLOBAL_REGISTRY: std::sync::Once = std::sync::Once::new();
+        GLOBAL_REGISTRY.call_once(|| {
+            let _ = tracing::subscriber::set_global_default(tracing_subscriber::registry());
+        });
+    }
+
     fn prepared_repository() -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("workspace/data")).unwrap();
@@ -1936,6 +1945,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_generated_password_never_reaches_the_logs() {
+        keep_every_callsite_enabled_across_threads();
         let logs = CapturedLogs::default();
         let writer = logs.clone();
         let subscriber = tracing_subscriber::fmt()
