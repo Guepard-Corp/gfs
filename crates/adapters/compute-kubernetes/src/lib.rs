@@ -50,6 +50,9 @@ const DEFAULT_PVC_SIZE_GI: &str = "1";
 /// database's volumes. Normally a few seconds: its snapshots drain, then the
 /// volumes go. A volume still held at the deadline is logged and left.
 const ZFS_RECLAIM_DEADLINE: std::time::Duration = std::time::Duration::from_secs(120);
+/// A destroy whose snapshot and volume cleanup takes longer than this says so,
+/// rather than looking hung.
+const SLOW_SNAPSHOT_CLEANUP: std::time::Duration = std::time::Duration::from_secs(10);
 
 fn k8s_storage_class() -> Option<String> {
     std::env::var("GFS_K8S_STORAGE_CLASS")
@@ -2021,24 +2024,42 @@ impl KubernetesCompute {
             .delete(&credentials_secret_name(&id.0), &DeleteParams::default())
             .await;
 
-        for name in Self::pvc_names(id, extra_pvcs) {
-            if let Some(ref storage) = storage
-                && let Err(e) = storage.delete_snapshots_for_pvc(name.as_str()).await
+        let started = std::time::Instant::now();
+        // A snapshot left behind keeps its volume's dataset, so the reclaim
+        // below would only wait out its deadline for it.
+        let mut snapshots_left = false;
+        if let Some(ref storage) = storage {
+            match storage
+                .settle_snapshots_for_pvcs(&Self::pvc_names(id, extra_pvcs))
+                .await
             {
-                tracing::warn!(
-                    "remove_instance_with_pvcs: snapshot cleanup for '{name}' failed: {e}"
-                );
+                Ok(report) => {
+                    for (snapshot, why) in &report.left {
+                        tracing::warn!(
+                            "remove_instance_with_pvcs: VolumeSnapshot '{snapshot}' is still there: {why}"
+                        );
+                    }
+                    snapshots_left = !report.left.is_empty();
+                }
+                Err(e) => {
+                    tracing::warn!("remove_instance_with_pvcs: snapshot cleanup failed: {e}");
+                    snapshots_left = true;
+                }
             }
         }
 
         // Deleting a PV whose dataset still has snapshots only marks the
         // OpenEBS ZFS volume; the driver is meant to delete it with the last
-        // snapshot but misses when several go at once, which is what the loop
-        // above does. Without this the dataset, and the data, outlive the
-        // destroy on the node.
+        // snapshot but misses when several go at once. Without this the
+        // dataset, and the data, outlive the destroy on the node.
         if let Some(ref storage) = storage {
+            let deadline = if snapshots_left {
+                std::time::Duration::ZERO
+            } else {
+                ZFS_RECLAIM_DEADLINE
+            };
             match storage
-                .finish_deferred_openebs_deletes(&zfs_volumes, ZFS_RECLAIM_DEADLINE)
+                .finish_deferred_openebs_deletes(&zfs_volumes, deadline)
                 .await
             {
                 Ok(report) => {
@@ -2058,6 +2079,13 @@ impl KubernetesCompute {
                     "remove_instance_with_pvcs: could not finish deleting the ZFS volumes {zfs_volumes:?}: {e}"
                 ),
             }
+        }
+        let waited = started.elapsed();
+        if waited >= SLOW_SNAPSHOT_CLEANUP {
+            tracing::warn!(
+                "remove_instance_with_pvcs: waited {}s for this database's snapshots and volumes to go",
+                waited.as_secs()
+            );
         }
         Ok(())
     }
