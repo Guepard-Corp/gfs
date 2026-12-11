@@ -8,6 +8,7 @@ use crate::utils::credential_env;
 use crate::utils::current_user;
 use crate::utils::data_dir;
 
+use super::startup_probes::wait_until_healthy;
 use crate::model::config::{EnvironmentConfig, GfsConfig, RuntimeConfig};
 use crate::ports::compute::{
     Compute, ComputeDefinition, ComputeError, ComputeResources, RuntimeDescriptor, StartOptions,
@@ -38,6 +39,12 @@ pub enum InitRepoError {
         provider: String,
         version: String,
         supported: String,
+    },
+
+    #[error("the {provider} database never started accepting connections: {source}")]
+    NotReady {
+        provider: String,
+        source: ComputeError,
     },
 }
 
@@ -564,6 +571,19 @@ impl<R: DatabaseProviderRegistry> InitRepositoryUseCase<R> {
         // nothing reclaims it. Seen live when a Kubernetes API timeout failed a
         // first start.
         compute.start(&id, StartOptions::default()).await?;
+        // Started is not ready: the published port accepts before the database
+        // does, and a query or commit right after init would find it starting up.
+        wait_until_healthy(
+            &**compute,
+            &id,
+            container.container_startup_probes(),
+            container.container_startup_probe_attempts(),
+        )
+        .await
+        .map_err(|source| InitRepoError::NotReady {
+            provider: provider.name().to_string(),
+            source,
+        })?;
 
         self.refuse_a_workspace_the_container_cannot_see(
             repo_path,
@@ -776,6 +796,10 @@ mod tests {
         exec_stdout: Option<String>,
         /// Whether `start` fails, as a Kubernetes API timeout fails it.
         start_fails: bool,
+        /// How many times the `ready` startup probe fails before it succeeds.
+        probe_failures: u32,
+        /// How many times the `ready` startup probe has run.
+        probes_run: std::sync::atomic::AtomicU32,
     }
 
     #[async_trait]
@@ -885,9 +909,19 @@ mod tests {
         async fn exec(
             &self,
             _id: &InstanceId,
-            _command: &str,
+            command: &str,
             _user: Option<&str>,
         ) -> crate::ports::compute::Result<crate::ports::compute::ExecOutput> {
+            if command == "ready" {
+                let run = self
+                    .probes_run
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                return Ok(crate::ports::compute::ExecOutput {
+                    exit_code: i32::from(run < self.probe_failures),
+                    stdout: String::new(),
+                    stderr: "the database system is starting up".into(),
+                });
+            }
             match self.exec_stdout.as_ref() {
                 Some(out) => Ok(crate::ports::compute::ExecOutput {
                     exit_code: 0,
@@ -925,7 +959,10 @@ mod tests {
         }
     }
 
-    struct MockProvider;
+    /// `probes` are its startup probes; empty for every test but the readiness ones.
+    struct MockProvider {
+        probes: &'static [&'static str],
+    }
 
     impl DatabaseProvider for MockProvider {
         fn name(&self) -> &str {
@@ -985,9 +1022,15 @@ mod tests {
         fn prepare_for_snapshot(&self, _: &ConnectionParams) -> RegistryResult<Vec<String>> {
             Ok(vec![])
         }
+        fn container_startup_probes(&self) -> &'static [&'static str] {
+            self.probes
+        }
     }
 
-    struct MockRegistry;
+    /// Serves postgres with `probes` as its startup probes.
+    struct MockRegistry {
+        probes: &'static [&'static str],
+    }
 
     impl DatabaseProviderRegistry for MockRegistry {
         fn register(&self, _: Arc<dyn DatabaseProvider>) -> RegistryResult<()> {
@@ -995,7 +1038,9 @@ mod tests {
         }
         fn get(&self, name: &str) -> Option<Arc<dyn DatabaseProvider>> {
             if name.eq_ignore_ascii_case("postgres") {
-                Some(Arc::new(MockProvider))
+                Some(Arc::new(MockProvider {
+                    probes: self.probes,
+                }))
             } else {
                 None
             }
@@ -1102,8 +1147,11 @@ mod tests {
             ..Default::default()
         });
 
-        let usecase =
-            InitRepositoryUseCase::new(repository.clone(), Some(compute), Arc::new(MockRegistry));
+        let usecase = InitRepositoryUseCase::new(
+            repository.clone(),
+            Some(compute),
+            Arc::new(MockRegistry { probes: &[] }),
+        );
         let result = usecase
             .run(
                 dir.path().to_path_buf(),
@@ -1151,8 +1199,11 @@ mod tests {
             ..Default::default()
         });
 
-        let usecase =
-            InitRepositoryUseCase::new(repository.clone(), Some(compute), Arc::new(MockRegistry));
+        let usecase = InitRepositoryUseCase::new(
+            repository.clone(),
+            Some(compute),
+            Arc::new(MockRegistry { probes: &[] }),
+        );
         let result = usecase
             .run(
                 dir.path().to_path_buf(),
@@ -1229,7 +1280,7 @@ mod tests {
         let usecase = InitRepositoryUseCase::new(
             Arc::new(MockRepository::default()),
             None,
-            Arc::new(MockRegistry),
+            Arc::new(MockRegistry { probes: &[] }),
         );
         let dir = tempfile::tempdir().unwrap();
         let err = usecase
@@ -1257,7 +1308,7 @@ mod tests {
         let usecase = InitRepositoryUseCase::new(
             Arc::new(MockRepository::default()),
             None,
-            Arc::new(MockRegistry),
+            Arc::new(MockRegistry { probes: &[] }),
         );
         let dir = tempfile::tempdir().unwrap();
         let result = usecase
@@ -1276,12 +1327,68 @@ mod tests {
         assert!(result.is_ok());
     }
 
+    async fn init_against(compute: Arc<MockCompute>) -> Result<(), InitRepoError> {
+        let usecase = InitRepositoryUseCase::new(
+            Arc::new(MockRepository::default()),
+            Some(compute),
+            Arc::new(MockRegistry { probes: &["ready"] }),
+        );
+        let dir = tempfile::tempdir().unwrap();
+        usecase
+            .run(
+                dir.path().to_path_buf(),
+                None,
+                Some("postgres".into()),
+                Some("17".into()),
+                None,
+                DatabaseCredentials::default(),
+                None,
+                None,
+                Default::default(),
+            )
+            .await
+            .map(|_| ())
+    }
+
+    /// A started container is not a ready database: a commit straight after init
+    /// found Postgres "starting up" when init returned on the container starting.
+    #[tokio::test]
+    async fn init_returns_only_once_the_database_answers() {
+        let compute = Arc::new(MockCompute {
+            probe_failures: 3,
+            ..Default::default()
+        });
+        init_against(compute.clone()).await.expect("init");
+        assert_eq!(
+            compute.probes_run.load(std::sync::atomic::Ordering::SeqCst),
+            4,
+            "init must probe until the probe succeeds"
+        );
+    }
+
+    #[tokio::test]
+    async fn init_fails_when_the_database_never_answers() {
+        let compute = Arc::new(MockCompute {
+            probe_failures: u32::MAX,
+            ..Default::default()
+        });
+        let err = init_against(compute)
+            .await
+            .expect_err("init must not succeed");
+        assert!(
+            err.to_string()
+                .contains("the postgres database never started")
+                && err.to_string().contains("startup probe failed"),
+            "unexpected error: {err}"
+        );
+    }
+
     #[tokio::test]
     async fn init_with_database_provider() {
         let usecase = InitRepositoryUseCase::new(
             Arc::new(MockRepository::default()),
             Some(Arc::new(MockCompute::default())),
-            Arc::new(MockRegistry),
+            Arc::new(MockRegistry { probes: &[] }),
         );
         let dir = tempfile::tempdir().unwrap();
         let result = usecase
@@ -1311,7 +1418,7 @@ mod tests {
                 start_fails: true,
                 ..Default::default()
             })),
-            Arc::new(MockRegistry),
+            Arc::new(MockRegistry { probes: &[] }),
         );
         let dir = tempfile::tempdir().unwrap();
 
@@ -1344,7 +1451,7 @@ mod tests {
         let usecase = InitRepositoryUseCase::new(
             Arc::new(MockRepository::default()),
             Some(compute.clone()),
-            Arc::new(MockRegistry),
+            Arc::new(MockRegistry { probes: &[] }),
         );
         let dir = tempfile::tempdir().unwrap();
 
@@ -1406,7 +1513,7 @@ mod tests {
         let usecase = InitRepositoryUseCase::new(
             Arc::new(MockRepository::default()),
             Some(compute.clone()),
-            Arc::new(MockRegistry),
+            Arc::new(MockRegistry { probes: &[] }),
         );
         let dir = tempfile::tempdir().unwrap();
 
@@ -1454,7 +1561,7 @@ mod tests {
         let usecase = InitRepositoryUseCase::new(
             Arc::new(MockRepository::default()),
             Some(Arc::new(MockCompute::default())),
-            Arc::new(MockRegistry),
+            Arc::new(MockRegistry { probes: &[] }),
         );
         let dir = tempfile::tempdir().unwrap();
         let result = usecase
@@ -1481,7 +1588,7 @@ mod tests {
         let usecase = InitRepositoryUseCase::new(
             Arc::new(MockRepository::default()),
             Some(Arc::new(MockCompute::default())),
-            Arc::new(MockRegistry),
+            Arc::new(MockRegistry { probes: &[] }),
         );
         let dir = tempfile::tempdir().unwrap();
         let result = usecase
@@ -1508,7 +1615,7 @@ mod tests {
         let usecase = InitRepositoryUseCase::new(
             Arc::new(GfsRepository::new()),
             Some(Arc::new(MockCompute::default())),
-            Arc::new(MockRegistry),
+            Arc::new(MockRegistry { probes: &[] }),
         );
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().to_path_buf();
@@ -1599,7 +1706,7 @@ mod tests {
                     },
                 ],
                 image: "engine:1".into(),
-                ..MockProvider.definition()
+                ..MockProvider { probes: &[] }.definition()
             }
         }
         fn default_port(&self) -> u16 {
@@ -1625,7 +1732,7 @@ mod tests {
         fn get(&self, name: &str) -> Option<Arc<dyn DatabaseProvider>> {
             match name {
                 "passwordless" => Some(Arc::new(PasswordlessProvider)),
-                "postgres" => Some(Arc::new(MockProvider)),
+                "postgres" => Some(Arc::new(MockProvider { probes: &[] })),
                 _ => None,
             }
         }

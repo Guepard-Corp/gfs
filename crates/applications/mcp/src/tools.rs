@@ -1087,7 +1087,8 @@ async fn do_compute(args: &serde_json::Value) -> Result<CallToolResult, McpError
             })
         }
         "start" => {
-            let (_, status) = start_or_restart(&compute, &instance_id, &repo_path, false).await?;
+            let (id, status) = start_or_restart(&compute, &instance_id, &repo_path, false).await?;
+            wait_until_answering(&compute, &id, &repo_path).await?;
             json!({
                 "id": status.id.0,
                 "state": format_instance_state(&status.state),
@@ -1104,7 +1105,8 @@ async fn do_compute(args: &serde_json::Value) -> Result<CallToolResult, McpError
             })
         }
         "restart" => {
-            let (_, status) = start_or_restart(&compute, &instance_id, &repo_path, true).await?;
+            let (id, status) = start_or_restart(&compute, &instance_id, &repo_path, true).await?;
+            wait_until_answering(&compute, &id, &repo_path).await?;
             json!({
                 "id": status.id.0,
                 "state": format_instance_state(&status.state),
@@ -1197,6 +1199,25 @@ fn format_instance_state(s: &InstanceState) -> &'static str {
         InstanceState::Failed => "failed",
         InstanceState::Unknown => "unknown",
     }
+}
+
+/// Started is not ready: return only once the repository's database answers its
+/// provider's startup probes, so the agent's next call does not meet it starting up.
+async fn wait_until_answering(
+    compute: &Arc<dyn Compute>,
+    instance_id: &InstanceId,
+    repo_path: &Path,
+) -> Result<(), McpError> {
+    let registry = InMemoryDatabaseProviderRegistry::new();
+    containers::register_all(&registry).map_err(|e| to_error_data(e.to_string()))?;
+    gfs_domain::usecases::repository::startup_probes::wait_until_repo_database_answers(
+        compute.as_ref(),
+        instance_id,
+        repo_path,
+        &registry,
+    )
+    .await
+    .map_err(|e| to_error_data(e.to_string()))
 }
 
 async fn start_or_restart(

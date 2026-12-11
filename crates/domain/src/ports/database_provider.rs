@@ -797,8 +797,14 @@ pub trait ContainerProvider: Send + Sync {
         &[]
     }
 
+    /// Probe attempts, 500 ms apart, before startup is reported as failed.
+    ///
+    /// Default: 360, at least 3 min with each exec. A first start initialises
+    /// the data directory before the database listens: MySQL 8.0 took 67-99 s
+    /// to accept TCP on a loaded Linux host, and initdb on Windows Docker
+    /// Desktop's 9P layer is slow too.
     fn container_startup_probe_attempts(&self) -> u32 {
-        120
+        360
     }
 
     /// Describe how to export data in the given format as a sidecar task.
@@ -1250,12 +1256,12 @@ mod tests {
     }
 
     #[test]
-    fn test_provider_default_startup_probe_attempts_is_a_minute() {
+    fn test_provider_default_startup_probe_attempts_is_three_minutes() {
         let provider = TestProvider {
             name: "test".into(),
         };
 
-        assert_eq!(provider.container_startup_probe_attempts(), 120);
+        assert_eq!(provider.container_startup_probe_attempts(), 360);
     }
 
     #[test]
