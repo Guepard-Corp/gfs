@@ -940,6 +940,13 @@ printf '{"errors":false}'
         assert!(spec.command.contains("base='http://db.example.com:19200'"));
         assert!(spec.command.contains("/_mapping"));
         assert!(spec.command.contains("scroll=2m"));
+        for reader in ["sed -n '1{", "awk -v index_name="] {
+            assert!(
+                spec.command
+                    .contains(&format!("fold -b -w 8388608 \"$work/page\" | {reader}")),
+                "{reader} reads the page unfolded"
+            );
+        }
         assert!(
             spec.command
                 .contains("gzip -c \"$work/dump.ndjson\" > /data/dump.ndjson.gz")
@@ -1004,19 +1011,26 @@ printf '{"errors":false}'
         let program = directory.path().join("hits.awk");
         let input = directory.path().join("page.json");
         std::fs::write(&program, HITS_AWK).unwrap();
-        std::fs::write(&input, page).unwrap();
+        let expected = "{\"index\":{\"_index\":\"tickets\",\"_id\":\"t\\\"1\"}}\n{\"a\":\"x}\",\"b\":[1,{\"c\":2}]}\n";
 
-        let output = std::process::Command::new("awk")
-            .args(["-v", "index_name=tickets", "-f"])
-            .arg(&program)
-            .arg(&input)
-            .output()
-            .unwrap();
+        // The export folds a page into short lines; wherever they break, the
+        // output must be the one of the page read whole.
+        let folded: Vec<String> = page
+            .as_bytes()
+            .chunks(5)
+            .map(|chunk| String::from_utf8(chunk.to_vec()).unwrap())
+            .collect();
+        for input_text in [page.to_string(), folded.join("\n")] {
+            std::fs::write(&input, input_text).unwrap();
+            let output = std::process::Command::new("awk")
+                .args(["-v", "index_name=tickets", "-f"])
+                .arg(&program)
+                .arg(&input)
+                .output()
+                .unwrap();
 
-        assert_eq!(
-            String::from_utf8(output.stdout).unwrap(),
-            "{\"index\":{\"_index\":\"tickets\",\"_id\":\"t\\\"1\"}}\n{\"a\":\"x}\",\"b\":[1,{\"c\":2}]}\n"
-        );
+            assert_eq!(String::from_utf8(output.stdout).unwrap(), expected);
+        }
     }
 
     #[test]
