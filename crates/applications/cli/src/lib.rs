@@ -369,6 +369,14 @@ enum TopLevel {
         /// Database name (if provider is set)
         #[arg(long)]
         database_name: Option<String>,
+
+        /// Advanced: create-time block size for an embedded DuckDB database.
+        /// DuckDB fixes this when the file is created and cannot change it
+        /// later, so it is laid down at init. Must be a power
+        /// of two and at least 16384 (DuckDB's default is 262144); invalid
+        /// values are rejected by DuckDB. Ignored for other providers.
+        #[arg(long)]
+        duckdb_block_size: Option<u64>,
     },
 
     /// Lazily clone a read-only remote database (copy-on-read; data fetched on first read)
@@ -896,6 +904,7 @@ where
                 database_user,
                 database_password,
                 database_name,
+                duckdb_block_size,
             } => {
                 let credentials =
                     gfs_domain::usecases::repository::init_repo_usecase::DatabaseCredentials {
@@ -913,6 +922,7 @@ where
                     None,
                     None,
                     Default::default(),
+                    duckdb_block_size,
                 )
                 .await
                 .map_err(|e| anyhow::anyhow!("{}", e))?;

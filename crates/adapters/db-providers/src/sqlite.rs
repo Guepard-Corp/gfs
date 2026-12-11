@@ -29,9 +29,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use gfs_domain::ports::database_provider::{
-    ConnectionParams, DataFormat, DatabaseProvider, DatabaseProviderRegistry, LOCAL_DATA_DIR_ENV,
-    LocalEngine, ProviderError, Result, SnapshotGuard, SupportedFeature,
+    ConnectionParams, DataFormat, DatabaseProvider, DatabaseProviderRegistry, LocalEngine,
+    ProviderError, Result, SnapshotGuard, SupportedFeature,
 };
+
+use crate::embedded_file::{FileLayout, Located};
 
 const NAME: &str = "sqlite";
 
@@ -46,6 +48,13 @@ pub const DB_FILENAME: &str = "db.sqlite";
 /// a test helper. Use it when the workspace holds more than one database, or
 /// when the file lives somewhere discovery will not look.
 pub const ENV_DB_PATH: &str = "GFS_SQLITE_DB_PATH";
+
+const LAYOUT: FileLayout = FileLayout {
+    engine: "SQLite",
+    filename: DB_FILENAME,
+    env_override: ENV_DB_PATH,
+    is_database: is_sqlite_database,
+};
 
 /// Single namespace SQLite exposes. Mirrors postgres's `public`.
 const MAIN_SCHEMA: &str = "main";
@@ -464,150 +473,6 @@ fn register_helpers(conn: &rusqlite::Connection) -> std::result::Result<(), Prov
     .map_err(|e| ProviderError::InvalidParams(format!("cannot register schema helper: {e}")))
 }
 
-/// Whether the workspace already holds a database, and where.
-///
-/// Kept distinct so "nothing has been written yet" — a legitimate state for a
-/// fresh repository — cannot be confused with "there is a database and I did
-/// not find it", which must never be treated as success.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Located {
-    Existing(PathBuf),
-    Absent(PathBuf),
-}
-
-impl Located {
-    fn into_path(self) -> PathBuf {
-        match self {
-            Located::Existing(p) | Located::Absent(p) => p,
-        }
-    }
-}
-
-/// Whether `path` is a symbolic link, without following it.
-fn is_symlink(path: &Path) -> bool {
-    std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
-}
-
-/// Resolve `p` as far as the filesystem allows, and lexically for the rest.
-///
-/// `canonicalize` fails outright on a path that does not exist — which is the
-/// normal case for a database GFS has not seen written yet. Falling back to the
-/// raw path then compares an unresolved candidate against a resolved root, and
-/// on macOS, where `/tmp` and `/var` are symlinks into `/private`, a file
-/// genuinely inside the workspace reads as outside it.
-///
-/// So the longest existing ANCESTOR is canonicalised and the remaining names
-/// are appended. `.` and `..` are removed first, because a path that cannot be
-/// canonicalised keeps them, and `<workspace>/../etc/passwd` starts with
-/// `<workspace>` as a string while naming somewhere else entirely.
-fn resolved(p: &Path) -> PathBuf {
-    if let Ok(real) = p.canonicalize() {
-        return real;
-    }
-
-    let mut lexical = PathBuf::new();
-    for component in p.components() {
-        match component {
-            std::path::Component::ParentDir => {
-                // At the root this is a no-op, which is what POSIX does too.
-                lexical.pop();
-            }
-            std::path::Component::CurDir => {}
-            other => lexical.push(other.as_os_str()),
-        }
-    }
-
-    let mut trailing: Vec<std::ffi::OsString> = Vec::new();
-    let mut current: &Path = &lexical;
-    while let (Some(parent), Some(name)) = (current.parent(), current.file_name()) {
-        trailing.push(name.to_os_string());
-        if let Ok(real) = parent.canonicalize() {
-            let mut out = real;
-            out.extend(trailing.iter().rev());
-            return out;
-        }
-        current = parent;
-    }
-    lexical
-}
-
-/// Whether `candidate` lies inside `root`.
-///
-/// Both sides go through [`resolved`], so `..`, a symlinked workspace, a
-/// database that does not exist yet and differing but equivalent spellings all
-/// compare correctly.
-fn is_within(root: &Path, candidate: &Path) -> bool {
-    resolved(candidate).starts_with(resolved(root))
-}
-
-/// Collect every SQLite database under `dir`, recursively.
-///
-/// Recursion is what finds a Rails-style `storage/development.sqlite3`. Depth
-/// is capped and symlinked directories are not followed, so a cyclic or
-/// pathological tree cannot hang a commit. Errors are ignored deliberately:
-/// an unreadable subdirectory should narrow the search, not fail it — the
-/// ambiguity check below still refuses when the result is not a single file.
-fn collect_sqlite_databases(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
-    const MAX_DEPTH: usize = 16;
-    if depth > MAX_DEPTH {
-        return;
-    }
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if is_symlink(&path) {
-            // Not followed for the snapshot — `cp` copies the link, not what it
-            // points at — but a link that LEADS to a database is reported, so
-            // the caller refuses instead of concluding the workspace is empty.
-            //
-            // The previous guard here was `entry.metadata()`, which on Unix is
-            // `symlink_metadata`: `is_file()` is false for every symlink, so
-            // this arm never once fired. A symlinked database was silently
-            // skipped, discovery answered "nothing here", and the commit ran
-            // with no snapshot guard over a directory holding only the link —
-            // reporting success with an empty snapshot and an empty schema.
-            if leads_to_a_database(&path, depth) {
-                out.push(path);
-            }
-            continue;
-        }
-        match entry.file_type() {
-            Ok(t) if t.is_dir() => collect_sqlite_databases(&path, depth + 1, out),
-            Ok(t) if t.is_file() && is_sqlite_database(&path) => out.push(path),
-            _ => {}
-        }
-    }
-}
-
-/// Whether `link` reaches a SQLite database, directly or through a directory.
-///
-/// Both shapes have to be caught, and the second is why this is not simply a
-/// file test. Rails 7.1 keeps its database in `storage/`, and a deployment that
-/// symlinks that directory somewhere persistent is ordinary — the link is then
-/// the only thing in the workspace, `cp` copies the link, and the commit
-/// contains nothing.
-///
-/// `depth` is the caller's, so a link cycle (`a -> .`) terminates on the same
-/// budget as ordinary recursion rather than spinning.
-fn leads_to_a_database(link: &Path, depth: usize) -> bool {
-    let Ok(target) = std::fs::metadata(link) else {
-        // A broken link points at nothing, so it hides nothing.
-        return false;
-    };
-    if target.is_file() {
-        // `is_sqlite_database` goes through `Path::is_file`, which follows.
-        return is_sqlite_database(link);
-    }
-    if target.is_dir() {
-        let mut found = Vec::new();
-        collect_sqlite_databases(link, depth + 1, &mut found);
-        return !found.is_empty();
-    }
-    false
-}
-
 /// Whether `path` is a SQLite database, by its header rather than its name.
 ///
 /// Every SQLite database begins with the 16 bytes `SQLite format 3\0`. Testing
@@ -659,129 +524,10 @@ impl SqliteProvider {
         }
     }
 
-    /// Absolute path of the database file.
-    ///
-    /// Normally the workspace data directory the caller supplied, joined with
-    /// this provider's filename — the caller deliberately does not know the
-    /// filename. [`ENV_DB_PATH`] overrides it outright.
-    /// Where this workspace's database is, and whether it exists yet.
-    ///
-    /// Resolution order: an explicit override, then the conventional
-    /// [`DB_FILENAME`], then a single SQLite file discovered anywhere under the
-    /// workspace, then "none yet".
-    ///
-    /// Discovery matters because GFS does not create the database — the user's
-    /// application does, under whatever name and in whatever directory it
-    /// likes. Rails 7.1 keeps it at `storage/development.sqlite3`, a
-    /// SUBDIRECTORY, which is why the search recurses: a top-level-only scan
-    /// resolved that layout to "nothing here", so the snapshot guard never ran
-    /// and a mid-transaction copy was recorded as a commit, with an empty
-    /// schema attached, as though it were the truth.
-    ///
-    /// Everything this returns must lie inside the directory the storage layer
-    /// is about to copy. A path outside it would be locked and inspected but
-    /// never snapshotted, so the commit would describe a file it does not
-    /// contain. That holds for every way in, the explicit override included:
-    /// the workspace directory is required precisely so there is always
-    /// something to check containment against.
+    /// Where this workspace's database is, and whether it exists yet. See
+    /// [`FileLayout::resolve`].
     fn resolve(params: &ConnectionParams) -> std::result::Result<Located, ProviderError> {
-        // Required, including when an explicit override is supplied. Making it
-        // optional there left one entry shape with no containment check at all:
-        // a caller passing only the override got a database locked, read and
-        // schema-captured from outside whatever directory was being
-        // snapshotted. The guard was not wrong in that shape, it was absent.
-        let dir = params
-            .get_env(LOCAL_DATA_DIR_ENV)
-            .map(Path::new)
-            .ok_or_else(|| ProviderError::MissingEnvVar(LOCAL_DATA_DIR_ENV.to_string()))?;
-
-        // A path that exists but is not a regular file is a mistake worth
-        // reporting. Treating it as "nothing here yet" would reintroduce the
-        // silent no-op this resolver exists to remove.
-        let at = |p: PathBuf| -> std::result::Result<Located, ProviderError> {
-            if is_symlink(&p) {
-                // `cp` copies the link, not the target, so a symlinked database
-                // would be committed as a live pointer: mutate the target and
-                // the "snapshot" changes; delete it and the snapshot is
-                // unreadable.
-                return Err(ProviderError::InvalidParams(format!(
-                    "'{}' is a symbolic link. GFS snapshots the workspace by copying it, \
-                     and a link is copied as a link, not as what it points at — so the \
-                     commit would contain no data, and later checkouts would return \
-                     whatever that file says at the time rather than what was committed. \
-                     Move the database, or the directory holding it, into the workspace",
-                    p.display()
-                )));
-            }
-            if p.is_file() {
-                Ok(Located::Existing(p))
-            } else if p.exists() {
-                Err(ProviderError::InvalidParams(format!(
-                    "'{}' is not a regular file, so it cannot be a SQLite database",
-                    p.display()
-                )))
-            } else {
-                Ok(Located::Absent(p))
-            }
-        };
-
-        // An explicit choice wins, but is still checked for the one property
-        // the caller cannot waive: it has to be in what gets snapshotted. This
-        // also catches a stale value, since the workspace directory changes on
-        // every checkout while an absolute override does not.
-        if let Some(explicit) = params
-            .get_env(ENV_DB_PATH)
-            .map(str::to_string)
-            .or_else(|| std::env::var(ENV_DB_PATH).ok())
-            .filter(|v| !v.trim().is_empty())
-        {
-            let chosen = PathBuf::from(explicit);
-            if !is_within(dir, &chosen) {
-                return Err(ProviderError::InvalidParams(format!(
-                    "{ENV_DB_PATH} points at '{}', which is outside the workspace '{}'. \
-                     Only files inside the workspace are snapshotted, so that database \
-                     would be locked and read but never committed. If this value is left \
-                     over from an earlier checkout, unset it",
-                    chosen.display(),
-                    dir.display()
-                )));
-            }
-            return at(chosen);
-        }
-
-        let conventional = dir.join(DB_FILENAME);
-        if conventional.exists() || is_symlink(&conventional) {
-            return at(conventional);
-        }
-
-        let mut found = Vec::new();
-        collect_sqlite_databases(dir, 0, &mut found);
-        found.sort();
-
-        match found.len() {
-            0 => Ok(Located::Absent(conventional)),
-            // Through `at`, not straight to `Existing`: discovery is the one
-            // way in that used to skip every check `at` performs, so a
-            // discovered symlink was accepted as the database.
-            1 => at(found.remove(0)),
-            _ => {
-                let names: Vec<_> = found
-                    .iter()
-                    .map(|p| {
-                        p.strip_prefix(dir)
-                            .unwrap_or(p)
-                            .to_string_lossy()
-                            .into_owned()
-                    })
-                    .collect();
-                Err(ProviderError::InvalidParams(format!(
-                    "the workspace holds {} SQLite databases ({}); GFS cannot tell which one \
-                     to version. Keep one in the workspace, or set {ENV_DB_PATH} to choose",
-                    names.len(),
-                    names.join(", ")
-                )))
-            }
-        }
+        LAYOUT.resolve(params)
     }
 
     /// The path, existing or not. Callers that only need somewhere to point a
@@ -1466,6 +1212,8 @@ pub fn register(registry: &impl DatabaseProviderRegistry) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::embedded_file::is_within;
+    use gfs_domain::ports::database_provider::LOCAL_DATA_DIR_ENV;
 
     /// An explicit database path, plus the workspace it lives in.
     ///

@@ -61,6 +61,11 @@ bollard              = { version = "0.20" }
 # Bundled SQLite: compiles the amalgamation in, so the SQLite version is pinned by
 # Cargo.lock rather than by whatever `sqlite3` happens to be on the host.
 rusqlite             = { version = "0.40", features = ["bundled", "functions"] }
+# Bundled DuckDB 2.0 (crate 1.MMmmpp encodes DuckDB M.m.p). Exact pin: the linked
+# engine decides which file formats GFS can read, so it moves only deliberately.
+# `json` is linked in because schema extraction builds its sections with it and
+# extension autoloading is off (reading a user file must never download code).
+duckdb               = { version = "=1.20000.0", features = ["bundled", "json"] }
 sha2                 = { version = "0.10" }
 getrandom            = { version = "0.2" }
 tar                  = { version = "0.4" }
