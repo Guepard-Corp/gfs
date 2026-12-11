@@ -54,20 +54,18 @@ pub async fn wait_until_healthy(
             continue;
         }
         let mut last_out = None;
-        let mut ok = false;
-        for attempt in 0..probe_attempts_budget {
+        for attempt in 0..probe_attempts_budget.max(1) {
             if attempt > 0 {
                 tokio::time::sleep(Duration::from_millis(PROBE_SLEEP_MS)).await;
             }
             let out = compute.exec(instance_id, cmd, exec_user).await?;
             if out.exit_code == 0 {
-                ok = true;
+                last_out = None;
                 break;
             }
             last_out = Some(out);
         }
-        if !ok {
-            let out = last_out.unwrap();
+        if let Some(out) = last_out {
             return Err(ComputeError::Internal(format!(
                 "database startup probe failed after {} attempts (exit {}): {}\nstdout: {}\nstderr: {}",
                 probe_attempts_budget,
