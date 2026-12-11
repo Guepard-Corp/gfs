@@ -140,6 +140,28 @@ fn tls_secret_volume(secret_name: &str) -> (Volume, VolumeMount) {
     (volume, mount)
 }
 
+fn is_mysql_family(image: &str) -> bool {
+    ["mysql", "maria", "percona"]
+        .iter()
+        .any(|family| image.contains(family))
+}
+
+const MYSQL_TLS_VOLUME: &str = "gfs-mysql-tls";
+const MYSQL_TLS_DIR: &str = "/var/lib/gfs-tls";
+
+/// mysqld drops to its own user, which cannot read the root-owned key the
+/// secret mounts, so a root init container hands it a copy it owns. The copy
+/// keeps the names and modes the Postgres entrypoint writes, so certificate
+/// renewal can replace either engine's pair in place.
+fn mysql_tls_copy_command() -> String {
+    format!(
+        "cp {TLS_MOUNT_PATH}/tls.crt {MYSQL_TLS_DIR}/server.crt \
+         && cp {TLS_MOUNT_PATH}/tls.key {MYSQL_TLS_DIR}/server.key \
+         && chmod 0644 {MYSQL_TLS_DIR}/server.crt && chmod 0600 {MYSQL_TLS_DIR}/server.key \
+         && if [ \"$(id -u)\" = 0 ]; then chown mysql:mysql {MYSQL_TLS_DIR}/server.crt {MYSQL_TLS_DIR}/server.key; fi"
+    )
+}
+
 const PGPASS_VOLUME: &str = "gfs-pgpass";
 
 fn seal_hba_command() -> String {
@@ -1200,6 +1222,39 @@ impl KubernetesCompute {
             }
         }
 
+        // MySQL serves the same mounted pair. Without it the server falls back to
+        // its self-signed certificate, which no client can verify.
+        if let Some(secret_name) = tls_secret.filter(|_| is_mysql_family(&def.image)) {
+            let (secret_volume, secret_mount) = tls_secret_volume(secret_name);
+            volumes.push(secret_volume);
+            volumes.push(Volume {
+                name: MYSQL_TLS_VOLUME.to_string(),
+                empty_dir: Some(Default::default()),
+                ..Default::default()
+            });
+            let copy_mount = VolumeMount {
+                name: MYSQL_TLS_VOLUME.to_string(),
+                mount_path: MYSQL_TLS_DIR.to_string(),
+                ..Default::default()
+            };
+            init_containers.push(Container {
+                name: "gfs-copy-tls".to_string(),
+                image: Some(def.image.clone()),
+                image_pull_policy: Some("IfNotPresent".to_string()),
+                command: Some(vec![
+                    "sh".to_string(),
+                    "-c".to_string(),
+                    mysql_tls_copy_command(),
+                ]),
+                volume_mounts: Some(vec![secret_mount, copy_mount.clone()]),
+                ..Default::default()
+            });
+            // Writable: renewal swaps a new pair in and reloads TLS without a restart.
+            mounts.push(copy_mount);
+            args.push(format!("--ssl-cert={MYSQL_TLS_DIR}/server.crt"));
+            args.push(format!("--ssl-key={MYSQL_TLS_DIR}/server.key"));
+        }
+
         // Readiness probe: prove the engine is actually query-serving, so the
         // pod's Ready condition — and therefore the instance's `Running` state
         // (see `instance_status_from_pod`) — reflects "serving", not merely
@@ -1217,9 +1272,7 @@ impl KubernetesCompute {
             let is_postgres = ["postgres", "postgis", "timescale"]
                 .iter()
                 .any(|f| image.contains(f));
-            let is_mysql = ["mysql", "maria", "percona"]
-                .iter()
-                .any(|f| image.contains(f));
+            let is_mysql = is_mysql_family(image);
             let exec_command: Option<Vec<String>> = if let Some(command) =
                 def.profile.readiness_command.as_deref()
             {
@@ -3872,9 +3925,62 @@ mod tests {
     }
 
     #[test]
-    fn a_non_postgres_image_ignores_the_tls_secret() {
-        let pod = pod_spec_with_tls("mysql:8", Some("db-tls"));
+    fn mysql_serves_the_mounted_pair_through_a_copy_its_own_user_can_read() {
+        let pod = pod_spec_with_tls("mysql:8.0", Some("db-tls"));
+        let server = &pod.containers[0];
+
+        assert!(
+            tls_mount_of(server).is_none(),
+            "the server must not see the root-owned secret"
+        );
+        let args = server.args.clone().unwrap_or_default();
+        assert!(args.contains(&"--ssl-cert=/var/lib/gfs-tls/server.crt".to_string()));
+        assert!(args.contains(&"--ssl-key=/var/lib/gfs-tls/server.key".to_string()));
+        let copy = server
+            .volume_mounts
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .find(|m| m.mount_path == "/var/lib/gfs-tls")
+            .expect("copy mount");
+        assert_ne!(
+            copy.read_only,
+            Some(true),
+            "renewal writes the new pair here"
+        );
+
+        let inits = pod.init_containers.unwrap_or_default();
+        let init = inits
+            .iter()
+            .find(|c| c.name == "gfs-copy-tls")
+            .expect("copy init container");
+        assert_eq!(
+            tls_mount_of(init).map(|m| m.mount_path.as_str()),
+            Some("/etc/gfs-tls")
+        );
+        let script = init.command.clone().unwrap_or_default().join(" ");
+        assert!(script.contains("chown mysql:mysql"), "{script}");
+        assert!(
+            script.contains("/var/lib/gfs-tls/server.crt")
+                && script.contains("/var/lib/gfs-tls/server.key"),
+            "{script}"
+        );
+    }
+
+    #[test]
+    fn mysql_keeps_its_own_certificate_without_a_tls_secret() {
+        let pod = pod_spec_with_tls("mysql:8.0", None);
+
+        assert!(pod.init_containers.unwrap_or_default().is_empty());
+        let args = pod.containers[0].args.clone().unwrap_or_default();
+        assert!(!args.iter().any(|a| a.starts_with("--ssl-")), "{args:?}");
+    }
+
+    #[test]
+    fn an_engine_outside_postgres_and_mysql_ignores_the_tls_secret() {
+        let pod = pod_spec_with_tls("mongo:7", Some("db-tls"));
         assert!(tls_mount_of(&pod.containers[0]).is_none());
+        assert!(pod.init_containers.unwrap_or_default().is_empty());
     }
 
     fn container_of(def: &ComputeDefinition) -> Container {
