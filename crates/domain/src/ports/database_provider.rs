@@ -417,19 +417,22 @@ pub trait DatabaseProvider: Send + Sync {
     // Query / Interactive Terminal
     // -----------------------------------------------------------------------
 
-    /// Build a command to execute a query using the native database client (e.g. psql, mysql).
+    /// Build a command that runs the native database client (e.g. psql, mysql)
+    /// against the database instance specified by `params`.
     ///
-    /// The returned command is configured to execute `query` against the database
-    /// instance specified by `params`. If `query` is `None`, the command should
-    /// open an interactive terminal session.
-    ///
-    /// The caller is responsible for spawning the command and handling its output.
+    /// Neither the password nor `query` is ever an argument of the command:
+    /// any local user can read a process's arguments. The password goes in the
+    /// client's environment. With `query`, the command reads a script on its
+    /// stdin and stops at the first statement that fails; the caller writes
+    /// `query` there with [`run_with_stdin`]. Without it, the command opens an
+    /// interactive terminal session.
     ///
     /// # Example
     ///
     /// ```ignore
-    /// let cmd = provider.query_client_command(&params, Some("SELECT * FROM users"))?;
-    /// let output = cmd.output()?;
+    /// let sql = "SELECT * FROM users";
+    /// let mut cmd = provider.query_client_command(&params, Some(sql))?;
+    /// let output = run_with_stdin(cmd.stdout(Stdio::piped()), sql)?;
     /// println!("{}", String::from_utf8_lossy(&output.stdout));
     /// ```
     fn query_client_command(
@@ -887,6 +890,38 @@ pub struct StdinCommand {
     pub stdin: String,
 }
 
+/// Spawns `cmd` with `input` written to its stdin, then waits for it.
+///
+/// The stdout and stderr the caller configured are kept: inherited ones stay
+/// on the terminal, piped ones are returned in the [`std::process::Output`].
+/// The input is written from its own thread, so a client that answers before
+/// it has read everything cannot deadlock against a full output pipe.
+pub fn run_with_stdin(
+    cmd: &mut std::process::Command,
+    input: &str,
+) -> std::io::Result<std::process::Output> {
+    use std::io::Write;
+
+    let mut child = cmd.stdin(std::process::Stdio::piped()).spawn()?;
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| std::io::Error::other("the client's stdin is not piped"))?;
+    let input = input.to_owned();
+    let writer = std::thread::spawn(move || stdin.write_all(input.as_bytes()));
+    let output = child.wait_with_output()?;
+    let written = writer
+        .join()
+        .map_err(|_| std::io::Error::other("writing the client's stdin panicked"))?;
+    match written {
+        // The client stopped reading, e.g. after a failed login: its exit
+        // status already says what went wrong.
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(output),
+        Err(e) => Err(e),
+        Ok(()) => Ok(output),
+    }
+}
+
 impl std::fmt::Debug for StdinCommand {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("StdinCommand")
@@ -995,6 +1030,32 @@ pub fn embedded_provider_name(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn run_with_stdin_feeds_the_child_and_survives_input_larger_than_a_pipe() {
+        // Far more than a pipe buffer each way: writing it all before reading
+        // the echo would block forever.
+        let input = "x".repeat(1 << 20);
+        let output = super::run_with_stdin(
+            std::process::Command::new("cat").stdout(std::process::Stdio::piped()),
+            &input,
+        )
+        .expect("cat runs");
+        assert!(output.status.success());
+        assert_eq!(output.stdout.len(), input.len());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_with_stdin_reports_the_status_of_a_client_that_stops_reading() {
+        let output = super::run_with_stdin(
+            std::process::Command::new("sh").args(["-c", "exit 7"]),
+            &"x".repeat(1 << 20),
+        )
+        .expect("a closed stdin is not an error of its own");
+        assert_eq!(output.status.code(), Some(7));
+    }
+
     use super::*;
 
     use std::path::PathBuf;
