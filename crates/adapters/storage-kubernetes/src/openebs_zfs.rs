@@ -61,6 +61,17 @@ pub fn openebs_volume_of_snapshot(driver: Option<&str>, handle: Option<&str>) ->
     Some(volume.to_string())
 }
 
+/// The node an OpenEBS ZFS record (`ZFSVolume` or `ZFSSnapshot`) lives on.
+fn owner_node(record: &DynamicObject) -> Option<String> {
+    record
+        .data
+        .get("spec")?
+        .get("ownerNodeID")?
+        .as_str()
+        .filter(|n| !n.is_empty())
+        .map(str::to_string)
+}
+
 /// What is known about one volume when deciding whether to finish its delete.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VolumeState {
@@ -132,6 +143,42 @@ fn not_found(e: &kube::Error) -> bool {
 }
 
 impl KubernetesStorage {
+    /// The node holding the volume a VolumeSnapshot was taken from, read from
+    /// the driver's own record, so it is known even once that volume's PVC and
+    /// PV are gone: OpenEBS keeps the `ZFSVolume` while a snapshot of it
+    /// remains. `None` for another driver or when any hop cannot be read.
+    pub async fn snapshot_node(&self, volume_snapshot: &str) -> Option<String> {
+        let vs = self
+            .api_volume_snapshots()
+            .get(volume_snapshot)
+            .await
+            .ok()?;
+        let content_name = vs
+            .data
+            .get("status")?
+            .get("boundVolumeSnapshotContentName")?
+            .as_str()?
+            .to_string();
+        let content = self
+            .api_volume_snapshot_contents()
+            .get(&content_name)
+            .await
+            .ok()?;
+        let volume = openebs_volume_of_snapshot(
+            content.data.get("spec")?.get("driver")?.as_str(),
+            content.data.get("status")?.get("snapshotHandle")?.as_str(),
+        )?;
+        let zv_all: Api<DynamicObject> = Api::all_with(self.client.clone(), &zfs_volume_resource());
+        let record = zv_all
+            .list(&ListParams::default().fields(&format!("metadata.name={volume}")))
+            .await
+            .ok()?
+            .items
+            .into_iter()
+            .next()?;
+        owner_node(&record)
+    }
+
     /// Every OpenEBS ZFS volume that holds, or held, data for `pvc_name`: the
     /// volume bound to the PVC now, plus the volume behind every snapshot of
     /// it. A checkout recreates the PVC under the same name from a snapshot,
@@ -499,6 +546,24 @@ mod tests {
             ..marked_orphan()
         };
         assert_eq!(verdict(&s), Verdict::Gone);
+    }
+
+    #[test]
+    fn a_record_names_its_node_only_when_it_has_one() {
+        let record = |spec: serde_json::Value| {
+            let mut z = DynamicObject::new("pvc-1", &zfs_volume_resource());
+            z.data = serde_json::json!({ "spec": spec });
+            z
+        };
+        assert_eq!(
+            owner_node(&record(serde_json::json!({ "ownerNodeID": "dp-1" }))),
+            Some("dp-1".to_string())
+        );
+        assert_eq!(
+            owner_node(&record(serde_json::json!({ "ownerNodeID": "" }))),
+            None
+        );
+        assert_eq!(owner_node(&record(serde_json::json!({}))), None);
     }
 
     #[test]

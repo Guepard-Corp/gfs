@@ -237,14 +237,20 @@ pub async fn restore_database_volume_from_snapshot<R: DatabaseProviderRegistry>(
     // Read before anything is torn down: the replaced volume's limit, and the
     // node its snapshots live on (a ZFS clone can only be made on that node).
     let keep_size = storage.pvc_requested_size(&data_pvc).await;
-    let node = storage.volume_node(&data_pvc).await.ok_or_else(|| {
-        K8sCheckoutReprovisionError::Storage(format!(
-            "cannot tell which node holds volume '{data_pvc}' (no \
-             volume.kubernetes.io/selected-node annotation and no PersistentVolume \
-             pinned to one node), so its snapshot cannot be restored there; nothing \
-             was changed"
-        ))
-    })?;
+    // A checkout cut short after deleting the claim leaves no volume to ask;
+    // the snapshot's own volume record still names the node, so the retry runs.
+    let node = match storage.volume_node(&data_pvc).await {
+        Some(node) => node,
+        None => storage.snapshot_node(&vs_name).await.ok_or_else(|| {
+            K8sCheckoutReprovisionError::Storage(format!(
+                "cannot tell which node holds volume '{data_pvc}' or snapshot \
+                 '{vs_name}' (no volume.kubernetes.io/selected-node annotation, no \
+                 PersistentVolume pinned to one node, and no driver record naming \
+                 the snapshot's node), so the snapshot cannot be restored there; \
+                 nothing was changed"
+            ))
+        })?,
+    };
     verify_snapshot_then_destroy_instance(
         &ClusterSteps { storage, compute },
         &vs_name,
