@@ -119,6 +119,8 @@ pub struct ProvisionSpec {
     /// runtime units. Recorded with the repository so every rebuild re-applies
     /// it instead of re-deriving it.
     pub resources: Option<ComputeResources>,
+    /// Size of the data volume in bytes; `None` keeps the runtime's default.
+    pub volume_bytes: Option<u64>,
 }
 
 impl<R: DatabaseProviderRegistry> InitRepositoryUseCase<R> {
@@ -472,6 +474,7 @@ impl<R: DatabaseProviderRegistry> InitRepositoryUseCase<R> {
         gfs_labels.extend(provision.labels);
         definition.labels = gfs_labels;
         definition.resources = provision.resources;
+        definition.profile.volume_bytes = provision.volume_bytes;
 
         // Record the spec with the repository before the container is built.
         // A declaration applied only at first provision is not a guarantee:
@@ -788,6 +791,7 @@ mod tests {
         /// assert that the use case threads them through to `provision`.
         provisioned_labels: std::sync::Mutex<Option<std::collections::BTreeMap<String, String>>>,
         provisioned_env: std::sync::Mutex<Vec<crate::ports::compute::EnvVar>>,
+        provisioned_volume_bytes: std::sync::Mutex<Option<u64>>,
         /// What `get_instance_data_mount_host_path` reports. `None` is the shape
         /// Kubernetes has: no host path is bound at all.
         bound_host_path: Option<PathBuf>,
@@ -809,6 +813,7 @@ mod tests {
             definition: &ComputeDefinition,
         ) -> crate::ports::compute::Result<InstanceId> {
             *self.provisioned_labels.lock().unwrap() = Some(definition.labels.clone());
+            *self.provisioned_volume_bytes.lock().unwrap() = definition.profile.volume_bytes;
             *self.provisioned_env.lock().unwrap() = definition.env.clone();
             Ok(InstanceId("mock".into()))
         }
@@ -1443,6 +1448,37 @@ mod tests {
             Some("mock".to_string()),
             "the provisioned instance is not recorded"
         );
+    }
+
+    #[tokio::test]
+    async fn init_threads_the_volume_size_to_provisioned_definition() {
+        for declared in [None, Some(20u64 << 30)] {
+            let compute = Arc::new(MockCompute::default());
+            let usecase = InitRepositoryUseCase::new(
+                Arc::new(MockRepository::default()),
+                Some(compute.clone()),
+                Arc::new(MockRegistry),
+            );
+            let dir = tempfile::tempdir().unwrap();
+            usecase
+                .run(
+                    dir.path().to_path_buf(),
+                    None,
+                    Some("postgres".into()),
+                    Some("17".into()),
+                    None,
+                    DatabaseCredentials::default(),
+                    None,
+                    None,
+                    ProvisionSpec {
+                        volume_bytes: declared,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(*compute.provisioned_volume_bytes.lock().unwrap(), declared);
+        }
     }
 
     #[tokio::test]

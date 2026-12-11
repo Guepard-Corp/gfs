@@ -416,6 +416,10 @@ pub struct InstanceProfile {
     pub readiness_command: Option<String>,
     #[serde(default)]
     pub host_user_group: Option<i64>,
+    /// Size of the instance's data volume in bytes, on a runtime that sizes one
+    /// (Kubernetes: the PVC request). `None` is the runtime's default.
+    #[serde(default)]
+    pub volume_bytes: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

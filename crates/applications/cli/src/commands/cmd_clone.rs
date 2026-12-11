@@ -105,6 +105,7 @@ pub async fn clone(
         image,
         platform,
         labels,
+        None,
     )
     .await?;
 

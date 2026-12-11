@@ -15,7 +15,9 @@ use gfs_domain::ports::storage::{
     CloneOptions, MountStatus, Quota, Result, Snapshot, SnapshotId, SnapshotOptions, StorageError,
     StoragePort, VolumeId, VolumeStatus,
 };
-use k8s_openapi::api::core::v1::{PersistentVolumeClaim, PersistentVolumeClaimSpec};
+use k8s_openapi::api::core::v1::{
+    Node, PersistentVolume, PersistentVolumeClaim, PersistentVolumeClaimSpec,
+};
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 use kube::Client;
 use kube::api::{Api, DeleteParams, DynamicObject, ListParams, Patch, PatchParams};
@@ -60,26 +62,219 @@ fn now_suffix() -> String {
     format!("{}", Utc::now().timestamp_millis())
 }
 
-/// Best-effort real disk usage for a ZFS-backed PV, as `(size_bytes, used_bytes)`.
+/// How long `set_quota` waits for a resize to reach the volume. On OpenEBS ZFS
+/// the node-side step (which sets the dataset quota) landed ~58s after the
+/// request on kind, since kubelet only expands on its volume sync.
+const RESIZE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
+
+/// Bytes in a Kubernetes quantity such as `2Gi`, `1500M` or `2147483648`.
+///
+/// shortcut: whole numbers only (no `1.5Gi`, exponents or milli), which covers
+/// every form the API server writes back for a byte count; widen it if a CSI
+/// driver ever reports a fractional capacity.
+pub fn parse_quantity_bytes(s: &str) -> std::result::Result<u64, String> {
+    let s = s.trim();
+    let (digits, unit) = s.split_at(s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len()));
+    if unit.starts_with('.') {
+        return Err(format!(
+            "'{s}': use a whole number, e.g. 1536Mi rather than 1.5Gi"
+        ));
+    }
+    if digits.is_empty() {
+        return Err(format!(
+            "'{s}' is not a size: expected a whole number with an optional unit, e.g. 2Gi"
+        ));
+    }
+    let multiplier: u64 = match unit {
+        "" => 1,
+        "Ki" => 1 << 10,
+        "Mi" => 1 << 20,
+        "Gi" => 1 << 30,
+        "Ti" => 1 << 40,
+        "Pi" => 1 << 50,
+        "k" => 1_000,
+        "M" => 1_000_000,
+        "G" => 1_000_000_000,
+        "T" => 1_000_000_000_000,
+        "P" => 1_000_000_000_000_000,
+        _ => {
+            return Err(format!(
+                "'{s}': unknown unit '{unit}'; use Ki, Mi, Gi, Ti, Pi (powers of 1024), \
+                 k, M, G, T, P (powers of 1000), or no unit for bytes"
+            ));
+        }
+    };
+    digits
+        .parse::<u64>()
+        .ok()
+        .and_then(|n| n.checked_mul(multiplier))
+        .ok_or_else(|| format!("'{s}' is too large"))
+}
+
+/// The bytes in a PVC's `storage` entry of `requests` or `capacity`.
+fn storage_bytes(
+    map: Option<&BTreeMap<String, k8s_openapi::apimachinery::pkg::api::resource::Quantity>>,
+) -> Option<u64> {
+    parse_quantity_bytes(&map?.get("storage")?.0).ok()
+}
+
+fn pvc_requested_bytes(pvc: &PersistentVolumeClaim) -> Option<u64> {
+    storage_bytes(pvc.spec.as_ref()?.resources.as_ref()?.requests.as_ref())
+}
+
+fn pvc_capacity_bytes(pvc: &PersistentVolumeClaim) -> Option<u64> {
+    storage_bytes(pvc.status.as_ref()?.capacity.as_ref())
+}
+
+/// Why a quota change from `current` to `wanted` bytes must be refused, if it must.
+fn refuse_quota_change(name: &str, current: u64, wanted: u64, used: Option<u64>) -> Option<String> {
+    (wanted < current).then(|| {
+        let used = used.map_or_else(String::new, |u| format!(", {u} bytes in use"));
+        format!(
+            "shrinking '{name}' from {current} to {wanted} bytes{used}: \
+             a PersistentVolumeClaim can only grow"
+        )
+    })
+}
+
+/// Annotation the scheduler writes on a claim once it has picked the node.
+const SELECTED_NODE: &str = "volume.kubernetes.io/selected-node";
+
+fn selected_node(pvc: &PersistentVolumeClaim) -> Option<String> {
+    pvc.metadata
+        .annotations
+        .as_ref()?
+        .get(SELECTED_NODE)
+        .filter(|n| !n.is_empty())
+        .cloned()
+}
+
+/// The `(label, value)` a PV's node affinity pins it to, when it names one value.
+fn pv_node_term(pv: &PersistentVolume) -> Option<(String, String)> {
+    let affinity = pv
+        .spec
+        .as_ref()?
+        .node_affinity
+        .as_ref()?
+        .required
+        .as_ref()?;
+    let expr = affinity
+        .node_selector_terms
+        .first()?
+        .match_expressions
+        .as_ref()?
+        .first()?;
+    match (expr.operator.as_str(), expr.values.as_deref()) {
+        ("In", Some([value])) => Some((expr.key.clone(), value.clone())),
+        _ => None,
+    }
+}
+
+/// The claim a snapshot restore creates.
+///
+/// With `node` set, the claim carries the scheduler's own selected-node
+/// annotation, so it is provisioned at once on that node. That matters for a
+/// volume grown after it was bound: its snapshot restores only at its own size
+/// (OpenEBS ZFS refuses any other: "clone volume size is not matching"), and a
+/// claim still waiting for a node is filtered against the node's free capacity,
+/// which a thin ZFS clone barely uses but a grown volume's size can exceed. A
+/// claim whose node is already chosen skips that filter.
+fn restore_pvc_manifest(
+    namespace: &str,
+    target: &str,
+    snapshot: &str,
+    size: String,
+    node: Option<&str>,
+) -> PersistentVolumeClaim {
+    PersistentVolumeClaim {
+        metadata: ObjectMeta {
+            name: Some(target.to_string()),
+            namespace: Some(namespace.to_string()),
+            labels: Some(BTreeMap::from([(
+                "app.kubernetes.io/name".to_string(),
+                "gfs".to_string(),
+            )])),
+            annotations: node.map(|n| BTreeMap::from([(SELECTED_NODE.to_string(), n.to_string())])),
+            ..Default::default()
+        },
+        spec: Some(PersistentVolumeClaimSpec {
+            access_modes: Some(vec!["ReadWriteOnce".to_string()]),
+            storage_class_name: k8s_storage_class(),
+            resources: Some(k8s_openapi::api::core::v1::VolumeResourceRequirements {
+                requests: Some(BTreeMap::from([(
+                    "storage".to_string(),
+                    k8s_openapi::apimachinery::pkg::api::resource::Quantity(size),
+                )])),
+                ..Default::default()
+            }),
+            data_source: Some(k8s_openapi::api::core::v1::TypedLocalObjectReference {
+                api_group: Some("snapshot.storage.k8s.io".to_string()),
+                kind: "VolumeSnapshot".to_string(),
+                name: snapshot.to_string(),
+            }),
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
+/// One ZFS dataset's usage, as `zfs list -Hp` reports it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ZfsUsage {
+    /// `used + available`: the effective capacity under the dataset's quota.
+    size: u64,
+    /// `used`: live data plus the space its snapshots hold.
+    used: u64,
+    /// `referenced`: the live data alone, what a `refquota` limits.
+    referenced: u64,
+    /// The dataset's `refquota`, else its `quota` (0 when neither is set).
+    limit: u64,
+}
+
+impl ZfsUsage {
+    /// `(used, free, limit)` as a quota reports them. Used is the live data
+    /// (`referenced`), the database's own size. Free is ZFS `available`, the
+    /// room actually left: what `quota` charges differs from live data (it adds
+    /// snapshots, and a clone pays only for the blocks it changed), and a thin
+    /// volume is also capped by the pool's free space.
+    fn reading(&self) -> (u64, u64, u64) {
+        (
+            self.referenced,
+            self.size.saturating_sub(self.used),
+            self.limit,
+        )
+    }
+}
+
+/// Best-effort real disk usage for a ZFS-backed PV.
 ///
 /// OpenEBS ZFS LocalPV provisions each PV as a dataset named `<pool>/<pv-name>`
 /// on the **local** node, so usage is read by shelling `zfs` on the host this
 /// adapter runs on. This assumes the single-node topology where the engine
 /// daemon is co-located with the ZFS pool (it is); on any other layout the
 /// dataset won't resolve and the caller falls back to `0` rather than erroring.
-/// `size_bytes` is `used + available` (the effective per-volume capacity under
-/// its quota); `used_bytes` is the live consumption including snapshots.
-async fn zfs_dataset_usage(pv_name: &str) -> Option<(u64, u64)> {
+async fn zfs_dataset_usage(pv_name: &str) -> Option<ZfsUsage> {
     let output = tokio::process::Command::new("zfs")
-        .args(["list", "-Hp", "-o", "name,used,available"])
+        .args([
+            "list",
+            "-Hp",
+            "-o",
+            "name,used,available,quota,refquota,referenced",
+        ])
         .output()
         .await
         .ok()?;
     if !output.status.success() {
         return None;
     }
+    parse_zfs_usage(&String::from_utf8_lossy(&output.stdout), pv_name)
+}
+
+/// The usage of the dataset ending in `/<pv_name>` in `zfs list -Hp -o
+/// name,used,available,quota,refquota,referenced` output.
+fn parse_zfs_usage(listing: &str, pv_name: &str) -> Option<ZfsUsage> {
     let suffix = format!("/{pv_name}");
-    for line in String::from_utf8_lossy(&output.stdout).lines() {
+    for line in listing.lines() {
         let mut cols = line.split('\t');
         let Some(name) = cols.next() else { continue };
         if !name.ends_with(&suffix) {
@@ -88,8 +283,15 @@ async fn zfs_dataset_usage(pv_name: &str) -> Option<(u64, u64)> {
         let Some(used) = cols.next().and_then(|s| s.parse::<u64>().ok()) else {
             continue;
         };
-        let available = cols.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
-        return Some((used.saturating_add(available), used));
+        let mut next = || cols.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+        let available = next();
+        let (quota, refquota, referenced) = (next(), next(), next());
+        return Some(ZfsUsage {
+            size: used.saturating_add(available),
+            used,
+            referenced,
+            limit: if refquota > 0 { refquota } else { quota },
+        });
     }
     None
 }
@@ -380,6 +582,11 @@ impl KubernetesStorage {
         Ok(deleted)
     }
 
+    /// The storage a PVC requests, or `None` when it is missing or unreadable.
+    pub async fn pvc_requested_size(&self, name: &str) -> Option<u64> {
+        pvc_requested_bytes(&self.api_pvcs().get(name).await.ok()?)
+    }
+
     /// Wait until PVC phase is Bound (after restore from VolumeSnapshot).
     pub async fn wait_pvc_bound(&self, name: &str) -> std::result::Result<(), StorageError> {
         let pvcs = self.api_pvcs();
@@ -401,6 +608,80 @@ impl KubernetesStorage {
         Err(StorageError::Internal(format!(
             "pvc '{name}' did not reach Bound in time"
         )))
+    }
+
+    /// The node a PVC's volume lives on: the node the scheduler chose for it,
+    /// else the node its PV is pinned to. `None` when neither can be read.
+    pub async fn volume_node(&self, pvc_name: &str) -> Option<String> {
+        let pvc = self.api_pvcs().get(pvc_name).await.ok()?;
+        if let Some(node) = selected_node(&pvc) {
+            return Some(node);
+        }
+        let pv_name = pvc.spec.as_ref()?.volume_name.clone()?;
+        let pv = Api::<PersistentVolume>::all(self.client.clone())
+            .get(&pv_name)
+            .await
+            .ok()?;
+        let (key, value) = pv_node_term(&pv)?;
+        let nodes = Api::<Node>::all(self.client.clone())
+            .list(&ListParams::default().labels(&format!("{key}={value}")))
+            .await
+            .ok()?;
+        match nodes.items.as_slice() {
+            [node] => node.metadata.name.clone(),
+            _ => None,
+        }
+    }
+
+    /// Create PVC `target` from VolumeSnapshot `snapshot`, at the snapshot's own
+    /// restore size, on `node` when one is given.
+    pub async fn restore_pvc(
+        &self,
+        target: &str,
+        snapshot: &str,
+        node: Option<&str>,
+    ) -> Result<VolumeStatus> {
+        let target = target.trim();
+        if target.is_empty() {
+            return Err(StorageError::Internal("empty target pvc name".into()));
+        }
+        // Ask for exactly the snapshot's restore size when it is known: the CSI
+        // provisioner refuses less, and OpenEBS ZFS refuses anything else ("clone
+        // volume size is not matching"), so a snapshot taken after a quota raise
+        // does not fit the configured default.
+        let restore_size = self
+            .api_volume_snapshots()
+            .get(snapshot)
+            .await
+            .ok()
+            .and_then(|vs| {
+                Some(
+                    vs.data
+                        .get("status")?
+                        .get("restoreSize")?
+                        .as_str()?
+                        .to_string(),
+                )
+            });
+        let size = restore_size.unwrap_or_else(|| format!("{}Gi", k8s_pvc_size_gi()));
+        let pvc = restore_pvc_manifest(&self.namespace, target, snapshot, size, node);
+        self.api_pvcs()
+            .patch(
+                target,
+                &PatchParams::apply("gfs").force(),
+                &Patch::Apply(&pvc),
+            )
+            .await
+            .map_err(|e| {
+                StorageError::Internal(format!("failed to create PVC from snapshot: {e}"))
+            })?;
+        Ok(VolumeStatus {
+            id: VolumeId(target.to_string()),
+            mount_point: None,
+            status: MountStatus::Mounted,
+            size_bytes: 0,
+            used_bytes: 0,
+        })
     }
 
     /// Source PVC recorded in a VolumeSnapshot's `spec.source.persistentVolumeClaimName`.
@@ -595,71 +876,12 @@ impl StoragePort for KubernetesStorage {
         target_id: VolumeId,
         options: CloneOptions,
     ) -> Result<VolumeStatus> {
-        let pvcs = self.api_pvcs();
-        let target = target_id.0.trim().to_string();
-        if target.is_empty() {
-            return Err(StorageError::Internal("empty target pvc name".into()));
-        }
-
-        let mut spec = PersistentVolumeClaimSpec {
-            access_modes: Some(vec!["ReadWriteOnce".to_string()]),
-            storage_class_name: k8s_storage_class(),
-            resources: Some(k8s_openapi::api::core::v1::VolumeResourceRequirements {
-                requests: Some(BTreeMap::from([(
-                    "storage".to_string(),
-                    k8s_openapi::apimachinery::pkg::api::resource::Quantity(format!(
-                        "{}Gi",
-                        k8s_pvc_size_gi()
-                    )),
-                )])),
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
-
-        if let Some(from) = options.from_snapshot {
-            // PVC from VolumeSnapshot
-            spec.data_source = Some(k8s_openapi::api::core::v1::TypedLocalObjectReference {
-                api_group: Some("snapshot.storage.k8s.io".to_string()),
-                kind: "VolumeSnapshot".to_string(),
-                name: from.0,
-            });
-        } else {
+        let Some(from) = options.from_snapshot else {
             return Err(StorageError::Internal(
                 "clone without from_snapshot is not supported for kubernetes storage".into(),
             ));
-        }
-
-        let pvc = PersistentVolumeClaim {
-            metadata: ObjectMeta {
-                name: Some(target.clone()),
-                namespace: Some(self.namespace.clone()),
-                labels: Some(BTreeMap::from([(
-                    "app.kubernetes.io/name".to_string(),
-                    "gfs".to_string(),
-                )])),
-                ..Default::default()
-            },
-            spec: Some(spec),
-            ..Default::default()
         };
-
-        // Apply-create (idempotent)
-        pvcs.patch(
-            &target,
-            &PatchParams::apply("gfs").force(),
-            &Patch::Apply(&pvc),
-        )
-        .await
-        .map_err(|e| StorageError::Internal(format!("failed to create PVC from snapshot: {e}")))?;
-
-        Ok(VolumeStatus {
-            id: VolumeId(target),
-            mount_point: None,
-            status: MountStatus::Mounted,
-            size_bytes: 0,
-            used_bytes: 0,
-        })
+        self.restore_pvc(&target_id.0, &from.0, None).await
     }
 
     async fn status(&self, id: &VolumeId) -> Result<VolumeStatus> {
@@ -684,7 +906,9 @@ impl StoragePort for KubernetesStorage {
         // read it; degrade to 0 if the PV is unbound or zfs can't be reached.
         let pv_name = pvc.spec.as_ref().and_then(|s| s.volume_name.clone());
         let (size_bytes, used_bytes) = match pv_name.as_deref() {
-            Some(pv) if !pv.is_empty() => zfs_dataset_usage(pv).await.unwrap_or((0, 0)),
+            Some(pv) if !pv.is_empty() => zfs_dataset_usage(pv)
+                .await
+                .map_or((0, 0), |usage| (usage.size, usage.used)),
             _ => (0, 0),
         };
         Ok(VolumeStatus {
@@ -697,13 +921,89 @@ impl StoragePort for KubernetesStorage {
     }
 
     async fn quota(&self, id: &VolumeId) -> Result<Quota> {
-        // No reliable per-PVC quota information from core APIs without querying metrics.
+        let pvc_name = id.0.trim();
+        let pvc = self
+            .api_pvcs()
+            .get(pvc_name)
+            .await
+            .map_err(|_| StorageError::NotFound(pvc_name.to_string()))?;
+        // The limit is the dataset's own quota when zfs can be read here: OpenEBS
+        // ZFS rounds a resize up to a whole GiB (1700Mi became quota=2Gi), so the
+        // PVC's capacity is only the fallback. Use and free are 0 when unreadable.
+        let usage = match pvc.spec.as_ref().and_then(|s| s.volume_name.as_deref()) {
+            Some(pv) if !pv.is_empty() => zfs_dataset_usage(pv).await,
+            _ => None,
+        };
+        let (used_bytes, free_bytes, zfs_limit) = usage.map_or((0, 0, 0), |u| u.reading());
         Ok(Quota {
             volume_id: id.clone(),
-            limit_bytes: 0,
-            used_bytes: 0,
-            free_bytes: 0,
+            limit_bytes: Some(zfs_limit)
+                .filter(|l| *l > 0)
+                .or_else(|| pvc_capacity_bytes(&pvc))
+                .unwrap_or(0),
+            used_bytes,
+            free_bytes,
         })
+    }
+
+    async fn set_quota(&self, id: &VolumeId, limit_bytes: u64) -> Result<Quota> {
+        let pvcs = self.api_pvcs();
+        let name = id.0.trim();
+        let pvc = pvcs
+            .get(name)
+            .await
+            .map_err(|_| StorageError::NotFound(name.to_string()))?;
+        let current = pvc_requested_bytes(&pvc).unwrap_or(0);
+        let used = Some(self.quota(id).await?.used_bytes).filter(|u| *u > 0);
+        if let Some(why) = refuse_quota_change(name, current, limit_bytes, used) {
+            return Err(StorageError::Unsupported {
+                backend: "Kubernetes".into(),
+                operation: why,
+            });
+        }
+        if limit_bytes > current {
+            let patch =
+                json!({"spec": {"resources": {"requests": {"storage": limit_bytes.to_string()}}}});
+            pvcs.patch(name, &PatchParams::default(), &Patch::Merge(&patch))
+                .await
+                .map_err(|e| match e {
+                    // The API refuses a resize the StorageClass does not allow.
+                    kube::Error::Api(err) if err.code == 403 || err.code == 422 => {
+                        StorageError::Unsupported {
+                            backend: "Kubernetes".into(),
+                            operation: format!("resizing '{name}': {}", err.message),
+                        }
+                    }
+                    e => StorageError::Internal(format!("resize pvc '{name}' failed: {e}")),
+                })?;
+        }
+        let deadline = tokio::time::Instant::now() + RESIZE_TIMEOUT;
+        loop {
+            let pvc = pvcs
+                .get(name)
+                .await
+                .map_err(|e| StorageError::Internal(format!("get pvc '{name}' failed: {e}")))?;
+            if pvc_capacity_bytes(&pvc).is_some_and(|c| c >= limit_bytes) {
+                return self.quota(id).await;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                let conditions: Vec<&str> = pvc
+                    .status
+                    .iter()
+                    .flat_map(|s| s.conditions.iter().flatten())
+                    .map(|c| c.type_.as_str())
+                    .collect();
+                return Err(StorageError::Internal(format!(
+                    "'{name}' was asked for {limit_bytes} bytes but still reports {} after {}s \
+                     (conditions: [{}]); the resize stays requested and completes when \
+                     Kubernetes gets to it, e.g. once a pod mounts the volume",
+                    pvc_capacity_bytes(&pvc).unwrap_or(0),
+                    RESIZE_TIMEOUT.as_secs(),
+                    conditions.join(", ")
+                )));
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        }
     }
 
     async fn finalize_snapshot(&self, _dest: &Path) -> Result<()> {
@@ -714,7 +1014,44 @@ impl StoragePort for KubernetesStorage {
 
 #[cfg(test)]
 mod tests {
-    use super::volumesnapshot_name_for_hash;
+    use super::*;
+
+    #[test]
+    fn zfs_usage_reads_referenced_and_prefers_refquota() {
+        let listing = "zfspv-pool\t5000\t900\t0\t0\t24\n\
+                       zfspv-pool/pvc-a\t397057536\t676684800\t1073741824\t0\t377885184\n\
+                       zfspv-pool/pvc-b\t100\t200\t1073741824\t2147483648\t90\n";
+        assert_eq!(
+            parse_zfs_usage(listing, "pvc-a"),
+            Some(ZfsUsage {
+                size: 397057536 + 676684800,
+                used: 397057536,
+                referenced: 377885184,
+                limit: 1073741824,
+            })
+        );
+        assert_eq!(
+            parse_zfs_usage(listing, "pvc-b").map(|u| u.limit),
+            Some(2147483648)
+        );
+        assert_eq!(parse_zfs_usage(listing, "pvc-c"), None);
+    }
+
+    #[test]
+    fn a_reading_counts_live_data_not_the_history_snapshots_hold() {
+        // 5 GiB refquota; 300 MiB live, plus 1.2 GiB that commit snapshots hold.
+        let usage = ZfsUsage {
+            size: 1_610_612_736 + 3_758_096_384,
+            used: 1_610_612_736,
+            referenced: 314_572_800,
+            limit: 5_368_709_120,
+        };
+        assert_eq!(
+            usage.reading(),
+            (314_572_800, 3_758_096_384, 5_368_709_120),
+            "used is the live data; free is what ZFS says is left"
+        );
+    }
 
     #[test]
     fn volumesnapshot_name_is_the_first_32_hex_of_the_hash() {
@@ -728,5 +1065,72 @@ mod tests {
         );
         // Shorter than 32 characters takes everything rather than panicking.
         assert_eq!(volumesnapshot_name_for_hash("abc"), "gfs-snap-abc");
+    }
+
+    #[test]
+    fn quantity_units_are_binary_decimal_or_bytes() {
+        assert_eq!(parse_quantity_bytes("2Gi"), Ok(2 << 30));
+        assert_eq!(parse_quantity_bytes("1536Mi"), Ok(1536 << 20));
+        assert_eq!(parse_quantity_bytes("2G"), Ok(2_000_000_000));
+        assert_eq!(parse_quantity_bytes(" 2147483648 "), Ok(2_147_483_648));
+        assert_eq!(parse_quantity_bytes("0"), Ok(0));
+    }
+
+    #[test]
+    fn quantity_rejects_what_it_cannot_read_exactly() {
+        for bad in ["", "Gi", "1.5Gi", "2GB", "2gi", "-1Gi", "1e9", "500m"] {
+            assert!(parse_quantity_bytes(bad).is_err(), "{bad:?} was accepted");
+        }
+        // u64::MAX bytes is 16 EiB: one more unit step overflows instead of wrapping.
+        assert!(parse_quantity_bytes("16384Pi").is_err());
+        assert!(parse_quantity_bytes("99999999999999999999").is_err());
+        assert_eq!(parse_quantity_bytes("16383Pi"), Ok(16383 << 50));
+    }
+
+    #[test]
+    fn only_a_shrink_is_refused() {
+        let gi = 1u64 << 30;
+        let why = refuse_quota_change("db-data", 2 * gi, gi, Some(54)).expect("shrink refused");
+        assert!(
+            why.contains("db-data") && why.contains("54 bytes in use"),
+            "{why}"
+        );
+        assert_eq!(refuse_quota_change("db-data", gi, gi, None), None);
+        assert_eq!(refuse_quota_change("db-data", gi, 2 * gi, None), None);
+    }
+
+    #[test]
+    fn a_restore_pinned_to_a_node_carries_the_schedulers_annotation() {
+        let pvc =
+            restore_pvc_manifest("gfs", "db-data", "gfs-snap-1", "200Gi".into(), Some("dp-1"));
+        assert_eq!(selected_node(&pvc).as_deref(), Some("dp-1"));
+        let spec = pvc.spec.unwrap();
+        assert_eq!(spec.data_source.unwrap().name, "gfs-snap-1");
+        assert_eq!(
+            spec.resources.unwrap().requests.unwrap()["storage"].0,
+            "200Gi"
+        );
+
+        let unpinned = restore_pvc_manifest("gfs", "db-data", "gfs-snap-1", "1Gi".into(), None);
+        assert_eq!(selected_node(&unpinned), None);
+    }
+
+    #[test]
+    fn a_pv_names_its_node_only_through_one_single_value_term() {
+        let pv = |operator: &str, values: &[&str]| -> PersistentVolume {
+            serde_json::from_value(json!({"spec": {"nodeAffinity": {"required": {
+                "nodeSelectorTerms": [{"matchExpressions": [{
+                    "key": "openebs.io/nodeid", "operator": operator, "values": values
+                }]}]
+            }}}}))
+            .unwrap()
+        };
+        assert_eq!(
+            pv_node_term(&pv("In", &["dp-1"])),
+            Some(("openebs.io/nodeid".to_string(), "dp-1".to_string()))
+        );
+        assert_eq!(pv_node_term(&pv("In", &["dp-1", "dp-2"])), None);
+        assert_eq!(pv_node_term(&pv("NotIn", &["dp-1"])), None);
+        assert_eq!(pv_node_term(&PersistentVolume::default()), None);
     }
 }

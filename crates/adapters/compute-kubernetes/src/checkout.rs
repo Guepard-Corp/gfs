@@ -7,7 +7,7 @@ use gfs_domain::model::config::{EnvironmentConfig, GfsConfig, RepoCredentials, R
 use gfs_domain::ports::compute::{Compute, ComputeDefinition, EnvVar, InstanceId};
 use gfs_domain::ports::database_provider::{ContainerProvider, DatabaseProviderRegistry};
 use gfs_domain::ports::repository::Repository;
-use gfs_domain::ports::storage::{CloneOptions, SnapshotId, StoragePort, VolumeId};
+use gfs_domain::ports::storage::{StoragePort, VolumeId};
 use gfs_storage_kubernetes::{KubernetesStorage, volumesnapshot_name_for_hash};
 
 use crate::{KubernetesCompute, ManagementPassword};
@@ -234,6 +234,23 @@ pub async fn restore_database_volume_from_snapshot<R: DatabaseProviderRegistry>(
 
     let instance_id = InstanceId(stable_instance.clone());
 
+    // Read before anything is torn down: the replaced volume's limit, and the
+    // node its snapshots live on (a ZFS clone can only be made on that node).
+    let keep_size = storage.pvc_requested_size(&data_pvc).await;
+    // A checkout cut short after deleting the claim leaves no volume to ask;
+    // the snapshot's own volume record still names the node, so the retry runs.
+    let node = match storage.volume_node(&data_pvc).await {
+        Some(node) => node,
+        None => storage.snapshot_node(&vs_name).await.ok_or_else(|| {
+            K8sCheckoutReprovisionError::Storage(format!(
+                "cannot tell which node holds volume '{data_pvc}' or snapshot \
+                 '{vs_name}' (no volume.kubernetes.io/selected-node annotation, no \
+                 PersistentVolume pinned to one node, and no driver record naming \
+                 the snapshot's node), so the snapshot cannot be restored there; \
+                 nothing was changed"
+            ))
+        })?,
+    };
     verify_snapshot_then_destroy_instance(
         &ClusterSteps { storage, compute },
         &vs_name,
@@ -245,19 +262,34 @@ pub async fn restore_database_volume_from_snapshot<R: DatabaseProviderRegistry>(
 
     adopt_credentials_for_restored_volume(storage, compute, &vs_name, &stable_instance).await?;
 
-    StoragePort::clone(
-        storage,
-        &VolumeId("unused".into()),
-        VolumeId(data_pvc.clone()),
-        CloneOptions {
-            from_snapshot: Some(SnapshotId(vs_name)),
-        },
-    )
-    .await
-    .map_err(|e| K8sCheckoutReprovisionError::Storage(e.to_string()))?;
+    // Pinned to the node, so the claim is provisioned now rather than waiting
+    // for a pod, and is not refused for exceeding the node's free capacity.
+    storage
+        .restore_pvc(&data_pvc, &vs_name, Some(&node))
+        .await
+        .map_err(|e| K8sCheckoutReprovisionError::Storage(e.to_string()))?;
+    storage
+        .wait_pvc_bound(&data_pvc)
+        .await
+        .map_err(|e| K8sCheckoutReprovisionError::Storage(e.to_string()))?;
 
-    // PVC may stay Pending until a pod consumes it (WaitForFirstConsumer).
-    reprovision_after_pvc_restore(compute, registry, repository, repo_path, data_pvc).await
+    reprovision_after_pvc_restore(compute, registry, repository, repo_path, data_pvc.clone())
+        .await?;
+
+    // A snapshot restores only at its own size, so a limit raised after it was
+    // taken is re-applied once the restored volume is bound and mounted.
+    // (OpenEBS rounds a resize up, so a snapshot can also restore larger than
+    // the old request; that is not a limit to re-apply.)
+    if let Some(keep) = keep_size
+        && keep > storage.pvc_requested_size(&data_pvc).await.unwrap_or(0)
+        && let Err(e) = storage.set_quota(&VolumeId(data_pvc.clone()), keep).await
+    {
+        tracing::warn!(
+            "the restored volume '{data_pvc}' did not get back its {keep}-byte limit: {e}; \
+             raise it with `gfs storage set-quota --id {data_pvc} --size {keep}`"
+        );
+    }
+    Ok(())
 }
 
 /// Re-apply the repo's configured database name and user onto a provider-default
