@@ -903,11 +903,17 @@ pub fn run_with_stdin(
     use std::io::Write;
 
     let mut child = cmd.stdin(std::process::Stdio::piped()).spawn()?;
-    let mut stdin = child.stdin.take().expect("stdin is piped");
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| std::io::Error::other("the client's stdin is not piped"))?;
     let input = input.to_owned();
     let writer = std::thread::spawn(move || stdin.write_all(input.as_bytes()));
     let output = child.wait_with_output()?;
-    match writer.join().expect("the stdin writer does not panic") {
+    let written = writer
+        .join()
+        .map_err(|_| std::io::Error::other("writing the client's stdin panicked"))?;
+    match written {
         // The client stopped reading, e.g. after a failed login: its exit
         // status already says what went wrong.
         Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(output),
