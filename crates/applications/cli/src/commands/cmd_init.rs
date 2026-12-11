@@ -33,6 +33,7 @@ pub async fn init(
     image: Option<String>,
     platform: Option<String>,
     labels: std::collections::BTreeMap<String, String>,
+    params: std::collections::BTreeMap<String, String>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     tracing::trace!("Initializing Guepard environment at: {:?}", path);
 
@@ -132,6 +133,7 @@ pub async fn init(
                 // nothing to size them from. A caller that knows what a database
                 // should get passes a declaration through the port instead.
                 resources: None,
+                params,
             },
         )
         .await?;
