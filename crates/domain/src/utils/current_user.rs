@@ -34,6 +34,18 @@ pub fn current_user_uid_gid() -> Option<String> {
     Some(format!("{uid}:{gid}"))
 }
 
+/// Whether this process runs with root's effective uid.
+#[cfg(unix)]
+pub fn is_root() -> bool {
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    unsafe { libc::geteuid() == 0 }
+}
+
+/// Why gfs does not use ZFS datasets when it is not root.
+pub const ZFS_NEEDS_ROOT: &str = "only root can mount a ZFS dataset on Linux (`zfs allow` cannot \
+     delegate mount), so gfs creates no datasets and each commit is a full copy; run gfs as \
+     root for copy-on-write commits";
+
 #[cfg(unix)]
 pub fn current_user_name() -> Option<String> {
     id_value("-un")

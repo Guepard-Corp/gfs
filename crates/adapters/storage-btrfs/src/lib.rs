@@ -894,6 +894,7 @@ mod tests {
         let storage = BtrfsStorage::from_storage_config(Some(&StorageConfig {
             compression: Some("zstd".into()),
             enable_reflink: false,
+            recordsize: None,
         }));
 
         assert_eq!(storage.compression.as_deref(), Some("zstd"));
