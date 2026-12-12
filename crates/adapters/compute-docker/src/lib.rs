@@ -764,6 +764,12 @@ impl Compute for DockerCompute {
     async fn provision(&self, definition: &ComputeDefinition) -> Result<InstanceId> {
         use std::collections::HashMap;
 
+        if definition.profile.extension.is_some() {
+            return Err(ComputeError::NotAvailable(
+                "an instance extension needs the kubernetes runtime".into(),
+            ));
+        }
+
         // Use the locally-present image when we have it (normal `docker run`
         // semantics) and pull only when it is genuinely absent. This matters
         // because `create_image` (a registry pull) can block for ~30s on registry
@@ -808,14 +814,17 @@ impl Compute for DockerCompute {
         } else {
             "gfs-postgres"
         };
-        let name = format!(
-            "{}-{}",
-            prefix,
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_millis()
-        );
+        let name = match definition.profile.instance_name.clone() {
+            Some(name) => name,
+            None => format!(
+                "{}-{}",
+                prefix,
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_millis()
+            ),
+        };
         // Detect Podman once: it drives both the PGDATA redirect below and the
         // bind-mount options. Docker paths are entirely unaffected.
         // Two different questions: podman needs its own bind syntax, while the

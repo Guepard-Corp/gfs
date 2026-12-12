@@ -477,9 +477,11 @@ impl<R: DatabaseProviderRegistry> CheckoutRepoUseCase<R> {
             .require_container()
             .map_err(|e| CheckoutRepoError::Compute(ComputeError::Internal(e.to_string())))?;
         let mut definition = container.definition_with_overrides(&params);
-        let recorded_image = crate::model::config::GfsConfig::load(path)
-            .ok()
-            .and_then(|config| config.compute_image());
+        let recorded = crate::model::config::GfsConfig::load(path).ok();
+        definition.profile.extension = recorded
+            .as_ref()
+            .and_then(|config| config.compute_extension());
+        let recorded_image = recorded.and_then(|config| config.compute_image());
         if let Some(image) = recorded_image {
             definition.image = image;
         } else if !environment.database_version.is_empty() {

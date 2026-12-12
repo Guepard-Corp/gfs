@@ -19,6 +19,7 @@ use gfs_domain::ports::compute::{
     InstanceConnectionInfo, InstanceId, InstanceState, InstanceStatus, LogEntry, LogStream,
     LogsOptions, NodeAllocation, PortMapping, Result, RuntimeDescriptor, StartOptions,
 };
+use gfs_domain::ports::instance_extension::{InstanceExtension, is_dns_label};
 use gfs_domain::utils::pg_hba::{LOCAL_LOGIN_RULES, SEALED_HBA_PATH};
 use gfs_domain::utils::pgpass::{
     MANAGEMENT_PGPASS_DIR, MANAGEMENT_PGPASS_FILE, MANAGEMENT_PGPASS_PATH, PGPASSFILE_ENV,
@@ -110,6 +111,118 @@ fn k8s_tls_secret() -> Option<String> {
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
+}
+
+fn add_extension(
+    extension: &InstanceExtension,
+    image: &str,
+    (volumes, mounts): (&mut Vec<Volume>, &mut Vec<VolumeMount>),
+    env: &mut Vec<k8s_openapi::api::core::v1::EnvVar>,
+    init_containers: &mut Vec<Container>,
+) {
+    let secret = &extension.secret;
+    volumes.push(Volume {
+        name: secret.volume_name.clone(),
+        secret: Some(SecretVolumeSource {
+            secret_name: Some(secret.secret_name.clone()),
+            optional: Some(true),
+            default_mode: Some(0o400),
+            items: Some(
+                secret
+                    .files
+                    .iter()
+                    .map(|file| KeyToPath {
+                        key: file.key.clone(),
+                        path: file.key.clone(),
+                        mode: i32::try_from(file.mode).ok(),
+                    })
+                    .collect(),
+            ),
+        }),
+        ..Default::default()
+    });
+    mounts.push(VolumeMount {
+        name: secret.volume_name.clone(),
+        mount_path: secret.mount_path.clone(),
+        read_only: Some(true),
+        ..Default::default()
+    });
+    env.extend(
+        secret
+            .env
+            .iter()
+            .map(|(name, value)| k8s_openapi::api::core::v1::EnvVar {
+                name: name.clone(),
+                value: Some(value.clone()),
+                ..Default::default()
+            }),
+    );
+    if let Some(step) = &extension.init_step {
+        let step_mounts = step
+            .volumes
+            .iter()
+            .filter_map(|name| mounts.iter().find(|mount| &mount.name == name))
+            .map(|mount| VolumeMount {
+                name: mount.name.clone(),
+                mount_path: mount.mount_path.clone(),
+                ..Default::default()
+            })
+            .collect();
+        init_containers.push(Container {
+            name: step.name.clone(),
+            image: Some(image.to_string()),
+            image_pull_policy: Some("IfNotPresent".to_string()),
+            command: Some(vec![
+                "sh".to_string(),
+                "-c".to_string(),
+                step.command.clone(),
+            ]),
+            volume_mounts: Some(step_mounts),
+            ..Default::default()
+        });
+    }
+}
+
+fn refuse_an_unservable_extension(
+    def: &ComputeDefinition,
+    statefulset: &StatefulSet,
+) -> Result<()> {
+    let Some(extension) = &def.profile.extension else {
+        return Ok(());
+    };
+    extension.validate(&def.data_dir)?;
+    let pod = statefulset
+        .spec
+        .as_ref()
+        .and_then(|spec| spec.template.spec.as_ref());
+    let scratch_volumes: Vec<&str> = pod
+        .and_then(|pod| pod.volumes.as_ref())
+        .into_iter()
+        .flatten()
+        .filter(|volume| volume.empty_dir.is_some())
+        .map(|volume| volume.name.as_str())
+        .collect();
+    let mount_paths: Vec<&str> = pod
+        .into_iter()
+        .flat_map(|pod| &pod.containers)
+        .flat_map(|container| container.volume_mounts.iter().flatten())
+        .filter(|mount| mount.name != extension.secret.volume_name)
+        .map(|mount| mount.mount_path.as_str())
+        .collect();
+    if mount_paths.contains(&extension.secret.mount_path.as_str()) {
+        return Err(ComputeError::Internal(format!(
+            "invalid instance extension: mount path '{}' is taken",
+            extension.secret.mount_path
+        )));
+    }
+    for volume in extension.init_step.iter().flat_map(|step| &step.volumes) {
+        if !scratch_volumes.contains(&volume.as_str()) {
+            return Err(ComputeError::Internal(format!(
+                "invalid instance extension: an init step mounts only scratch volumes, not '{volume}'"
+            )));
+        }
+    }
+    Ok(())
 }
 
 const TLS_VOLUME: &str = "gfs-tls";
@@ -508,6 +621,16 @@ fn ensure_dns_label(s: &str) -> String {
         }
     }
     out.trim_matches('-').to_string()
+}
+
+fn chosen_or_generated_instance_name(def: &ComputeDefinition) -> Result<String> {
+    match def.profile.instance_name.as_deref() {
+        Some(name) if is_dns_label(name) => Ok(name.to_string()),
+        Some(name) => Err(ComputeError::Internal(format!(
+            "instance name '{name}' is not a DNS label"
+        ))),
+        None => Ok(ensure_dns_label(&instance_name_from_definition(def))),
+    }
 }
 
 fn instance_name_from_definition(def: &ComputeDefinition) -> String {
@@ -1199,6 +1322,15 @@ impl KubernetesCompute {
                 mounts.push(mount);
             }
         }
+        if let Some(extension) = &def.profile.extension {
+            add_extension(
+                extension,
+                &def.image,
+                (&mut volumes, &mut mounts),
+                &mut env,
+                &mut init_containers,
+            );
+        }
 
         // Readiness probe: prove the engine is actually query-serving, so the
         // pod's Ready condition — and therefore the instance's `Running` state
@@ -1465,9 +1597,10 @@ impl KubernetesCompute {
     }
 
     async fn ensure_statefulset(&self, instance: &str, def: &ComputeDefinition) -> Result<()> {
+        let sts = self.statefulset_manifest(instance, def);
+        refuse_an_unservable_extension(def, &sts)?;
         self.bring_pgpass_key_in_step(instance).await?;
         let api = self.api_statefulsets();
-        let sts = self.statefulset_manifest(instance, def);
         let pp = PatchParams::apply("gfs").force();
         api.patch(instance, &pp, &Patch::Apply(&sts))
             .await
@@ -2147,7 +2280,7 @@ impl Compute for KubernetesCompute {
     }
 
     async fn provision(&self, definition: &ComputeDefinition) -> Result<InstanceId> {
-        let instance = ensure_dns_label(&instance_name_from_definition(definition));
+        let instance = chosen_or_generated_instance_name(definition)?;
         // Fresh deploy is the ONLY writer of the credentials Secret. It must
         // exist before the StatefulSet so the first pod resolves the real
         // password while the engine bakes it into the data volume on init.
@@ -3743,6 +3876,162 @@ mod tests {
                 ("tls.crt".into(), "tls.crt".into(), Some(0o444)),
                 ("tls.key".into(), "tls.key".into(), Some(0o400)),
             ]
+        );
+    }
+
+    fn extension() -> InstanceExtension {
+        use gfs_domain::ports::instance_extension::{InitStep, SecretFile, SecretMount};
+        InstanceExtension {
+            secret: SecretMount {
+                volume_name: "guepard-replica-tls".into(),
+                secret_name: "guepard-replica-tls-0123".into(),
+                mount_path: "/etc/guepard-replica-tls".into(),
+                files: vec![
+                    SecretFile {
+                        key: "tls.crt".into(),
+                        mode: 0o444,
+                    },
+                    SecretFile {
+                        key: "tls.key".into(),
+                        mode: 0o400,
+                    },
+                ],
+                env: BTreeMap::from([(
+                    "GFS_TLS_CERT_FILE".into(),
+                    "/etc/guepard-replica-tls/tls.crt".into(),
+                )]),
+            },
+            init_step: Some(InitStep {
+                name: "guepard-replica-tls-only-hba".into(),
+                command: "echo sealed".into(),
+                volumes: vec!["gfs-hba".into()],
+            }),
+        }
+    }
+
+    fn extended_definition(extension: InstanceExtension) -> ComputeDefinition {
+        let mut definition = definition_with_image("gfs-postgres:17");
+        definition.profile.extension = Some(extension);
+        definition
+    }
+
+    fn extended_statefulset(definition: &ComputeDefinition) -> StatefulSet {
+        KubernetesCompute::statefulset_manifest_in("gfs", "gfs-pg-1", definition, None)
+    }
+
+    #[test]
+    fn an_extension_mounts_its_secret_in_the_first_pod_and_seals_after_gfs() {
+        let pod = extended_statefulset(&extended_definition(extension()))
+            .spec
+            .unwrap()
+            .template
+            .spec
+            .unwrap();
+
+        let volume = pod
+            .volumes
+            .iter()
+            .flatten()
+            .find(|volume| volume.name == "guepard-replica-tls")
+            .unwrap();
+        let secret = volume.secret.as_ref().unwrap();
+        assert_eq!(
+            secret.secret_name.as_deref(),
+            Some("guepard-replica-tls-0123")
+        );
+        assert_eq!(secret.optional, Some(true));
+        let modes: Vec<_> = secret
+            .items
+            .iter()
+            .flatten()
+            .map(|item| (item.key.as_str(), item.mode))
+            .collect();
+        assert_eq!(modes, [("tls.crt", Some(0o444)), ("tls.key", Some(0o400))]);
+        let db = &pod.containers[0];
+        let mount = db
+            .volume_mounts
+            .iter()
+            .flatten()
+            .find(|mount| mount.name == "guepard-replica-tls")
+            .unwrap();
+        assert_eq!(mount.mount_path, "/etc/guepard-replica-tls");
+        assert_eq!(mount.read_only, Some(true));
+        assert!(db.env.iter().flatten().any(|variable| {
+            variable.name == "GFS_TLS_CERT_FILE"
+                && variable.value.as_deref() == Some("/etc/guepard-replica-tls/tls.crt")
+        }));
+        let init: Vec<_> = pod
+            .init_containers
+            .iter()
+            .flatten()
+            .map(|container| container.name.as_str())
+            .collect();
+        assert_eq!(init, ["gfs-seal-hba", "guepard-replica-tls-only-hba"]);
+        let step = pod.init_containers.as_ref().unwrap().last().unwrap();
+        assert_eq!(
+            step.command.as_deref().unwrap(),
+            ["sh", "-c", "echo sealed"]
+        );
+        assert_eq!(step.image.as_deref(), Some("gfs-postgres:17"));
+        let step_mounts: Vec<_> = step
+            .volume_mounts
+            .iter()
+            .flatten()
+            .map(|mount| (mount.name.as_str(), mount.mount_path.as_str()))
+            .collect();
+        assert_eq!(step_mounts, [("gfs-hba", "/gfs-hba")]);
+    }
+
+    #[test]
+    fn an_extension_init_step_mounts_scratch_volumes_only() {
+        let mut reaching_data = extension();
+        reaching_data.init_step.as_mut().unwrap().volumes = vec!["data".into()];
+        let definition = extended_definition(reaching_data);
+
+        let refused =
+            refuse_an_unservable_extension(&definition, &extended_statefulset(&definition));
+
+        assert!(refused.is_err());
+    }
+
+    #[test]
+    fn an_extension_cannot_mount_over_a_path_gfs_uses() {
+        let mut over_hba = extension();
+        over_hba.secret.mount_path = "/gfs-hba".into();
+        let definition = extended_definition(over_hba);
+
+        let refused =
+            refuse_an_unservable_extension(&definition, &extended_statefulset(&definition));
+
+        assert!(refused.is_err());
+    }
+
+    #[test]
+    fn a_valid_extension_is_servable() {
+        let definition = extended_definition(extension());
+
+        assert!(
+            refuse_an_unservable_extension(&definition, &extended_statefulset(&definition)).is_ok()
+        );
+    }
+
+    #[test]
+    fn a_chosen_instance_name_is_kept_and_an_invalid_one_refused() {
+        let mut definition = definition_with_image("gfs-postgres:17");
+        definition.profile.instance_name = Some("gfs-pg-chosen".into());
+        assert_eq!(
+            chosen_or_generated_instance_name(&definition).unwrap(),
+            "gfs-pg-chosen"
+        );
+
+        definition.profile.instance_name = Some("Not_A_Label".into());
+        assert!(chosen_or_generated_instance_name(&definition).is_err());
+
+        definition.profile.instance_name = None;
+        assert!(
+            chosen_or_generated_instance_name(&definition)
+                .unwrap()
+                .starts_with("gfs-pg-")
         );
     }
 

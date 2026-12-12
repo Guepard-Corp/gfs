@@ -137,6 +137,9 @@ pub struct ComputeConfig {
     pub labels: std::collections::BTreeMap<String, String>,
 
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extension: Option<crate::ports::instance_extension::InstanceExtension>,
+
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image: Option<String>,
 }
 
@@ -266,6 +269,22 @@ impl GfsConfig {
             .compute
             .get_or_insert_with(ComputeConfig::default)
             .labels = labels;
+        config.save(repo_path)
+    }
+
+    pub fn compute_extension(&self) -> Option<crate::ports::instance_extension::InstanceExtension> {
+        self.compute.as_ref().and_then(|c| c.extension.clone())
+    }
+
+    pub fn record_compute_extension(
+        repo_path: &Path,
+        extension: Option<crate::ports::instance_extension::InstanceExtension>,
+    ) -> Result<(), RepoError> {
+        let mut config = Self::load(repo_path)?;
+        config
+            .compute
+            .get_or_insert_with(ComputeConfig::default)
+            .extension = extension;
         config.save(repo_path)
     }
 
@@ -559,6 +578,7 @@ mod tests {
                 params,
                 resources: None,
                 labels: Default::default(),
+                extension: None,
                 image: None,
             }),
             deleted_branch_retention_days: None,
@@ -862,6 +882,7 @@ mod tests {
                 params,
                 resources: None,
                 labels: Default::default(),
+                extension: None,
                 image: None,
             }),
             deleted_branch_retention_days: None,

@@ -341,6 +341,7 @@ fn checkout_definition(
     // the pod from the provider default would drop the limits exactly the way
     // it used to drop the tuning parameters.
     def.resources = cfg.compute_resources();
+    def.profile.extension = cfg.compute_extension();
     // Same reasoning for the discovery labels. `gfs.role` and `gfs.remote` are
     // known only to whoever created the repository, so unlike the provider and
     // version they cannot be recomputed here -- the repository's record is the
@@ -712,6 +713,7 @@ mod tests {
                     .collect(),
                 resources: None,
                 labels: Default::default(),
+                extension: None,
                 image: None,
             }),
             deleted_branch_retention_days: None,
@@ -751,6 +753,30 @@ mod tests {
             def.labels.get("gfs.remote").map(String::as_str),
             Some("src.example:5432")
         );
+    }
+
+    #[test]
+    fn checkout_definition_carries_the_repositorys_instance_extension() {
+        use gfs_domain::ports::instance_extension::{InstanceExtension, SecretFile, SecretMount};
+        let extension = InstanceExtension {
+            secret: SecretMount {
+                volume_name: "guepard-replica-tls".into(),
+                secret_name: "guepard-replica-tls-0123".into(),
+                mount_path: "/etc/guepard-replica-tls".into(),
+                files: vec![SecretFile {
+                    key: "tls.crt".into(),
+                    mode: 0o444,
+                }],
+                env: Default::default(),
+            },
+            init_step: None,
+        };
+        let mut cfg = cfg_with_params(&[]);
+        cfg.compute.as_mut().unwrap().extension = Some(extension.clone());
+
+        let def = checkout_definition(&StubProvider, &cfg, &creds(None, None));
+
+        assert_eq!(def.profile.extension, Some(extension));
     }
 
     #[test]

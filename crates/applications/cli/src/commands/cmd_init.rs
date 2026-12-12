@@ -132,6 +132,7 @@ pub async fn init(
                 // nothing to size them from. A caller that knows what a database
                 // should get passes a declaration through the port instead.
                 resources: None,
+                ..ProvisionSpec::default()
             },
         )
         .await?;

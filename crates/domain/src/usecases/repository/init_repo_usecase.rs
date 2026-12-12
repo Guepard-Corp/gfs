@@ -119,6 +119,8 @@ pub struct ProvisionSpec {
     /// runtime units. Recorded with the repository so every rebuild re-applies
     /// it instead of re-deriving it.
     pub resources: Option<ComputeResources>,
+    pub instance_name: Option<String>,
+    pub extension: Option<crate::ports::instance_extension::InstanceExtension>,
 }
 
 impl<R: DatabaseProviderRegistry> InitRepositoryUseCase<R> {
@@ -472,6 +474,11 @@ impl<R: DatabaseProviderRegistry> InitRepositoryUseCase<R> {
         gfs_labels.extend(provision.labels);
         definition.labels = gfs_labels;
         definition.resources = provision.resources;
+        if let Some(extension) = &provision.extension {
+            extension.validate(&definition.data_dir)?;
+        }
+        definition.profile.instance_name = provision.instance_name;
+        definition.profile.extension = provision.extension.clone();
 
         // Record the spec with the repository before the container is built.
         // A declaration applied only at first provision is not a guarantee:
@@ -494,6 +501,13 @@ impl<R: DatabaseProviderRegistry> InitRepositoryUseCase<R> {
                 error = %e,
                 "could not record the discovery labels; rebuilds will not re-apply them"
             );
+        }
+        if provision.extension.is_some() {
+            GfsConfig::record_compute_extension(repo_path, provision.extension).map_err(|e| {
+                InitRepoError::Compute(ComputeError::Internal(format!(
+                    "could not record the instance extension: {e}"
+                )))
+            })?;
         }
         if image_override.is_some() {
             GfsConfig::record_compute_image(repo_path, image_override).map_err(|e| {
@@ -788,6 +802,7 @@ mod tests {
         /// assert that the use case threads them through to `provision`.
         provisioned_labels: std::sync::Mutex<Option<std::collections::BTreeMap<String, String>>>,
         provisioned_env: std::sync::Mutex<Vec<crate::ports::compute::EnvVar>>,
+        provisioned_profile: std::sync::Mutex<Option<crate::ports::compute::InstanceProfile>>,
         /// What `get_instance_data_mount_host_path` reports. `None` is the shape
         /// Kubernetes has: no host path is bound at all.
         bound_host_path: Option<PathBuf>,
@@ -810,6 +825,7 @@ mod tests {
         ) -> crate::ports::compute::Result<InstanceId> {
             *self.provisioned_labels.lock().unwrap() = Some(definition.labels.clone());
             *self.provisioned_env.lock().unwrap() = definition.env.clone();
+            *self.provisioned_profile.lock().unwrap() = Some(definition.profile.clone());
             Ok(InstanceId("mock".into()))
         }
         async fn start(
@@ -1814,6 +1830,27 @@ mod tests {
         credentials: DatabaseCredentials,
         image: Option<&str>,
     ) -> Arc<MockCompute> {
+        let (compute, initialized) = provision_in(
+            repo,
+            provider,
+            version,
+            credentials,
+            image,
+            Default::default(),
+        )
+        .await;
+        initialized.expect("init succeeds");
+        compute
+    }
+
+    async fn provision_in(
+        repo: &std::path::Path,
+        provider: &str,
+        version: &str,
+        credentials: DatabaseCredentials,
+        image: Option<&str>,
+        provision: ProvisionSpec,
+    ) -> (Arc<MockCompute>, std::result::Result<(), InitRepoError>) {
         let repository = Arc::new(MockRepository {
             data_dir: Some(repo.join("workspace/data")),
             ..Default::default()
@@ -1824,7 +1861,7 @@ mod tests {
             Some(compute.clone() as Arc<dyn Compute>),
             Arc::new(PasswordlessRegistry),
         );
-        usecase
+        let initialized = usecase
             .run(
                 repo.to_path_buf(),
                 None,
@@ -1834,11 +1871,10 @@ mod tests {
                 credentials,
                 None,
                 image.map(str::to_string),
-                Default::default(),
+                provision,
             )
-            .await
-            .expect("init succeeds");
-        compute
+            .await;
+        (compute, initialized)
     }
 
     fn provisioned_value(compute: &MockCompute, name: &str) -> Option<String> {
@@ -1924,6 +1960,79 @@ mod tests {
         assert_eq!(
             labels.get("gfs.provider_version").map(String::as_str),
             Some("1")
+        );
+    }
+
+    fn tls_extension() -> crate::ports::instance_extension::InstanceExtension {
+        use crate::ports::instance_extension::{InstanceExtension, SecretFile, SecretMount};
+        InstanceExtension {
+            secret: SecretMount {
+                volume_name: "guepard-replica-tls".into(),
+                secret_name: "guepard-replica-tls-0123".into(),
+                mount_path: "/etc/guepard-replica-tls".into(),
+                files: vec![SecretFile {
+                    key: "tls.crt".into(),
+                    mode: 0o444,
+                }],
+                env: Default::default(),
+            },
+            init_step: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn an_extension_and_a_chosen_name_reach_the_first_provision_and_the_extension_is_recorded()
+     {
+        let dir = configured_repository();
+
+        let (compute, initialized) = provision_in(
+            dir.path(),
+            "passwordless",
+            "1",
+            DatabaseCredentials::default(),
+            None,
+            ProvisionSpec {
+                instance_name: Some("gfs-pg-chosen".into()),
+                extension: Some(tls_extension()),
+                ..Default::default()
+            },
+        )
+        .await;
+
+        initialized.unwrap();
+        let profile = compute.provisioned_profile.lock().unwrap().clone().unwrap();
+        assert_eq!(profile.instance_name.as_deref(), Some("gfs-pg-chosen"));
+        assert_eq!(profile.extension, Some(tls_extension()));
+        assert_eq!(
+            GfsConfig::load(dir.path()).unwrap().compute_extension(),
+            Some(tls_extension())
+        );
+    }
+
+    #[tokio::test]
+    async fn an_invalid_extension_provisions_nothing() {
+        let dir = configured_repository();
+        let mut reaching_data = tls_extension();
+        reaching_data.secret.mount_path = "/".into();
+
+        let (compute, initialized) = provision_in(
+            dir.path(),
+            "passwordless",
+            "1",
+            DatabaseCredentials::default(),
+            None,
+            ProvisionSpec {
+                extension: Some(reaching_data),
+                ..Default::default()
+            },
+        )
+        .await;
+
+        assert!(initialized.is_err());
+        assert!(compute.provisioned_profile.lock().unwrap().is_none());
+        assert_eq!(
+            GfsConfig::load(dir.path()).unwrap().compute_extension(),
+            None
         );
     }
 
