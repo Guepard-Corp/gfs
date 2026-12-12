@@ -1384,7 +1384,13 @@ fn pg_preset_sql(ident: &str, preset: RolePreset, owner: Option<&str>) -> String
                 "GRANT SELECT ON ALL TABLES IN SCHEMA public TO {ident};\n"
             ));
             s.push_str(&format!(
-                "ALTER DEFAULT PRIVILEGES {for_role}IN SCHEMA public GRANT SELECT ON TABLES TO {ident};"
+                "GRANT SELECT ON ALL SEQUENCES IN SCHEMA public TO {ident};\n"
+            ));
+            s.push_str(&format!(
+                "ALTER DEFAULT PRIVILEGES {for_role}IN SCHEMA public GRANT SELECT ON TABLES TO {ident};\n"
+            ));
+            s.push_str(&format!(
+                "ALTER DEFAULT PRIVILEGES {for_role}IN SCHEMA public GRANT SELECT ON SEQUENCES TO {ident};"
             ));
         }
         RolePreset::Readwrite => {
@@ -2790,6 +2796,27 @@ mod tests {
         assert!(
             sql.contains(r#"GRANT CREATE ON SCHEMA public TO "gfs_admin""#),
             "admin group carries CREATE; got:\n{sql}"
+        );
+    }
+
+    #[test]
+    fn a_readonly_group_reads_sequence_values_without_drawing_from_them() {
+        let sql = pg_preset_groups_ensure_sql(Some("\"owner\"")).expect("ensure sql");
+        assert!(
+            sql.contains(r#"GRANT SELECT ON ALL SEQUENCES IN SCHEMA public TO "gfs_readonly""#),
+            "pg_dump reads every sequence it dumps; got:\n{sql}"
+        );
+        assert!(
+            sql.contains(
+                r#"ALTER DEFAULT PRIVILEGES FOR ROLE "owner" IN SCHEMA public GRANT SELECT ON SEQUENCES TO "gfs_readonly""#
+            ),
+            "sequences created later are readable too; got:\n{sql}"
+        );
+        assert!(
+            !sql.contains(
+                r#"GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO "gfs_readonly""#
+            ),
+            "USAGE would let a readonly role call nextval; got:\n{sql}"
         );
     }
 
