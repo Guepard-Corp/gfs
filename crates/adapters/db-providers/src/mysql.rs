@@ -575,8 +575,12 @@ impl ContainerProvider for MysqlProvider {
             .get("columns")
             .ok_or_else(|| ProviderError::InvalidParams("missing columns query".into()))?;
 
+        // `set -e`: a query that fails ends the script with the server's error
+        // and a non-zero exit, instead of an empty section that reads as a
+        // database with no tables. The DDL dump stays best effort (`|| true`).
         let command = format!(
-            r#"echo "GFS_SCHEMA_VERSION"
+            r#"set -e
+echo "GFS_SCHEMA_VERSION"
 MYSQL_PWD="{password}" mysql -h {host} -P {port} -u root -N -e "SELECT version();"
 echo "GFS_SCHEMA_SCHEMAS"
 MYSQL_PWD="{password}" mysql -h {host} -P {port} -u root -D {db} -N -e "$(cat <<'SCHEMAS_EOF'

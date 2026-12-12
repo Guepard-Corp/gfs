@@ -1215,17 +1215,21 @@ impl ContainerProvider for PostgresqlProvider {
         // Run schema extraction inside a container (no psql on host required).
         // Output uses delimiters for parsing.
         //
-        // The trailing `pg_dump … || true` is deliberate: it is the LAST command
-        // in this `sh -c` script (no `set -e`), so its exit status becomes the
-        // task's exit status. The metadata queries above are tolerant; `pg_dump`
-        // is the fragile step (client/server version skew, large schemas, partial
+        // `set -e`: a metadata query that fails ends the script with psql's
+        // error and a non-zero exit. Without it the next `echo` ran, the
+        // section came out empty, and extraction reported success with no
+        // tables.
+        //
+        // The trailing `pg_dump … || true` is deliberate: `pg_dump` is the
+        // fragile step (client/server version skew, large schemas, partial
         // permissions). Without `|| true`, a dump failure would propagate a
         // non-zero exit and make `ExtractSchemaUseCase` discard the metadata it
         // already captured — leaving the commit with no stored schema (the exact
         // bug this path fixes). `|| true` degrades a dump failure to an empty DDL
         // while keeping metadata-driven `schema show`/`schema diff` working.
         let command = format!(
-            r#"echo "GFS_SCHEMA_VERSION"
+            r#"set -e
+echo "GFS_SCHEMA_VERSION"
 {pin} {password_file} psql -h {host} -p {port} -U {user} -d {db} -t -A -c "SELECT version();"
 echo "GFS_SCHEMA_SCHEMAS"
 {pin} {password_file} psql -h {host} -p {port} -U {user} -d {db} -t -A -c "$(cat <<'SCHEMAS_EOF'
