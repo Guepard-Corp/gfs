@@ -703,6 +703,7 @@ async fn a_table_created_by_a_managed_admin_stays_readable_by_the_owner_and_the_
         return;
     }
 
+    let password = fresh_password();
     let pg = Postgres::start();
     pg.psql("CREATE ROLE owner LOGIN; GRANT USAGE, CREATE ON SCHEMA public TO owner;");
 
@@ -719,7 +720,7 @@ async fn a_table_created_by_a_managed_admin_stays_readable_by_the_owner_and_the_
         repo,
         &RoleSpec {
             username: "analyst".into(),
-            password: "analyst_pw_1234".into(),
+            password: password.clone(),
             preset: Some(RolePreset::Admin),
             default_privileges_owner: Some("owner".into()),
         },
@@ -729,7 +730,7 @@ async fn a_table_created_by_a_managed_admin_stays_readable_by_the_owner_and_the_
     assert!(as_user_ok(
         pg.name(),
         "analyst",
-        "analyst_pw_1234",
+        &password,
         "CREATE TABLE public.before_sharing(id serial)"
     ));
 
@@ -743,7 +744,7 @@ async fn a_table_created_by_a_managed_admin_stays_readable_by_the_owner_and_the_
     assert!(as_user_ok(
         pg.name(),
         "analyst",
-        "analyst_pw_1234",
+        &password,
         "CREATE TABLE public.people(id serial, email text)"
     ));
 
@@ -778,4 +779,12 @@ async fn a_table_created_by_a_managed_admin_stays_readable_by_the_owner_and_the_
         "analyst",
         "sharing reads never changes ownership"
     );
+}
+
+fn fresh_password() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    let random = std::collections::hash_map::RandomState::new()
+        .build_hasher()
+        .finish();
+    format!("pw_{random:016x}")
 }
