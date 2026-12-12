@@ -840,12 +840,38 @@ impl DatabaseProvider for PostgresqlProvider {
                     COALESCE(s.n_live_tup, 0)::bigint as live_rows_estimate,
                     COALESCE(s.n_dead_tup, 0)::bigint as dead_rows_estimate,
                     obj_description(c.oid, 'pg_class') as comment,
-                    '[]'::json as primary_keys,
-                    '[]'::json as relationships
+                    COALESCE((
+                        SELECT json_agg(json_build_object(
+                            'table_id', c.oid::bigint, 'name', a.attname,
+                            'schema', n.nspname, 'table_name', c.relname
+                        ) ORDER BY k.ord)
+                        FROM pg_constraint con
+                        CROSS JOIN LATERAL unnest(con.conkey) WITH ORDINALITY AS k(attnum, ord)
+                        JOIN pg_attribute a ON a.attrelid = con.conrelid AND a.attnum = k.attnum
+                        WHERE con.conrelid = c.oid AND con.contype = 'p'
+                    ), '[]'::json) as primary_keys,
+                    COALESCE((
+                        SELECT json_agg(json_build_object(
+                            'id', con.oid::bigint, 'constraint_name', con.conname,
+                            'source_schema', sn.nspname, 'source_table_name', sc.relname,
+                            'source_column_name', sa.attname,
+                            'target_table_schema', tn.nspname, 'target_table_name', tc.relname,
+                            'target_column_name', ta.attname
+                        ) ORDER BY con.conname, k.ord)
+                        FROM pg_constraint con
+                        JOIN pg_class sc ON sc.oid = con.conrelid
+                        JOIN pg_namespace sn ON sn.oid = sc.relnamespace
+                        CROSS JOIN LATERAL unnest(con.conkey, con.confkey) WITH ORDINALITY AS k(src, tgt, ord)
+                        JOIN pg_attribute sa ON sa.attrelid = con.conrelid AND sa.attnum = k.src
+                        JOIN pg_class tc ON tc.oid = con.confrelid
+                        JOIN pg_namespace tn ON tn.oid = tc.relnamespace
+                        JOIN pg_attribute ta ON ta.attrelid = con.confrelid AND ta.attnum = k.tgt
+                        WHERE (con.conrelid = c.oid OR con.confrelid = c.oid) AND con.contype = 'f'
+                    ), '[]'::json) as relationships
                 FROM pg_class c
                 JOIN pg_namespace n ON n.oid = c.relnamespace
                 LEFT JOIN pg_stat_user_tables s ON s.relid = c.oid
-                WHERE c.relkind = 'r'
+                WHERE c.relkind IN ('r', 'p')
                     AND n.nspname NOT IN ('pg_catalog', 'information_schema')
                 ORDER BY n.nspname, c.relname
             ) t;"
@@ -870,12 +896,34 @@ impl DatabaseProvider for PostgresqlProvider {
                     ordinal_position,
                     udt_name as data_type,
                     udt_name as format,
+                    (
+                        SELECT format_type(a.atttypid, a.atttypmod)
+                        FROM pg_attribute a
+                        JOIN pg_class c ON c.oid = a.attrelid
+                        JOIN pg_namespace n ON n.oid = c.relnamespace
+                        WHERE n.nspname = cols.table_schema
+                            AND c.relname = cols.table_name
+                            AND a.attname = cols.column_name
+                    ) as full_type,
                     COALESCE(is_identity = 'YES', false) as is_identity,
                     identity_generation as identity_generation,
                     COALESCE(is_generated = 'ALWAYS', false) as is_generated,
                     COALESCE(is_nullable = 'YES', false) as is_nullable,
                     COALESCE(is_updatable = 'YES', false) as is_updatable,
-                    false as is_unique,
+                    EXISTS (
+                        SELECT 1
+                        FROM pg_index i
+                        JOIN pg_class ic ON ic.oid = i.indrelid
+                        JOIN pg_namespace ins ON ins.oid = ic.relnamespace
+                        JOIN pg_attribute ia ON ia.attrelid = i.indrelid AND ia.attnum = i.indkey[0]
+                        WHERE ins.nspname = cols.table_schema
+                            AND ic.relname = cols.table_name
+                            AND ia.attname = cols.column_name
+                            AND i.indisunique
+                            AND i.indnkeyatts = 1
+                            AND i.indpred IS NULL
+                            AND i.indexprs IS NULL
+                    ) as is_unique,
                     NULL as \"check\",
                     CASE
                         WHEN column_default IS NULL THEN NULL
@@ -886,6 +934,69 @@ impl DatabaseProvider for PostgresqlProvider {
                 FROM information_schema.columns cols
                 WHERE table_schema NOT IN ('pg_catalog', 'information_schema')
                 ORDER BY table_schema, table_name, ordinal_position
+            ) t;"
+                .to_string(),
+        );
+
+        // Indexes query - returns JSON array of indexes, primary keys and
+        // UNIQUE constraints included (they are backed by one).
+        queries.insert(
+            "indexes".to_string(),
+            "SELECT COALESCE(json_agg(row_to_json(t) ORDER BY t.schema, t.name), '[]'::json)::text FROM (
+                SELECT
+                    i.indexrelid::bigint as id,
+                    i.indrelid::bigint as table_id,
+                    n.nspname as schema,
+                    ic.relname as name,
+                    i.indisunique as is_unique,
+                    i.indisprimary as is_primary,
+                    pg_get_indexdef(i.indexrelid) as index_definition,
+                    am.amname as access_method,
+                    (SELECT json_agg(pg_get_indexdef(i.indexrelid, k.ord::int, true) ORDER BY k.ord)
+                        FROM generate_series(1, i.indnkeyatts) AS k(ord)) as columns,
+                    obj_description(i.indexrelid, 'pg_class') as comment
+                FROM pg_index i
+                JOIN pg_class ic ON ic.oid = i.indexrelid
+                JOIN pg_namespace n ON n.oid = ic.relnamespace
+                JOIN pg_am am ON am.oid = ic.relam
+                WHERE n.nspname NOT IN ('pg_catalog', 'information_schema')
+                    AND n.nspname NOT LIKE 'pg_toast%'
+            ) t;"
+                .to_string(),
+        );
+
+        // Views query - returns JSON array of views. Their columns already come
+        // from the columns query; this names the relations they belong to.
+        queries.insert(
+            "views".to_string(),
+            "SELECT COALESCE(json_agg(row_to_json(t) ORDER BY t.schema, t.name), '[]'::json)::text FROM (
+                SELECT
+                    c.oid::bigint as id,
+                    n.nspname as schema,
+                    c.relname as name,
+                    pg_relation_is_updatable(c.oid, false) <> 0 as is_updatable,
+                    obj_description(c.oid, 'pg_class') as comment
+                FROM pg_class c
+                JOIN pg_namespace n ON n.oid = c.relnamespace
+                WHERE c.relkind = 'v'
+                    AND n.nspname NOT IN ('pg_catalog', 'information_schema')
+            ) t;"
+                .to_string(),
+        );
+
+        queries.insert(
+            "materialized_views".to_string(),
+            "SELECT COALESCE(json_agg(row_to_json(t) ORDER BY t.schema, t.name), '[]'::json)::text FROM (
+                SELECT
+                    c.oid::bigint as id,
+                    n.nspname as schema,
+                    c.relname as name,
+                    c.relispopulated as is_populated,
+                    obj_description(c.oid, 'pg_class') as comment
+                FROM pg_class c
+                JOIN pg_namespace n ON n.oid = c.relnamespace
+                WHERE c.relkind = 'm'
+                    AND n.nspname NOT IN ('pg_catalog', 'information_schema')
             ) t;"
                 .to_string(),
         );
@@ -1211,6 +1322,15 @@ impl ContainerProvider for PostgresqlProvider {
         let columns_q = queries
             .get("columns")
             .ok_or_else(|| ProviderError::InvalidParams("missing columns query".into()))?;
+        let indexes_q = queries
+            .get("indexes")
+            .ok_or_else(|| ProviderError::InvalidParams("missing indexes query".into()))?;
+        let views_q = queries
+            .get("views")
+            .ok_or_else(|| ProviderError::InvalidParams("missing views query".into()))?;
+        let materialized_views_q = queries.get("materialized_views").ok_or_else(|| {
+            ProviderError::InvalidParams("missing materialized views query".into())
+        })?;
 
         // Run schema extraction inside a container (no psql on host required).
         // Output uses delimiters for parsing.
@@ -1242,6 +1362,21 @@ echo "GFS_SCHEMA_COLUMNS"
 {columns_query}
 COLUMNS_EOF
 )"
+echo "GFS_SCHEMA_INDEXES"
+{pin} {password_file} psql -h {host} -p {port} -U {user} -d {db} -t -A -c "$(cat <<'INDEXES_EOF'
+{indexes_query}
+INDEXES_EOF
+)"
+echo "GFS_SCHEMA_VIEWS"
+{pin} {password_file} psql -h {host} -p {port} -U {user} -d {db} -t -A -c "$(cat <<'VIEWS_EOF'
+{views_query}
+VIEWS_EOF
+)"
+echo "GFS_SCHEMA_MATERIALIZED_VIEWS"
+{pin} {password_file} psql -h {host} -p {port} -U {user} -d {db} -t -A -c "$(cat <<'MATERIALIZED_VIEWS_EOF'
+{materialized_views_query}
+MATERIALIZED_VIEWS_EOF
+)"
 echo "GFS_SCHEMA_DDL"
 {password_file} pg_dump -h {host} -p {port} -U {user} -d {db} --schema-only --no-owner --no-privileges || true"#,
             pin = MANAGEMENT_SEARCH_PATH_PIN,
@@ -1253,6 +1388,9 @@ echo "GFS_SCHEMA_DDL"
             schemas_query = schemas_q,
             tables_query = tables_q,
             columns_query = columns_q,
+            indexes_query = indexes_q,
+            views_query = views_q,
+            materialized_views_query = materialized_views_q,
         );
 
         Ok(Some(SchemaExtractionSpec {
