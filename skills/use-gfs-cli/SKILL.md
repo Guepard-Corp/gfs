@@ -12,6 +12,7 @@ GFS brings Git-like version control to your databases. Commit database states, c
 - PostgreSQL (versions 13-18)
 - MySQL (versions 8.0-8.1)
 - SQLite (version 3) — file-based; needs no container runtime
+- DuckDB server (`duckdb-server`, version 2.0) — DuckDB served over Quack in a container; needs the `gfs-duckdb-server:2.0` image (`docker build -t gfs-duckdb-server:2.0 crates/extensions/duckdb-server`)
 
 ## Installation
 

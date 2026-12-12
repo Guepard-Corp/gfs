@@ -10,6 +10,8 @@
 //! with no container to provision.
 
 pub mod clickhouse;
+mod duckdb_schema;
+pub mod duckdb_server;
 pub mod elasticsearch;
 pub mod mongodb;
 pub mod mysql;
@@ -30,6 +32,7 @@ pub fn register_all(registry: &impl DatabaseProviderRegistry) -> Result<()> {
     mongodb::register(registry)?;
     elasticsearch::register(registry)?;
     sqlite::register(registry)?;
+    duckdb_server::register(registry)?;
     Ok(())
 }
 
