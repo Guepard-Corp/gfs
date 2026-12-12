@@ -515,6 +515,7 @@ impl ContainerProvider for MysqlProvider {
                     file = input_filename,
                 ),
                 input_filename: input_filename.to_string(),
+                atomic: false,
             }),
             other => Err(ProviderError::UnsupportedFormat(other.to_string())),
         }
