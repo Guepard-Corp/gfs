@@ -2250,6 +2250,12 @@ mod tests {
                     .unwrap()]),
             ),
             (
+                "share_reads_command",
+                built([provider
+                    .share_reads_command(PIN_TEST_ROLE, &[PIN_TEST_OWNER.to_string()])
+                    .unwrap()]),
+            ),
+            (
                 "grant_command",
                 built([
                     provider
