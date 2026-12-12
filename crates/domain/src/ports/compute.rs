@@ -925,6 +925,8 @@ mod tests {
         InstanceId("local".into())
     }
 
+    // `LocalShell` runs the script through /bin/sh, as the Linux instance does.
+    #[cfg(unix)]
     #[tokio::test]
     async fn put_file_writes_the_file_in_a_new_directory_while_stdin_stays_open() {
         let root = tempfile::tempdir().unwrap();
@@ -943,6 +945,8 @@ mod tests {
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
     }
 
+    // `LocalShell` runs the script through /bin/sh, as the Linux instance does.
+    #[cfg(unix)]
     #[tokio::test]
     async fn put_file_replaces_an_existing_file_and_writes_an_empty_one() {
         let root = tempfile::tempdir().unwrap();
@@ -964,6 +968,8 @@ mod tests {
         assert_eq!(std::fs::read(root.path().join("empty")).unwrap(), b"");
     }
 
+    // `LocalShell` runs the script through /bin/sh, as the Linux instance does.
+    #[cfg(unix)]
     #[tokio::test]
     async fn put_file_reports_the_command_that_failed_in_the_instance() {
         let failed = LocalShell

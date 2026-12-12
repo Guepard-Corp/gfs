@@ -45,6 +45,7 @@ use gfs_domain::ports::storage::{
     CloneOptions, MountStatus, Quota, Result, Snapshot, SnapshotId, SnapshotOptions, StorageError,
     StoragePort, VolumeId, VolumeStatus,
 };
+#[cfg(not(target_os = "windows"))]
 use gfs_domain::utils::system_bin;
 use tokio::process::Command;
 use tracing::instrument;
