@@ -1236,37 +1236,51 @@ impl LocalEngine for SqliteProvider {
             if cols.is_empty() {
                 continue;
             }
-            let quoted: Vec<String> = cols.iter().map(|c| value_literal(&ident(c))).collect();
-            // The whole `INSERT INTO "t" VALUES(` prefix is one SQL string
-            // literal; embedding the quoted identifier on its own would end the
-            // literal early and produce a syntax error.
             // Columns are named rather than positional: a table with generated
             // columns has fewer insertable columns than declared ones, and a
             // virtual table has hidden ones, so positional values would
             // misalign.
             let column_list = cols.iter().map(|c| ident(c)).collect::<Vec<_>>().join(",");
+            // The whole `INSERT INTO "t" VALUES(` prefix is one SQL string
+            // literal; embedding the quoted identifier on its own would end the
+            // literal early and produce a syntax error.
             let prefix = sql_string_literal(&format!(
                 "INSERT INTO {}({}) VALUES(",
                 ident(&table),
                 column_list
             ));
-            let sql = format!(
-                "SELECT {} || {} || ');' FROM {}",
-                prefix,
-                quoted.join(" || ',' || "),
-                ident(&table)
-            );
+            // Bound expression depth even at SQLite's maximum table width,
+            // while keeping narrow rows in a single result column.
+            const COLUMNS_PER_CHUNK: usize = 16;
+            let mut sql = format!("SELECT {prefix} || ");
+            for (i, col) in cols.iter().enumerate() {
+                if i > 0 {
+                    sql.push_str(if i % COLUMNS_PER_CHUNK == 0 {
+                        ","
+                    } else {
+                        " || ',' || "
+                    });
+                }
+                sql.push_str(&value_literal(&ident(col)));
+            }
+            sql.push_str(&format!(" || ');' FROM {}", ident(&table)));
             let mut stmt = conn
                 .prepare(&sql)
                 .map_err(|e| ProviderError::InvalidParams(format!("dump of '{table}': {e}")))?;
             let rows = stmt
-                .query_map([], |r| r.get::<_, String>(0))
+                .query_map([], |r| {
+                    for i in 0..cols.len().div_ceil(COLUMNS_PER_CHUNK) {
+                        if i > 0 {
+                            out.push(',');
+                        }
+                        out.push_str(r.get_ref(i)?.as_str()?);
+                    }
+                    out.push('\n');
+                    Ok(())
+                })
                 .map_err(|e| ProviderError::InvalidParams(format!("dump of '{table}': {e}")))?;
             for row in rows {
-                out.push_str(&row.map_err(|e| {
-                    ProviderError::InvalidParams(format!("dump of '{table}': {e}"))
-                })?);
-                out.push('\n');
+                row.map_err(|e| ProviderError::InvalidParams(format!("dump of '{table}': {e}")))?;
             }
         }
         // AUTOINCREMENT counters, before the trailing DDL and after the rows
@@ -3000,6 +3014,73 @@ mod tests {
         let out = SqliteProvider::new().extract_schema(&params).unwrap();
         assert!(out.contains("picked"), "{out}");
         assert!(!out.contains("ignored"), "{out}");
+    }
+
+    #[test]
+    fn wide_tables_survive_a_dump() {
+        let src = tempfile::tempdir().unwrap();
+        let conn = rusqlite::Connection::open(src.path().join(DB_FILENAME)).unwrap();
+        let max_columns: usize = conn
+            .query_row(
+                "SELECT substr(compile_options, 12) FROM pragma_compile_options \
+                 WHERE compile_options LIKE 'MAX_COLUMN=%'",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .unwrap()
+            .parse()
+            .unwrap();
+        for width in [101, max_columns] {
+            let columns = (0..width)
+                .map(|i| {
+                    let value = match i % 6 {
+                        0 => format!("'value {i}''quoted'"),
+                        1 => "NULL".to_string(),
+                        2 => format!("-{i}"),
+                        3 => format!("{i}.25"),
+                        4 => format!("X'{i:08x}'"),
+                        _ => "CAST(X'610062' AS TEXT)".to_string(),
+                    };
+                    format!("{value} AS {}", ident(&format!("c{i}'\"")))
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            conn.execute_batch(&format!(
+                "CREATE TABLE wide{width} AS SELECT {columns};
+                 CREATE TABLE empty{width} AS SELECT * FROM wide{width} WHERE 0;"
+            ))
+            .unwrap();
+        }
+
+        let dump = src.path().join("d.sql");
+        let p = SqliteProvider::new();
+        p.export(&params_for_dir(src.path()), "sql", &dump)
+            .expect("a valid wide table must export");
+        let dst = tempfile::tempdir().unwrap();
+        p.import(&params_for_dir(dst.path()), "sql", &dump)
+            .expect("a wide dump must replay");
+
+        let back = rusqlite::Connection::open(dst.path().join(DB_FILENAME)).unwrap();
+        for width in [101, max_columns] {
+            for table in [format!("wide{width}"), format!("empty{width}")] {
+                let sql = format!("SELECT * FROM {table}");
+                let mut before = conn.prepare(&sql).unwrap();
+                let mut after = back.prepare(&sql).unwrap();
+                let mut before = before.query([]).unwrap();
+                let mut after = after.query([]).unwrap();
+                while let Some(row) = before.next().unwrap() {
+                    let restored = after.next().unwrap().expect("the stored row must survive");
+                    for i in 0..width {
+                        assert_eq!(
+                            row.get::<_, rusqlite::types::Value>(i).unwrap(),
+                            restored.get::<_, rusqlite::types::Value>(i).unwrap(),
+                            "{table} column {i}"
+                        );
+                    }
+                }
+                assert!(after.next().unwrap().is_none());
+            }
+        }
     }
 
     /// The only assertion that means anything for export: replay the dump into
