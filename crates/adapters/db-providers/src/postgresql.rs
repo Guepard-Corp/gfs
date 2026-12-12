@@ -691,6 +691,42 @@ impl DatabaseProvider for PostgresqlProvider {
         ))
     }
 
+    fn share_reads_command(
+        &self,
+        username: &str,
+        readers: &[String],
+    ) -> std::result::Result<String, ProviderError> {
+        pg_quote_ident(username)?;
+        let mut reader_literals = Vec::with_capacity(readers.len());
+        for reader in readers {
+            pg_quote_ident(reader)?;
+            reader_literals.push(format!("'{}'", sql_lit(reader)));
+        }
+        if reader_literals.is_empty() {
+            return Err(ProviderError::InvalidParams(
+                "share_reads needs at least one reader".into(),
+            ));
+        }
+        let user = sql_lit(username);
+        let readers = reader_literals.join(", ");
+        self.management_sql_command(&format!(
+            "DO $share_reads$\n\
+             DECLARE readers text; owned regclass;\n\
+             BEGIN\n\
+             SELECT string_agg(pg_catalog.quote_ident(rolname), ', ' ORDER BY rolname) INTO readers \
+             FROM pg_catalog.pg_roles WHERE rolname IN ({readers}) AND rolname <> '{user}';\n\
+             IF readers IS NULL OR NOT EXISTS (SELECT FROM pg_catalog.pg_roles WHERE rolname = '{user}') THEN RETURN; END IF;\n\
+             EXECUTE pg_catalog.format('ALTER DEFAULT PRIVILEGES FOR ROLE %I GRANT SELECT ON TABLES TO %s', '{user}', readers);\n\
+             EXECUTE pg_catalog.format('ALTER DEFAULT PRIVILEGES FOR ROLE %I GRANT SELECT ON SEQUENCES TO %s', '{user}', readers);\n\
+             FOR owned IN SELECT c.oid::regclass FROM pg_catalog.pg_class c \
+             JOIN pg_catalog.pg_roles r ON r.oid = c.relowner \
+             WHERE r.rolname = '{user}' AND c.relkind IN ('r', 'p', 'v', 'm', 'f', 'S') LOOP\n\
+             EXECUTE pg_catalog.format('GRANT SELECT ON %s TO %s', owned, readers);\n\
+             END LOOP;\n\
+             END $share_reads$;"
+        ))
+    }
+
     fn bootstrap_deploy_env_command(
         &self,
         spec: &DeployEnvSpec,
@@ -4212,6 +4248,38 @@ mod tests {
             cascade.contains(r#"FROM "app_rw" CASCADE;"#),
             "got: {cascade}"
         );
+    }
+
+    #[test]
+    fn share_reads_command_grants_select_on_owned_and_future_objects_to_existing_readers() {
+        let provider = PostgresqlProvider::new();
+        let cmd = provider
+            .share_reads_command("analyst", &["owner".into(), "gfs_readonly".into()])
+            .unwrap();
+        assert!(
+            cmd.contains("rolname IN ('owner', 'gfs_readonly')"),
+            "got: {cmd}"
+        );
+        assert!(cmd.contains("FOR ROLE %I GRANT SELECT ON TABLES TO %s', 'analyst'"));
+        assert!(cmd.contains("FOR ROLE %I GRANT SELECT ON SEQUENCES TO %s', 'analyst'"));
+        assert!(cmd.contains("GRANT SELECT ON %s TO %s"));
+        assert!(!cmd.contains("INSERT") && !cmd.contains("USAGE") && !cmd.contains("OWNER TO"));
+    }
+
+    #[test]
+    fn share_reads_command_rejects_a_bad_identifier_or_no_reader() {
+        let provider = PostgresqlProvider::new();
+        assert!(
+            provider
+                .share_reads_command("a'; DROP ROLE x; --", &["owner".into()])
+                .is_err()
+        );
+        assert!(
+            provider
+                .share_reads_command("analyst", &["owner'); DROP ROLE x; --".into()])
+                .is_err()
+        );
+        assert!(provider.share_reads_command("analyst", &[]).is_err());
     }
 
     #[test]

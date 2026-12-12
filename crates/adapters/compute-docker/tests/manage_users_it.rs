@@ -695,3 +695,87 @@ async fn a_password_sent_as_a_verifier_still_logs_in() {
         "the old password must stop working after rotation"
     );
 }
+
+#[tokio::test]
+async fn a_table_created_by_a_managed_admin_stays_readable_by_the_owner_and_the_readonly_group() {
+    if !docker_ok() {
+        eprintln!("skip: set GFS_DOCKER_IT=1 and ensure docker is running");
+        return;
+    }
+
+    let pg = Postgres::start();
+    pg.psql("CREATE ROLE owner LOGIN; GRANT USAGE, CREATE ON SCHEMA public TO owner;");
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = tmp.path();
+    write_repo(repo, pg.name());
+
+    let compute = Arc::new(DockerCompute::new().expect("docker compute"));
+    let registry = Arc::new(InMemoryDatabaseProviderRegistry::new());
+    containers::register_all(&*registry).expect("register providers");
+    let uc = ManageUsersUseCase::new(compute, registry);
+
+    uc.create_role(
+        repo,
+        &RoleSpec {
+            username: "analyst".into(),
+            password: "analyst_pw_1234".into(),
+            preset: Some(RolePreset::Admin),
+            default_privileges_owner: Some("owner".into()),
+        },
+    )
+    .await
+    .expect("create admin user");
+    assert!(as_user_ok(
+        pg.name(),
+        "analyst",
+        "analyst_pw_1234",
+        "CREATE TABLE public.before_sharing(id serial)"
+    ));
+
+    let readers = ["owner".to_string(), "gfs_readonly".to_string()];
+    uc.share_reads(repo, "analyst", &readers)
+        .await
+        .expect("share reads");
+    uc.share_reads(repo, "analyst", &readers)
+        .await
+        .expect("share reads is idempotent");
+    assert!(as_user_ok(
+        pg.name(),
+        "analyst",
+        "analyst_pw_1234",
+        "CREATE TABLE public.people(id serial, email text)"
+    ));
+
+    for table in ["public.before_sharing", "public.people"] {
+        for reader in readers.iter() {
+            assert_eq!(
+                pg.psql(&format!(
+                    "SELECT has_table_privilege('{reader}','{table}','SELECT')"
+                )),
+                "t",
+                "{reader} must read {table}"
+            );
+        }
+        assert_eq!(
+            pg.psql(&format!(
+                "SELECT has_table_privilege('owner','{table}','INSERT')"
+            )),
+            "f",
+            "sharing reads never grants a write"
+        );
+    }
+    assert_eq!(
+        pg.psql("SELECT has_sequence_privilege('owner','public.people_id_seq','SELECT')"),
+        "t"
+    );
+    assert_eq!(
+        pg.psql("SELECT has_sequence_privilege('owner','public.people_id_seq','USAGE')"),
+        "f"
+    );
+    assert_eq!(
+        pg.psql("SELECT tableowner FROM pg_tables WHERE tablename = 'people'"),
+        "analyst",
+        "sharing reads never changes ownership"
+    );
+}
