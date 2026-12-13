@@ -106,7 +106,7 @@ impl ElasticsearchProvider {
                 }),
                 readiness_command: Some(READINESS_PROBE.to_string()),
                 host_user_group: Some(ROOT_GROUP),
-                volume_bytes: None,
+                ..InstanceProfile::default()
             },
         }
     }

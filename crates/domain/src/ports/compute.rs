@@ -420,6 +420,10 @@ pub struct InstanceProfile {
     /// (Kubernetes: the PVC request). `None` is the runtime's default.
     #[serde(default)]
     pub volume_bytes: Option<u64>,
+    #[serde(default)]
+    pub instance_name: Option<String>,
+    #[serde(default)]
+    pub extension: Option<super::instance_extension::InstanceExtension>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -307,6 +307,20 @@ impl<R: DatabaseProviderRegistry> ManageUsersUseCase<R> {
         expect_success(self.run(&container, &command).await?)
     }
 
+    pub async fn share_reads(
+        &self,
+        path: &Path,
+        username: &str,
+        readers: &[String],
+    ) -> Result<(), ManageUsersError> {
+        reject_reserved_role(username)?;
+        let (provider, container) = self.resolve(path)?;
+        let command = provider
+            .share_reads_command(username, readers)
+            .map_err(map_provider_err)?;
+        expect_success(self.run(&container, &command).await?)
+    }
+
     /// Bootstrap a database's deploy environment: create the `NOLOGIN`
     /// group + the least-privileged `owner` login + grants + role-scoped default
     /// privileges, in one transaction, as the management superuser via the exec
@@ -856,6 +870,15 @@ mod tests {
             Ok(format!("MOCK-PRESET:{username}"))
         }
 
+        fn share_reads_command(
+            &self,
+            username: &str,
+            readers: &[String],
+        ) -> std::result::Result<String, ProviderError> {
+            self.guard()?;
+            Ok(format!("MOCK-SHARE-READS:{username}:{}", readers.join(",")))
+        }
+
         fn bootstrap_deploy_env_command(
             &self,
             spec: &DeployEnvSpec,
@@ -994,6 +1017,31 @@ mod tests {
             Some("MOCK-SECRET:pw".into()),
             "the password travels on stdin, never in the command"
         );
+    }
+
+    #[tokio::test]
+    async fn share_reads_execs_the_provider_command_for_the_readers() {
+        let (_temp, repo) = repo_with_config("pg-c1");
+        let (uc, compute) = use_case(MockCompute::default(), true);
+        uc.share_reads(&repo, "alice", &["owner".into(), "gfs_readonly".into()])
+            .await
+            .expect("ok");
+        assert_eq!(
+            compute.last_command.lock().unwrap().clone(),
+            Some("MOCK-SHARE-READS:alice:owner,gfs_readonly".into())
+        );
+    }
+
+    #[tokio::test]
+    async fn share_reads_refuses_a_reserved_role() {
+        let (_temp, repo) = repo_with_config("pg-c1");
+        let (uc, compute) = use_case(MockCompute::default(), true);
+        let err = uc
+            .share_reads(&repo, "gfs_super", &["owner".into()])
+            .await
+            .expect_err("a reserved role is never touched");
+        assert!(matches!(err, ManageUsersError::InvalidInput(_)));
+        assert_eq!(compute.last_command.lock().unwrap().clone(), None);
     }
 
     fn deploy_env_spec(owner_password: &str) -> DeployEnvSpec {
