@@ -2098,14 +2098,26 @@ impl KubernetesCompute {
         id: &InstanceId,
         extra_pvcs: &[String],
     ) -> Result<()> {
+        self.teardown_instance_for_restore(id, extra_pvcs).await?;
+        let _ = self
+            .api_services()
+            .delete(&Self::svc_name(&id.0), &DeleteParams::default())
+            .await;
+        Ok(())
+    }
+
+    /// Keeps the Service so the cluster cannot hand its NodePort to another
+    /// Service before the restore pins it again (`provided port is already
+    /// allocated`, and no StatefulSet left).
+    pub async fn teardown_instance_for_restore(
+        &self,
+        id: &InstanceId,
+        extra_pvcs: &[String],
+    ) -> Result<()> {
         let stss = self.api_statefulsets();
-        let svcs = self.api_services();
         let pvcs = self.api_pvcs();
 
         let _ = stss.delete(&id.0, &DeleteParams::default()).await;
-        let _ = svcs
-            .delete(&Self::svc_name(&id.0), &DeleteParams::default())
-            .await;
 
         for name in Self::pvc_names(id, extra_pvcs) {
             let _ = pvcs.delete(name.as_str(), &DeleteParams::default()).await;
