@@ -52,6 +52,11 @@ jobs:
           path: target
           key: ${{ runner.os }}-cargo-build-target-${{ hashFiles('**/Cargo.lock') }}
 
+      - name: Fetch crates outside flatshift
+        env:
+          FLATSHIFT_DISABLE: "1"
+        run: cargo fetch --locked
+
       - name: Build
         run: cargo build --locked --verbose --release
 
@@ -63,3 +68,7 @@ jobs:
 
       - name: Check formatting
         run: cargo fmt -- --check
+
+      - name: flatshift explain
+        if: always() && runner.os == 'Linux'
+        run: flatshift explain clippy; flatshift explain fmt; true
