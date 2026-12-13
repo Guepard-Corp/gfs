@@ -2098,14 +2098,26 @@ impl KubernetesCompute {
         id: &InstanceId,
         extra_pvcs: &[String],
     ) -> Result<()> {
+        self.teardown_instance_for_restore(id, extra_pvcs).await?;
+        let _ = self
+            .api_services()
+            .delete(&Self::svc_name(&id.0), &DeleteParams::default())
+            .await;
+        Ok(())
+    }
+
+    /// Keeps the Service so the cluster cannot hand its NodePort to another
+    /// Service before the restore pins it again (`provided port is already
+    /// allocated`, and no StatefulSet left).
+    pub async fn teardown_instance_for_restore(
+        &self,
+        id: &InstanceId,
+        extra_pvcs: &[String],
+    ) -> Result<()> {
         let stss = self.api_statefulsets();
-        let svcs = self.api_services();
         let pvcs = self.api_pvcs();
 
         let _ = stss.delete(&id.0, &DeleteParams::default()).await;
-        let _ = svcs
-            .delete(&Self::svc_name(&id.0), &DeleteParams::default())
-            .await;
 
         for name in Self::pvc_names(id, extra_pvcs) {
             let _ = pvcs.delete(name.as_str(), &DeleteParams::default()).await;
@@ -2119,7 +2131,7 @@ impl KubernetesCompute {
     /// commit would otherwise leak) AND retire the per-instance credentials
     /// Secret. Consumers that DESTROY a database call this (the CLI via
     /// `remove_instance`, and the node daemon directly); consumers that RESTORE
-    /// from a snapshot MUST use `teardown_instance_keep_snapshots` instead, which
+    /// from a snapshot MUST use `teardown_instance_for_restore` instead, which
     /// deliberately preserves the Secret (the durable deploy-time password).
     pub async fn remove_instance_with_pvcs(
         &self,
@@ -2562,7 +2574,7 @@ impl Compute for KubernetesCompute {
     async fn remove_instance(&self, id: &InstanceId) -> Result<()> {
         // Full destroy: `remove_instance_with_pvcs` reclaims the per-commit
         // VolumeSnapshots AND retires the credentials Secret. (The checkout /
-        // clone-seed restore path instead uses `teardown_instance_keep_snapshots`,
+        // clone-seed restore path instead uses `teardown_instance_for_restore`,
         // which deliberately preserves the Secret — the durable deploy-time
         // password that must survive StatefulSet recreation.)
         self.remove_instance_with_pvcs(id, &[]).await
