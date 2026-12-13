@@ -134,6 +134,7 @@ pub async fn init(
                 // should get passes a declaration through the port instead.
                 resources: None,
                 params,
+                ..ProvisionSpec::default()
             },
         )
         .await?;

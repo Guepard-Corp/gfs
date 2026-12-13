@@ -416,6 +416,10 @@ pub struct InstanceProfile {
     pub readiness_command: Option<String>,
     #[serde(default)]
     pub host_user_group: Option<i64>,
+    #[serde(default)]
+    pub instance_name: Option<String>,
+    #[serde(default)]
+    pub extension: Option<super::instance_extension::InstanceExtension>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

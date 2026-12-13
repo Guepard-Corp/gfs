@@ -500,16 +500,17 @@ impl DatabaseProvider for PostgresqlProvider {
     ) -> std::result::Result<std::process::Command, ProviderError> {
         let (user, password, db) = conn_creds(params)?;
 
-        // Build psql command with connection parameters
+        // libpq reads the whole connection from the environment, so no part of
+        // it is an argument, and no name needs escaping into a URL.
         let mut cmd = std::process::Command::new("psql");
-        cmd.arg(format!(
-            "postgresql://{}:{}@{}:{}/{}",
-            user, password, params.host, params.port, db
-        ));
-
-        // If a query is provided, execute it with -c; otherwise open interactive terminal
-        if let Some(q) = query {
-            cmd.arg("-c").arg(q);
+        cmd.env("PGHOST", &params.host)
+            .env("PGPORT", params.port.to_string())
+            .env("PGUSER", user)
+            .env("PGPASSWORD", password)
+            .env("PGDATABASE", db)
+            .arg("-w");
+        if query.is_some() {
+            cmd.args(["-v", "ON_ERROR_STOP=1", "-f", "-"]);
         }
 
         Ok(cmd)
@@ -685,6 +686,42 @@ impl DatabaseProvider for PostgresqlProvider {
         self.management_sql_command(&format!(
             "BEGIN;\n{ensure}{membership}\nCOMMENT ON ROLE {ident} IS 'gfs-preset:{}';\nCOMMIT;",
             preset.as_str()
+        ))
+    }
+
+    fn share_reads_command(
+        &self,
+        username: &str,
+        readers: &[String],
+    ) -> std::result::Result<String, ProviderError> {
+        pg_quote_ident(username)?;
+        let mut reader_literals = Vec::with_capacity(readers.len());
+        for reader in readers {
+            pg_quote_ident(reader)?;
+            reader_literals.push(format!("'{}'", sql_lit(reader)));
+        }
+        if reader_literals.is_empty() {
+            return Err(ProviderError::InvalidParams(
+                "share_reads needs at least one reader".into(),
+            ));
+        }
+        let user = sql_lit(username);
+        let readers = reader_literals.join(", ");
+        self.management_sql_command(&format!(
+            "DO $share_reads$\n\
+             DECLARE readers text; owned regclass;\n\
+             BEGIN\n\
+             SELECT string_agg(pg_catalog.quote_ident(rolname), ', ' ORDER BY rolname) INTO readers \
+             FROM pg_catalog.pg_roles WHERE rolname IN ({readers}) AND rolname <> '{user}';\n\
+             IF readers IS NULL OR NOT EXISTS (SELECT FROM pg_catalog.pg_roles WHERE rolname = '{user}') THEN RETURN; END IF;\n\
+             EXECUTE pg_catalog.format('ALTER DEFAULT PRIVILEGES FOR ROLE %I GRANT SELECT ON TABLES TO %s', '{user}', readers);\n\
+             EXECUTE pg_catalog.format('ALTER DEFAULT PRIVILEGES FOR ROLE %I GRANT SELECT ON SEQUENCES TO %s', '{user}', readers);\n\
+             FOR owned IN SELECT c.oid::regclass FROM pg_catalog.pg_class c \
+             JOIN pg_catalog.pg_roles r ON r.oid = c.relowner \
+             WHERE r.rolname = '{user}' AND c.relkind IN ('r', 'p', 'v', 'm', 'f', 'S') LOOP\n\
+             EXECUTE pg_catalog.format('GRANT SELECT ON %s TO %s', owned, readers);\n\
+             END LOOP;\n\
+             END $share_reads$;"
         ))
     }
 
@@ -1409,7 +1446,13 @@ fn pg_preset_sql(ident: &str, preset: RolePreset, owner: Option<&str>) -> String
                 "GRANT SELECT ON ALL TABLES IN SCHEMA public TO {ident};\n"
             ));
             s.push_str(&format!(
-                "ALTER DEFAULT PRIVILEGES {for_role}IN SCHEMA public GRANT SELECT ON TABLES TO {ident};"
+                "GRANT SELECT ON ALL SEQUENCES IN SCHEMA public TO {ident};\n"
+            ));
+            s.push_str(&format!(
+                "ALTER DEFAULT PRIVILEGES {for_role}IN SCHEMA public GRANT SELECT ON TABLES TO {ident};\n"
+            ));
+            s.push_str(&format!(
+                "ALTER DEFAULT PRIVILEGES {for_role}IN SCHEMA public GRANT SELECT ON SEQUENCES TO {ident};"
             ));
         }
         RolePreset::Readwrite => {
@@ -2233,6 +2276,12 @@ mod tests {
                     .unwrap()]),
             ),
             (
+                "share_reads_command",
+                built([provider
+                    .share_reads_command(PIN_TEST_ROLE, &[PIN_TEST_OWNER.to_string()])
+                    .unwrap()]),
+            ),
+            (
                 "grant_command",
                 built([
                     provider
@@ -2815,6 +2864,27 @@ mod tests {
         assert!(
             sql.contains(r#"GRANT CREATE ON SCHEMA public TO "gfs_admin""#),
             "admin group carries CREATE; got:\n{sql}"
+        );
+    }
+
+    #[test]
+    fn a_readonly_group_reads_sequence_values_without_drawing_from_them() {
+        let sql = pg_preset_groups_ensure_sql(Some("\"owner\"")).expect("ensure sql");
+        assert!(
+            sql.contains(r#"GRANT SELECT ON ALL SEQUENCES IN SCHEMA public TO "gfs_readonly""#),
+            "pg_dump reads every sequence it dumps; got:\n{sql}"
+        );
+        assert!(
+            sql.contains(
+                r#"ALTER DEFAULT PRIVILEGES FOR ROLE "owner" IN SCHEMA public GRANT SELECT ON SEQUENCES TO "gfs_readonly""#
+            ),
+            "sequences created later are readable too; got:\n{sql}"
+        );
+        assert!(
+            !sql.contains(
+                r#"GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO "gfs_readonly""#
+            ),
+            "USAGE would let a readonly role call nextval; got:\n{sql}"
         );
     }
 
@@ -4236,6 +4306,38 @@ mod tests {
     }
 
     #[test]
+    fn share_reads_command_grants_select_on_owned_and_future_objects_to_existing_readers() {
+        let provider = PostgresqlProvider::new();
+        let cmd = provider
+            .share_reads_command("analyst", &["owner".into(), "gfs_readonly".into()])
+            .unwrap();
+        assert!(
+            cmd.contains("rolname IN ('owner', 'gfs_readonly')"),
+            "got: {cmd}"
+        );
+        assert!(cmd.contains("FOR ROLE %I GRANT SELECT ON TABLES TO %s', 'analyst'"));
+        assert!(cmd.contains("FOR ROLE %I GRANT SELECT ON SEQUENCES TO %s', 'analyst'"));
+        assert!(cmd.contains("GRANT SELECT ON %s TO %s"));
+        assert!(!cmd.contains("INSERT") && !cmd.contains("USAGE") && !cmd.contains("OWNER TO"));
+    }
+
+    #[test]
+    fn share_reads_command_rejects_a_bad_identifier_or_no_reader() {
+        let provider = PostgresqlProvider::new();
+        assert!(
+            provider
+                .share_reads_command("a'; DROP ROLE x; --", &["owner".into()])
+                .is_err()
+        );
+        assert!(
+            provider
+                .share_reads_command("analyst", &["owner'); DROP ROLE x; --".into()])
+                .is_err()
+        );
+        assert!(provider.share_reads_command("analyst", &[]).is_err());
+    }
+
+    #[test]
     fn list_privileges_command_uses_ta_json_filtered_to_role() {
         let provider = PostgresqlProvider::new();
         let cmd = provider.list_privileges_command("app_ro").unwrap();
@@ -4545,5 +4647,37 @@ mod tests {
             "the pinned session must fail with a name-resolution error, got stderr: {}",
             String::from_utf8_lossy(&mgmt_out.stderr),
         );
+    }
+
+    #[test]
+    fn query_client_command_keeps_the_connection_and_sql_off_the_command_line() {
+        let params = ConnectionParams {
+            host: "127.0.0.1".to_string(),
+            port: 5432,
+            env: vec![
+                (ENV_USER.to_string(), "app user".to_string()),
+                (ENV_PASSWORD.to_string(), "pw@on/argv".to_string()),
+                (ENV_DB.to_string(), "app".to_string()),
+            ],
+        };
+        let provider = PostgresqlProvider::new();
+
+        let cmd = provider
+            .query_client_command(&params, Some("SELECT 'sql-on-argv'"))
+            .unwrap();
+        let args: Vec<_> = cmd.get_args().collect();
+        assert_eq!(args, ["-w", "-v", "ON_ERROR_STOP=1", "-f", "-"]);
+        let env = |key: &str| {
+            cmd.get_envs()
+                .find(|(k, _)| *k == key)
+                .and_then(|(_, v)| v)
+                .map(|v| v.to_string_lossy().into_owned())
+        };
+        assert_eq!(env("PGPASSWORD").as_deref(), Some("pw@on/argv"));
+        assert_eq!(env("PGUSER").as_deref(), Some("app user"));
+        assert_eq!(env("PGPORT").as_deref(), Some("5432"));
+
+        let interactive = provider.query_client_command(&params, None).unwrap();
+        assert_eq!(interactive.get_args().collect::<Vec<_>>(), ["-w"]);
     }
 }
