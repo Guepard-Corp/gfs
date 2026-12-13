@@ -32,6 +32,7 @@ jobs:
         with:
           mode: replay
           hosted-cache: guepard-corp
+          write: true
 
       - name: Cache cargo registry
         uses: actions/cache@v5
