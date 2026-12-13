@@ -2131,7 +2131,7 @@ impl KubernetesCompute {
     /// commit would otherwise leak) AND retire the per-instance credentials
     /// Secret. Consumers that DESTROY a database call this (the CLI via
     /// `remove_instance`, and the node daemon directly); consumers that RESTORE
-    /// from a snapshot MUST use `teardown_instance_keep_snapshots` instead, which
+    /// from a snapshot MUST use `teardown_instance_for_restore` instead, which
     /// deliberately preserves the Secret (the durable deploy-time password).
     pub async fn remove_instance_with_pvcs(
         &self,
@@ -2574,7 +2574,7 @@ impl Compute for KubernetesCompute {
     async fn remove_instance(&self, id: &InstanceId) -> Result<()> {
         // Full destroy: `remove_instance_with_pvcs` reclaims the per-commit
         // VolumeSnapshots AND retires the credentials Secret. (The checkout /
-        // clone-seed restore path instead uses `teardown_instance_keep_snapshots`,
+        // clone-seed restore path instead uses `teardown_instance_for_restore`,
         // which deliberately preserves the Secret — the durable deploy-time
         // password that must survive StatefulSet recreation.)
         self.remove_instance_with_pvcs(id, &[]).await
