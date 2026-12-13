@@ -71,4 +71,7 @@ jobs:
 
       - name: flatshift explain
         if: always() && runner.os == 'Linux'
-        run: flatshift explain clippy; flatshift explain fmt; true
+        run: |
+          flatshift explain "cargo build" || true
+          flatshift explain "cargo clippy" || true
+          flatshift explain "cargo fmt" || true
