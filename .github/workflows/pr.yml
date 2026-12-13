@@ -71,7 +71,10 @@ jobs:
 
       - name: flatshift explain
         if: always() && runner.os == 'Linux'
-        run: flatshift explain clippy; flatshift explain fmt; true
+        run: |
+          flatshift explain "cargo build" || true
+          flatshift explain "cargo clippy" || true
+          flatshift explain "cargo fmt" || true
 
       # The SQLite suites are cfg(unix), so this job is where the byte-copy
       # snapshot backend gets exercised — and it is the only place the snapshot
