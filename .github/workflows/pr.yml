@@ -34,7 +34,7 @@ jobs:
 
       - name: Put flatshift in front of cargo
         if: runner.os == 'Linux'
-        uses: flatshift-dev/flatshift@ca4763bfa9b453211857ba8c7a2619304f02c06d # v0.1.5
+        uses: flatshift-dev/flatshift@1ad27c2505070e494a669b0a28a07f12e6d99c75 # v0.1.6
         with:
           mode: replay
           hosted-cache: guepard-corp
