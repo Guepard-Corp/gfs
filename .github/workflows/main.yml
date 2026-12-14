@@ -15,11 +15,9 @@ jobs:
     runs-on: ${{ fromJSON(vars.RUNNER_AMD64 || '"ubuntu-latest"') }}
     permissions:
       contents: read
-      id-token: write
+      actions: write
     env:
-      # Embedded at compile time by option_env!() in gfs-telemetry.
-      # Store as a repository secret (Settings → Secrets) so it is masked in logs.
-      GFS_POSTHOG_API_KEY: ${{ secrets.GFS_POSTHOG_API_KEY }}
+      FLATSHIFT_ENV_DROP: GITHUB_WORKFLOW
     steps:
       - uses: actions/checkout@v6
 
@@ -28,10 +26,10 @@ jobs:
 
       - name: Put flatshift in front of cargo
         if: runner.os == 'Linux'
-        uses: flatshift-dev/flatshift@1ad27c2505070e494a669b0a28a07f12e6d99c75 # v0.1.6
+        uses: flatshift-dev/flatshift@8fcd1d956dacec377d4d3e0d41a9ac90bf3bd6f9 # v0.1.8
         with:
           mode: replay
-          hosted-cache: guepard-corp
+          remote-url: gha://flatshift
 
       - name: Cache cargo registry
         uses: actions/cache@v5
@@ -45,11 +43,17 @@ jobs:
           path: ~/.cargo/git
           key: ${{ runner.os }}-cargo-git-${{ hashFiles('**/Cargo.lock') }}
 
-      - name: Cache cargo build
+      - name: Cache cargo debug build
         uses: actions/cache@v5
         with:
-          path: target
-          key: ${{ runner.os }}-cargo-build-target-${{ hashFiles('**/Cargo.lock') }}
+          path: target/debug
+          key: ${{ runner.os }}-cargo-build-target-debug-${{ hashFiles('**/Cargo.lock') }}
+
+      - name: Cache cargo release build
+        uses: actions/cache@v5
+        with:
+          path: target/release
+          key: ${{ runner.os }}-cargo-build-target-release-${{ hashFiles('**/Cargo.lock') }}
 
       - name: Fetch crates outside flatshift
         env:
@@ -57,10 +61,48 @@ jobs:
         run: cargo fetch --locked
 
       - name: Build
+        env:
+          # Embedded at compile time by option_env!() in gfs-telemetry.
+          # Store as a repository secret (Settings → Secrets) so it is masked in logs.
+          # Scoped to the release build so the debug checks share keys with pull requests.
+          GFS_POSTHOG_API_KEY: ${{ secrets.GFS_POSTHOG_API_KEY }}
         run: cargo build --locked --verbose --release
 
-      - name: Run tests
-        run: cargo test --locked --verbose
+      - name: Build tests
+        run: cargo test --locked --workspace --no-run
+
+      - name: Run library unit tests
+        run: cargo test --locked --workspace --lib
+
+      - name: Run e2e_checkout_clickhouse tests
+        run: cargo test --locked --workspace --test e2e_checkout_clickhouse
+
+      - name: Run e2e_sqlite tests
+        run: cargo test --locked --workspace --test e2e_sqlite
+
+      - name: Run mcp_sqlite_no_runtime tests
+        run: cargo test --locked --workspace --test mcp_sqlite_no_runtime
+
+      - name: Run json_output tests
+        run: cargo test --locked --workspace --test json_output
+
+      - name: Run schema_extract_clickhouse tests
+        run: cargo test --locked --workspace --test schema_extract_clickhouse
+
+      - name: Run e2e_import_clickhouse_csv_gz tests
+        run: cargo test --locked --workspace --test e2e_import_clickhouse_csv_gz
+
+      - name: Run e2e_import_clickhouse_sql tests
+        run: cargo test --locked --workspace --test e2e_import_clickhouse_sql
+
+      - name: Run e2e_init_clickhouse tests
+        run: cargo test --locked --workspace --test e2e_init_clickhouse
+
+      - name: Run binary unit tests and the remaining integration tests
+        run: .github/scripts/cargo-test-rest.sh e2e_checkout_clickhouse e2e_sqlite mcp_sqlite_no_runtime json_output schema_extract_clickhouse e2e_import_clickhouse_csv_gz e2e_import_clickhouse_sql e2e_init_clickhouse
+
+      - name: Run doc tests
+        run: cargo test --locked --workspace --doc
 
       - name: Run clippy
         env:
@@ -76,4 +118,15 @@ jobs:
           flatshift explain "cargo build" || true
           flatshift explain "cargo clippy" || true
           flatshift explain "cargo fmt" || true
-          flatshift explain "cargo test" || true
+          flatshift explain "cargo test --locked --workspace --no-run" || true
+          flatshift explain "cargo test --locked --workspace --lib" || true
+          flatshift explain "cargo test --locked --workspace --test e2e_checkout_clickhouse" || true
+          flatshift explain "cargo test --locked --workspace --test e2e_sqlite" || true
+          flatshift explain "cargo test --locked --workspace --test mcp_sqlite_no_runtime" || true
+          flatshift explain "cargo test --locked --workspace --test json_output" || true
+          flatshift explain "cargo test --locked --workspace --test schema_extract_clickhouse" || true
+          flatshift explain "cargo test --locked --workspace --test e2e_import_clickhouse_csv_gz" || true
+          flatshift explain "cargo test --locked --workspace --test e2e_import_clickhouse_sql" || true
+          flatshift explain "cargo test --locked --workspace --test e2e_init_clickhouse" || true
+          flatshift explain "cargo test --locked --workspace --bins" || true
+          flatshift explain "cargo test --locked --workspace --doc" || true
