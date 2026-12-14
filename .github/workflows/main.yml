@@ -63,6 +63,8 @@ jobs:
         run: cargo test --locked --verbose
 
       - name: Run clippy
+        env:
+          FLATSHIFT_PROFILE: ${{ runner.debug == '1' && '1' || '' }}
         run: cargo clippy --locked --all-targets --all-features -- -D warnings
 
       - name: Check formatting
@@ -74,3 +76,4 @@ jobs:
           flatshift explain "cargo build" || true
           flatshift explain "cargo clippy" || true
           flatshift explain "cargo fmt" || true
+          flatshift explain "cargo test" || true
