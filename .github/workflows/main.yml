@@ -64,7 +64,7 @@ jobs:
 
       - name: Run clippy
         env:
-          FLATSHIFT_PROFILE: ${{ runner.debug == '1' && '1' || '' }}
+          FLATSHIFT_PROFILE: "1"
         run: cargo clippy --locked --all-targets --all-features -- -D warnings
 
       - name: Check formatting
