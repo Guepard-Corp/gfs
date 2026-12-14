@@ -13,6 +13,9 @@ concurrency:
 jobs:
   build-and-test:
     runs-on: ${{ fromJSON(vars.RUNNER_AMD64 || '"ubuntu-latest"') }}
+    permissions:
+      contents: read
+      id-token: write
     env:
       # Embedded at compile time by option_env!() in gfs-telemetry.
       # Store as a repository secret (Settings → Secrets) so it is masked in logs.
@@ -22,6 +25,13 @@ jobs:
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
+
+      - name: Put flatshift in front of cargo
+        if: runner.os == 'Linux'
+        uses: flatshift-dev/flatshift@1ad27c2505070e494a669b0a28a07f12e6d99c75 # v0.1.6
+        with:
+          mode: replay
+          hosted-cache: guepard-corp
 
       - name: Cache cargo registry
         uses: actions/cache@v5
@@ -41,6 +51,11 @@ jobs:
           path: target
           key: ${{ runner.os }}-cargo-build-target-${{ hashFiles('**/Cargo.lock') }}
 
+      - name: Fetch crates outside flatshift
+        env:
+          FLATSHIFT_DISABLE: "1"
+        run: cargo fetch --locked
+
       - name: Build
         run: cargo build --locked --verbose --release
 
@@ -48,7 +63,17 @@ jobs:
         run: cargo test --locked --verbose
 
       - name: Run clippy
+        env:
+          FLATSHIFT_PROFILE: "1"
         run: cargo clippy --locked --all-targets --all-features -- -D warnings
 
       - name: Check formatting
         run: cargo fmt -- --check
+
+      - name: flatshift explain
+        if: always() && runner.os == 'Linux'
+        run: |
+          flatshift explain "cargo build" || true
+          flatshift explain "cargo clippy" || true
+          flatshift explain "cargo fmt" || true
+          flatshift explain "cargo test" || true
