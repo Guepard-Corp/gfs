@@ -4803,11 +4803,21 @@ mod runtime_exists_tests {
                 {
                     head.push(byte[0]);
                 }
-                let request_line = String::from_utf8_lossy(&head)
+                let head_text = String::from_utf8_lossy(&head).to_string();
+                // Drain the body (a DELETE carries one) before answering: closing a
+                // socket with unread input sends a reset, and Windows then discards
+                // the response the client has not read yet.
+                let body_len = head_text
                     .lines()
-                    .next()
-                    .unwrap_or("")
-                    .to_string();
+                    .find_map(|l| {
+                        l.to_ascii_lowercase()
+                            .strip_prefix("content-length:")
+                            .map(|v| v.trim().parse::<usize>().unwrap_or(0))
+                    })
+                    .unwrap_or(0);
+                let mut body_in = vec![0u8; body_len];
+                let _ = socket.read_exact(&mut body_in).await;
+                let request_line = head_text.lines().next().unwrap_or("").to_string();
                 let path = request_line.split(' ').nth(1).unwrap_or("").to_string();
                 seen.lock().unwrap().push(request_line);
                 let (code, body) = routes
@@ -4820,6 +4830,7 @@ mod runtime_exists_tests {
                     body.len()
                 );
                 let _ = socket.write_all(response.as_bytes()).await;
+                let _ = socket.shutdown().await;
             }
         });
         let config = kube::Config::new(format!("http://{address}").parse().unwrap());
