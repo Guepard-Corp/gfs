@@ -4869,6 +4869,27 @@ mod runtime_exists_tests {
         );
     }
 
+    /// The Service delete is checked too: a refused one is not a removal.
+    #[tokio::test]
+    async fn a_teardown_whose_service_delete_is_refused_is_an_error() {
+        let ok = r#"{"kind":"Status","apiVersion":"v1","status":"Success"}"#.to_string();
+        let (compute, _) = compute_routing(vec![
+            (
+                "/api/v1/namespaces/gfs/services/",
+                403,
+                status(403, "Forbidden"),
+            ),
+            ("/", 200, ok),
+        ])
+        .await;
+
+        let err = compute
+            .teardown_instance_keep_snapshots(&instance(), &[])
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("service 'db-1"), "{err}");
+    }
+
     /// The same for a cluster that cannot be reached at all.
     #[tokio::test]
     async fn a_teardown_against_an_unreachable_cluster_is_an_error() {
