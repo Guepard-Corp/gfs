@@ -42,9 +42,13 @@ use serde_json::json;
 const DEFAULT_NAMESPACE: &str = "gfs";
 
 // CSI NodePublishVolume answers NotFound when the volume no longer exists on the
-// driver; any other mount failure may still clear on its own.
+// driver. When the driver still has the volume but its ZFS dataset is gone, the
+// OpenEBS ZFS driver answers Internal with zfs's own "dataset does not exist":
+// it marks a volume ready only once the dataset exists, so a healthy volume never
+// says that. An unimported pool says it too. Any other mount failure may still
+// clear on its own.
 fn names_a_missing_volume(message: &str) -> bool {
-    message.contains("code = NotFound")
+    message.contains("code = NotFound") || message.contains("dataset does not exist")
 }
 const DEFAULT_PVC_SIZE_GI: &str = "1";
 /// How long a destroy waits for the OpenEBS ZFS driver to let go of a
@@ -2918,6 +2922,21 @@ mod tests {
         assert!(!names_a_missing_volume(
             "MountVolume.SetUp failed for volume \"pvc-1\" : rpc error: code = DeadlineExceeded \
              desc = context deadline exceeded"
+        ));
+    }
+
+    // The text the OpenEBS ZFS driver 2.11.2 gave both for a dataset destroyed and
+    // for one renamed away while its ZFSVolume record stayed.
+    #[test]
+    fn a_mount_whose_zfs_dataset_does_not_exist_names_a_missing_volume() {
+        assert!(names_a_missing_volume(
+            "MountVolume.SetUp failed for volume \"pvc-1\" : rpc error: code = Internal \
+             desc = zfs get mountpoint on \"zfspv-pool/pvc-1\": cannot open \
+             'zfspv-pool/pvc-1': dataset does not exist"
+        ));
+        assert!(!names_a_missing_volume(
+            "MountVolume.SetUp failed for volume \"pvc-1\" : rpc error: code = Internal \
+             desc = zfs get mountpoint on \"zfspv-pool/pvc-1\": exit status 1"
         ));
     }
     use gfs_domain::ports::compute::EnvVar;
