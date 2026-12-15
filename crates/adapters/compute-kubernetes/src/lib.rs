@@ -1724,7 +1724,27 @@ impl KubernetesCompute {
             )))
         };
 
-        match tokio::time::timeout(Duration::from_secs(120), find_ready).await {
+        // A pod whose data volume is gone is never Ready: say so now, not at the
+        // deadline. Mount failures are events, not pod changes, so this polls.
+        let volume_lost = async {
+            let id = InstanceId(instance.to_string());
+            loop {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                if let Ok(true) = self.data_volume_lost(&id).await {
+                    return;
+                }
+            }
+        };
+        let ready_or_lost = async {
+            tokio::select! {
+                ready = find_ready => ready,
+                () = volume_lost => Err(ComputeError::NotAvailable(format!(
+                    "the data volume of instance '{instance}' no longer exists"
+                ))),
+            }
+        };
+
+        match tokio::time::timeout(Duration::from_secs(120), ready_or_lost).await {
             Ok(result) => result,
             Err(_) => Err(ComputeError::Internal(format!(
                 "pod for instance '{instance}' not Ready in time"
