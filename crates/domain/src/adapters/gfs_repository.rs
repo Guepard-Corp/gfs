@@ -663,11 +663,13 @@ impl Repository for GfsRepository {
             let commit = repo_layout::get_commit_from_hash(&repo, &commit_hash).map_err(map_err)?;
             let snapshot_hash = &commit.snapshot_hash;
             if !snapshot_hash.is_empty() && !restore_is_not_filesystem_based(&repo) {
+                let (prefix, rest) = repo_layout::split_stored_hash("snapshot_hash", snapshot_hash)
+                    .map_err(map_err)?;
                 let snapshot_dir = repo
                     .join(GFS_DIR)
                     .join(SNAPSHOTS_DIR)
-                    .join(&snapshot_hash[..2])
-                    .join(&snapshot_hash[2..]);
+                    .join(prefix)
+                    .join(rest);
                 if !(snapshot_dir.exists() && snapshot_dir.is_dir()) {
                     return Err(RepositoryError::Internal(format!(
                         "commit {} refers to snapshot {} but '{}' does not exist. Its data \
@@ -1041,6 +1043,40 @@ description = "test"
         assert_eq!(commit.snapshot_hash, "snap-json");
         assert_eq!(commit.author, "alice");
         assert_eq!(commit.hash, Some(hash));
+    }
+
+    /// A commit object is read without checking its content against the hash it
+    /// is stored under, so a damaged `snapshot_hash` reaches checkout as it is.
+    /// `"a"` panicked slicing `[..2]`; it must be an error naming the field.
+    #[tokio::test]
+    async fn checkout_of_a_commit_with_a_damaged_snapshot_hash_is_an_error_not_a_panic() {
+        let tmp = setup_repo();
+        let repo_path = tmp.path();
+        let gfs = GfsRepository::new();
+        let hash = gfs
+            .commit(repo_path, make_new_commit("first", "snap-aabbcc"))
+            .await
+            .unwrap();
+
+        let (dir_part, file_part) = hash.split_at(2);
+        let object = repo_path
+            .join(GFS_DIR)
+            .join(OBJECTS_DIR)
+            .join(dir_part)
+            .join(file_part);
+        for bad in ["a", "a\u{20ac}"] {
+            let mut commit: serde_json::Value =
+                serde_json::from_slice(&fs::read(&object).unwrap()).unwrap();
+            commit["snapshot_hash"] = serde_json::Value::from(bad);
+            fs::write(&object, serde_json::to_vec(&commit).unwrap()).unwrap();
+
+            match gfs.checkout(repo_path, &hash).await {
+                Err(RepositoryError::Internal(msg)) => {
+                    assert!(msg.contains("snapshot_hash"), "{bad:?}: {msg}")
+                }
+                other => panic!("{bad:?}: expected a damaged-object error, got {other:?}"),
+            }
+        }
     }
 
     /// Needs a ref whose `stat` fails but whose bytes are writable -- the state a
