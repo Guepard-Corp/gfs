@@ -15,6 +15,9 @@ concurrency:
 jobs:
   build-and-test:
     environment: pr-validation
+    permissions:
+      contents: read
+      id-token: write
     strategy:
       fail-fast: false
       matrix:
@@ -28,6 +31,13 @@ jobs:
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
+
+      - name: Put flatshift in front of cargo
+        if: runner.os == 'Linux'
+        uses: flatshift-dev/flatshift@1ad27c2505070e494a669b0a28a07f12e6d99c75 # v0.1.6
+        with:
+          mode: replay
+          hosted-cache: guepard-corp
 
       - name: Cache cargo registry
         uses: actions/cache@v5
@@ -43,6 +53,11 @@ jobs:
           path: target
           key: ${{ runner.os }}-cargo-build-target-${{ hashFiles('**/Cargo.lock') }}
 
+      - name: Fetch crates outside flatshift
+        env:
+          FLATSHIFT_DISABLE: "1"
+        run: cargo fetch --locked
+
       - name: Build
         run: cargo build --locked --verbose
 
@@ -53,6 +68,13 @@ jobs:
       - name: Check formatting
         if: matrix.os == 'ubuntu-latest'
         run: cargo fmt -- --check
+
+      - name: flatshift explain
+        if: always() && runner.os == 'Linux'
+        run: |
+          flatshift explain "cargo build" || true
+          flatshift explain "cargo clippy" || true
+          flatshift explain "cargo fmt" || true
 
       # The SQLite suites are cfg(unix), so this job is where the byte-copy
       # snapshot backend gets exercised — and it is the only place the snapshot
