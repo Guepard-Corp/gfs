@@ -7,7 +7,9 @@ use gfs_domain::model::db_user::{
     DeployEnvSpec, GrantSpec, GrantableObject, PRESET_GROUP_ROLES, Privilege, RevokeSpec,
     RolePreset, RoleSpec, is_scram_verifier,
 };
-use gfs_domain::ports::compute::{ComputeDefinition, EnvVar, PortMapping};
+use gfs_domain::ports::compute::{
+    ComputeDefinition, EnvVar, InstanceProfile, PortMapping, PublishedImage,
+};
 use gfs_domain::ports::database_provider::{
     CloneSpec, ConnectionParams, ContainerProvider, DataFormat, DatabaseProvider,
     DatabaseProviderArg, DatabaseProviderRegistry, ExportSpec, ImportSpec, ProviderError,
@@ -22,6 +24,8 @@ const NAME: &str = "postgres";
 /// checkout), so the effective image follows the user's chosen PG version,
 /// defaulting to the supported `17`.
 const DEFAULT_IMAGE: &str = "gfs-postgres:17";
+
+const PUBLISHED_IMAGE_REPOSITORY: &str = "ghcr.io/guepard-corp/gfs-postgres";
 
 /// Path inside the container where PostgreSQL stores data (PGDATA).
 const CONTAINER_DATA_DIR: &str = "/var/lib/postgresql/data";
@@ -98,7 +102,7 @@ impl PostgresqlProvider {
 
     fn definition_impl() -> ComputeDefinition {
         ComputeDefinition {
-            profile: Default::default(),
+            profile: published_image_profile(),
             resources: None,
             labels: Default::default(),
             image: DEFAULT_IMAGE.to_string(),
@@ -239,12 +243,26 @@ fn shell_single_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
+fn published_image_profile() -> InstanceProfile {
+    InstanceProfile {
+        published_image: Some(PublishedImage {
+            local_repository: DEFAULT_IMAGE
+                .split_once(':')
+                .map_or(DEFAULT_IMAGE, |(repository, _)| repository)
+                .to_string(),
+            registry_repository: PUBLISHED_IMAGE_REPOSITORY.to_string(),
+            tag_suffix: format!("-{}", env!("CARGO_PKG_VERSION")),
+        }),
+        ..Default::default()
+    }
+}
+
 /// Build the ephemeral tool-sidecar `ComputeDefinition` shared by export,
 /// import, schema-extraction, and clone: the database image with `PGPASSWORD`
 /// set and the data exchange directory mounted at `data_dir`.
 fn sidecar_definition(image: String, password: &str, data_dir: &str) -> ComputeDefinition {
     ComputeDefinition {
-        profile: Default::default(),
+        profile: published_image_profile(),
         resources: None,
         labels: Default::default(),
         image,
@@ -397,7 +415,6 @@ impl DatabaseProvider for PostgresqlProvider {
 
     fn supported_versions(&self) -> Vec<String> {
         vec![
-            "13".into(),
             "14".into(),
             "15".into(),
             "16".into(),
@@ -1817,6 +1834,52 @@ mod tests {
             .expect("PGDATA env var must be set");
         assert_eq!(pgdata.default.as_deref(), Some(CONTAINER_DATA_DIR));
         assert_eq!(def.data_dir.to_string_lossy(), CONTAINER_DATA_DIR);
+    }
+
+    #[test]
+    fn a_host_without_the_image_is_sent_to_the_image_this_release_published() {
+        let definition = PostgresqlProvider::new().definition();
+
+        let published = definition
+            .profile
+            .published_image
+            .expect("the postgres image must say where it is published");
+
+        assert_eq!(
+            published.reference_for("gfs-postgres:16"),
+            Some(format!(
+                "ghcr.io/guepard-corp/gfs-postgres:16-{}",
+                env!("CARGO_PKG_VERSION")
+            ))
+        );
+    }
+
+    #[test]
+    fn a_sidecar_task_is_sent_to_the_published_image_too() {
+        let provider = PostgresqlProvider::new();
+        let params = ConnectionParams {
+            host: "172.17.0.2".into(),
+            port: 5432,
+            env: vec![("POSTGRES_PASSWORD".into(), "secret".into())],
+        };
+
+        let spec = provider
+            .schema_extraction_spec(&params)
+            .unwrap()
+            .expect("postgres provider supports schema extraction");
+
+        assert_eq!(
+            spec.definition.profile.published_image,
+            provider.definition().profile.published_image
+        );
+    }
+
+    #[test]
+    fn only_the_majors_the_release_publishes_an_image_for_are_supported() {
+        assert_eq!(
+            PostgresqlProvider::new().supported_versions(),
+            ["14", "15", "16", "17", "18"]
+        );
     }
 
     #[test]
