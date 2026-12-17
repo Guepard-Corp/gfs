@@ -662,7 +662,9 @@ impl Repository for GfsRepository {
         {
             let commit = repo_layout::get_commit_from_hash(&repo, &commit_hash).map_err(map_err)?;
             let snapshot_hash = &commit.snapshot_hash;
-            if !snapshot_hash.is_empty() && !restore_is_not_filesystem_based(&repo) {
+            if !snapshot_hash.is_empty() {
+                // On every runtime: the Kubernetes one skips the directory check
+                // below, but the restore still splits this hash after the removal.
                 let (prefix, rest) = repo_layout::split_stored_hash("snapshot_hash", snapshot_hash)
                     .map_err(map_err)?;
                 let snapshot_dir = repo
@@ -670,14 +672,16 @@ impl Repository for GfsRepository {
                     .join(SNAPSHOTS_DIR)
                     .join(prefix)
                     .join(rest);
-                if !(snapshot_dir.exists() && snapshot_dir.is_dir()) {
+                if !restore_is_not_filesystem_based(&repo)
+                    && !(snapshot_dir.exists() && snapshot_dir.is_dir())
+                {
                     return Err(RepositoryError::Internal(format!(
                         "commit {} refers to snapshot {} but '{}' does not exist. Its data \
                          cannot be restored, so this checkout would silently hand you an \
                          empty database. The workspace has been left untouched. If the \
                          repository was copied, copy .gfs/snapshots as well",
                         &commit_hash[..7.min(commit_hash.len())],
-                        &snapshot_hash[..7.min(snapshot_hash.len())],
+                        snapshot_hash.chars().take(7).collect::<String>(),
                         snapshot_dir.display()
                     )));
                 }
@@ -693,11 +697,17 @@ impl Repository for GfsRepository {
         {
             let commit = repo_layout::get_commit_from_hash(&repo, &commit_hash).map_err(map_err)?;
             let snapshot_hash = commit.snapshot_hash;
-            let snapshot_dir = repo
-                .join(GFS_DIR)
-                .join(SNAPSHOTS_DIR)
-                .join(&snapshot_hash[..2])
-                .join(&snapshot_hash[2..]);
+            let snapshot_dir = match repo_layout::split_stored_hash("snapshot_hash", &snapshot_hash)
+            {
+                Ok((prefix, rest)) => repo
+                    .join(GFS_DIR)
+                    .join(SNAPSHOTS_DIR)
+                    .join(prefix)
+                    .join(rest),
+                // Only an empty hash, a commit that records no snapshot, gets here:
+                // any other bad value was refused above, before the removal.
+                Err(_) => PathBuf::new(),
+            };
 
             tracing::info!(
                 "Checkout: snapshot_dir={:?}, exists={}",
@@ -1064,6 +1074,52 @@ description = "test"
             .join(OBJECTS_DIR)
             .join(dir_part)
             .join(file_part);
+        // The third splits fine at byte 2 but cut the error message at byte 7.
+        for bad in ["a", "a\u{20ac}", "aaaaaa\u{20ac}"] {
+            let mut commit: serde_json::Value =
+                serde_json::from_slice(&fs::read(&object).unwrap()).unwrap();
+            commit["snapshot_hash"] = serde_json::Value::from(bad);
+            fs::write(&object, serde_json::to_vec(&commit).unwrap()).unwrap();
+
+            match gfs.checkout(repo_path, &hash).await {
+                Err(RepositoryError::Internal(msg)) => {
+                    assert!(msg.contains("snapshot"), "{bad:?}: {msg}")
+                }
+                other => panic!("{bad:?}: expected a damaged-object error, got {other:?}"),
+            }
+        }
+    }
+
+    /// The Kubernetes runtime skips the snapshot-directory check, so a damaged
+    /// `snapshot_hash` reached an unguarded `[..2]` after the workspace had been
+    /// removed. Seen live: a data-plane node on k3s panicked on `"a"`.
+    #[tokio::test]
+    async fn on_kubernetes_a_damaged_snapshot_hash_is_refused_before_the_workspace_is_touched() {
+        let tmp = setup_repo();
+        let repo_path = tmp.path();
+        fs::write(
+            repo_path.join(GFS_DIR).join("config.toml"),
+            "version = \"1\"\n[runtime]\nruntime_provider = \"kubernetes\"\n\
+             runtime_version = \"1\"\ncontainer_name = \"c\"\n",
+        )
+        .unwrap();
+        let gfs = GfsRepository::new();
+        let hash = gfs
+            .commit(repo_path, make_new_commit("first", "snap-aabbcc"))
+            .await
+            .unwrap();
+        let (dir_part, file_part) = hash.split_at(2);
+        let object = repo_path
+            .join(GFS_DIR)
+            .join(OBJECTS_DIR)
+            .join(dir_part)
+            .join(file_part);
+        let (_, workspace) =
+            repo_layout::checkout_target(&repo_path.canonicalize().unwrap(), &hash).unwrap();
+        fs::create_dir_all(&workspace).unwrap();
+        let sentinel = workspace.join("PG_VERSION");
+        fs::write(&sentinel, "17").unwrap();
+
         for bad in ["a", "a\u{20ac}"] {
             let mut commit: serde_json::Value =
                 serde_json::from_slice(&fs::read(&object).unwrap()).unwrap();
@@ -1076,7 +1132,38 @@ description = "test"
                 }
                 other => panic!("{bad:?}: expected a damaged-object error, got {other:?}"),
             }
+            assert!(
+                sentinel.exists(),
+                "{bad:?}: the workspace was removed before the refusal"
+            );
         }
+    }
+
+    /// The restore seeds an empty workspace for a commit object whose
+    /// `snapshot_hash` is empty, but sliced the empty hash first and panicked,
+    /// so that branch was unreachable. `commit` cannot write such an object
+    /// itself; this edits one, as a damaged or foreign-written object would be.
+    #[tokio::test]
+    async fn checkout_of_a_commit_object_with_an_empty_snapshot_hash_does_not_panic() {
+        let tmp = setup_repo();
+        let repo_path = tmp.path();
+        let gfs = GfsRepository::new();
+        let hash = gfs
+            .commit(repo_path, make_new_commit("first", "snap-aabbcc"))
+            .await
+            .unwrap();
+        let (dir_part, file_part) = hash.split_at(2);
+        let object = repo_path
+            .join(GFS_DIR)
+            .join(OBJECTS_DIR)
+            .join(dir_part)
+            .join(file_part);
+        let mut commit: serde_json::Value =
+            serde_json::from_slice(&fs::read(&object).unwrap()).unwrap();
+        commit["snapshot_hash"] = serde_json::Value::from("");
+        fs::write(&object, serde_json::to_vec(&commit).unwrap()).unwrap();
+
+        gfs.checkout(repo_path, &hash).await.unwrap();
     }
 
     /// Needs a ref whose `stat` fails but whose bytes are writable -- the state a
