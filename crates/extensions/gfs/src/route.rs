@@ -7,7 +7,7 @@ use core::ffi::{c_char, c_int};
 use pgrx::pg_sys;
 use pgrx::PgList;
 
-use crate::base_plan;
+use crate::{plan_user_query, planning_nested};
 use crate::catalog::{
     bump_access, gfs_enqueue_copy, gfs_enqueue_partial, gfs_is_covered, gfs_lookup_clone,
     gfs_verify_source_rows,
@@ -49,7 +49,7 @@ pub(crate) unsafe fn gfs_route(
     if is_write {
         mark_write_target(parse);
     }
-    let stmt = base_plan(parse, qs, cursor, params); // cold plan, to inspect
+    let stmt = plan_user_query(parse, qs, cursor, params); // cold plan, to inspect
 
     let mut ctx =
         Ctx { hydrations: Vec::new(), federate_targets: Vec::new(), partials: Vec::new() };
@@ -95,7 +95,7 @@ pub(crate) unsafe fn gfs_route(
             && swap_clone_rtes_to_foreign(parse_copy) > 0
         {
             gfs_throttle(); // rate-limit source contact (the federated query hits prod)
-            return base_plan(parse_copy, qs, cursor, params);
+            return plan_user_query(parse_copy, qs, cursor, params);
         }
         // Writes never reach the swap above -> they whole-hydrate locally here, so an
         // UPDATE/DELETE applies to complete local data (source untouched).
@@ -114,19 +114,24 @@ pub(crate) unsafe fn gfs_route(
     }
     if did
         && !is_write
-        && !parse_copy.is_null()
-        && snapshot::may_run_under_planning_snapshot()
-        && !plan_reads_diverged(stmt)
-        && swap_clone_rtes_to_foreign(parse_copy) > 0
+        && (planning_nested() || snapshot::may_run_under_planning_snapshot())
     {
-        gfs_throttle();
-        return base_plan(parse_copy, qs, cursor, params);
+        if !parse_copy.is_null()
+            && !plan_reads_diverged(stmt)
+            && swap_clone_rtes_to_foreign(parse_copy) > 0
+        {
+            gfs_throttle();
+            return plan_user_query(parse_copy, qs, cursor, params);
+        }
+        if planning_nested() {
+            refuse_unseen_copy(&ctx);
+        }
     }
     for h in ctx.hydrations.iter().chain(&ctx.federate_targets).chain(&ctx.partials) {
         snapshot::note_copied(h.relid, &h.local_ref);
     }
     if did && !parse_copy.is_null() {
-        base_plan(parse_copy, qs, cursor, params)
+        plan_user_query(parse_copy, qs, cursor, params)
     } else {
         stmt // everything already owned/covered -> local
     }
@@ -139,6 +144,24 @@ unsafe fn plan_reads_diverged(stmt: *mut pg_sys::PlannedStmt) -> bool {
                 && (*rte).rtekind == pg_sys::RTEKind::RTE_RELATION
                 && relation_diverged((*rte).relid)
         })
+}
+
+// A query planned while another query is planned (an IMMUTABLE or STABLE function folded at plan time) runs under that planning snapshot, which predates the rows just copied.
+unsafe fn refuse_unseen_copy(ctx: &Ctx) {
+    let mut copied = ctx.hydrations.iter().chain(&ctx.federate_targets).chain(&ctx.partials);
+    let local_ref = copied
+        .clone()
+        .find(|h| relation_diverged(h.relid))
+        .or_else(|| copied.next())
+        .map(|h| h.local_ref.as_str())
+        .unwrap_or_default();
+    pgrx::error!(
+        "gfs: rows of {} were copied from the source while this query was planned, but the query \
+         runs under an earlier snapshot that cannot see them (an IMMUTABLE or STABLE function \
+         evaluated while its caller is planned). Run it again after SELECT gfs.warm('{}') has committed",
+        local_ref,
+        local_ref
+    );
 }
 
 /// A whole-table federate/own descriptor for the same relation as `h` (used when a
