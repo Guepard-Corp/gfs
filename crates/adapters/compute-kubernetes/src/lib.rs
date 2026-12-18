@@ -3203,6 +3203,7 @@ mod tests {
     /// Run the wrapped command in a real shell: it gets exactly `len` bytes,
     /// keeps its exit code, and the rest of the input is read even when the
     /// command quits early, so the writer never blocks.
+    #[cfg(unix)]
     #[test]
     fn a_stdin_bounded_command_reads_all_its_input_and_keeps_its_exit_code() {
         use std::io::Write;
