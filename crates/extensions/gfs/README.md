@@ -33,8 +33,9 @@ a fixed rule:
   selectivity against reality (overflow → federate), so a mis-estimate can never drag
   most of the table over.
 - **FEDERATE (join/agg)** — a join/aggregate with no key bound has its clone RTEs
-  **rewritten to the foreign tables** (recursively, incl. subqueries/CTEs), so
-  `postgres_fdw` **pushes the whole query to the source** and returns the result —
+  **rewritten to the foreign tables** (recursively, incl. subqueries, CTEs and
+  scalar/`EXISTS`/`IN` sublinks), so `postgres_fdw` **pushes the whole query to the
+  source** and returns the result —
   nothing is materialized locally.
 - **OWNED** — once a table is fully materialized (`gfs.warm`, or as ranges fill in),
   it is served locally even for federate-class queries — no source contact.

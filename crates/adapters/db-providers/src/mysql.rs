@@ -1,19 +1,27 @@
 //! MySQL provider: compute definition, connection string, and related behaviour.
 
+use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use gfs_domain::ports::compute::{ComputeDefinition, EnvVar, PortMapping};
+use gfs_domain::ports::compute::{ComputeDefinition, ComputeResources, EnvVar, PortMapping};
 use gfs_domain::ports::database_provider::{
     ConnectionParams, ContainerProvider, DataFormat, DatabaseProvider, DatabaseProviderArg,
     DatabaseProviderRegistry, ExportSpec, ImportSpec, ProviderError, Result, SIGTERM,
-    SchemaExtractionSpec, SupportedFeature,
+    SchemaExtractionSpec, StdinCommand, SupportedFeature,
 };
 
 const NAME: &str = "mysql";
 
 /// Default MySQL image (official image).
 const DEFAULT_IMAGE: &str = "mysql:latest";
+
+/// mysqldump writes extended INSERTs of up to 1 MB, and the server above runs
+/// with max_allowed_packet=256K, so its own dumps could not be loaded back
+/// (ERROR 1153 on any table of more than about 256 KB). Statements of at most
+/// 64 KB always fit; a single row larger than the limit could not have been
+/// inserted in the first place.
+const DUMP_FITS_SERVER: &str = "--net-buffer-length=64K";
 
 /// Path inside the container where MySQL stores data.
 const CONTAINER_DATA_DIR: &str = "/var/lib/mysql";
@@ -160,18 +168,16 @@ impl DatabaseProvider for MysqlProvider {
             .unwrap_or(DEFAULT_ROOT_PASSWORD);
         let db = params.get_env(ENV_DATABASE).unwrap_or(DEFAULT_DB);
 
-        // Build mysql command with connection parameters
+        // A script on stdin runs in batch mode and stops at the first failing
+        // statement, so `query` needs no flag of its own, beyond the output
+        // format below.
         let mut cmd = std::process::Command::new("mysql");
+        cmd.env("MYSQL_PWD", password);
         cmd.arg("-h").arg(&params.host);
         cmd.arg("-P").arg(params.port.to_string());
         cmd.arg("-u").arg("root");
-        cmd.arg(format!("-p{}", password));
+        cmd.args(table_output_flag(query, std::io::stdout().is_terminal()));
         cmd.arg(db);
-
-        // If a query is provided, execute it with -e; otherwise open interactive terminal
-        if let Some(q) = query {
-            cmd.arg("-e").arg(q);
-        }
 
         Ok(cmd)
     }
@@ -276,6 +282,13 @@ impl DatabaseProvider for MysqlProvider {
     }
 }
 
+/// `mysql -e` printed a table on a terminal and tab-separated rows when piped.
+/// A script on stdin always runs in batch mode, which is tab-separated, so ask
+/// for the table wherever `-e` gave one.
+fn table_output_flag(query: Option<&str>, stdout_is_terminal: bool) -> Option<&'static str> {
+    (query.is_some() && stdout_is_terminal).then_some("-t")
+}
+
 impl ContainerProvider for MysqlProvider {
     fn definition(&self) -> ComputeDefinition {
         let mut def = Self::definition_impl();
@@ -297,14 +310,12 @@ impl ContainerProvider for MysqlProvider {
         3306
     }
 
+    // No --max_connections here: the engine default (151) applies, and a
+    // database that needs another ceiling sets it through `[compute.params]`.
     fn default_args(&self) -> Vec<DatabaseProviderArg> {
         vec![
             DatabaseProviderArg {
                 name: "--skip-name-resolve".into(),
-                value: String::new(),
-            },
-            DatabaseProviderArg {
-                name: "--max_connections=5".into(),
                 value: String::new(),
             },
             DatabaseProviderArg {
@@ -390,6 +401,18 @@ impl ContainerProvider for MysqlProvider {
             .collect()
     }
 
+    /// One connection per 64 MiB of the class. Measured on a 1 GiB cap with
+    /// concurrent GROUP BYs: 150 sessions OOM-killed mysqld (which then stays
+    /// down), 32 left it holding 883 MiB it never returns, 16 held 494 MiB.
+    /// The floor keeps a 10-connection pool usable on any declaration.
+    fn params_for_resources(
+        &self,
+        resources: &ComputeResources,
+    ) -> std::collections::BTreeMap<String, String> {
+        let max_connections = (resources.memory_mb / 64).max(10);
+        [("max_connections".to_string(), max_connections.to_string())].into()
+    }
+
     fn default_signal(&self) -> u32 {
         SIGTERM
     }
@@ -437,7 +460,7 @@ impl ContainerProvider for MysqlProvider {
                     args: vec![],
                 },
                 command: format!(
-                    "mysqldump -h {host} -P {port} -u root -p'{password}' {db} > /data/export.sql",
+                    "mysqldump {DUMP_FITS_SERVER} -h {host} -P {port} -u root -p'{password}' {db} > /data/export.sql",
                     host = params.host,
                     port = params.port,
                     password = password,
@@ -509,6 +532,7 @@ impl ContainerProvider for MysqlProvider {
                     file = input_filename,
                 ),
                 input_filename: input_filename.to_string(),
+                atomic: false,
             }),
             other => Err(ProviderError::UnsupportedFormat(other.to_string())),
         }
@@ -530,6 +554,26 @@ impl ContainerProvider for MysqlProvider {
         ))
     }
 
+    fn query_in_instance_stdin_command(
+        &self,
+        sql: &str,
+        database: Option<&str>,
+    ) -> std::result::Result<StdinCommand, ProviderError> {
+        if sql.trim().is_empty() {
+            return Err(ProviderError::InvalidParams("empty SQL".into()));
+        }
+        let db = match database.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(name) => gfs_domain::utils::shell::shell_single_quote(name),
+            None => r#""${MYSQL_DATABASE:-mysql}""#.to_string(),
+        };
+        Ok(StdinCommand {
+            command: format!(
+                r#"MYSQL_PWD="${{MYSQL_ROOT_PASSWORD:-mysql}}" mysql -h 127.0.0.1 -u root --database={db}"#
+            ),
+            stdin: sql.to_string(),
+        })
+    }
+
     fn schema_extraction_spec(
         &self,
         params: &ConnectionParams,
@@ -549,8 +593,12 @@ impl ContainerProvider for MysqlProvider {
             .get("columns")
             .ok_or_else(|| ProviderError::InvalidParams("missing columns query".into()))?;
 
+        // `set -e`: a query that fails ends the script with the server's error
+        // and a non-zero exit, instead of an empty section that reads as a
+        // database with no tables. The DDL dump stays best effort (`|| true`).
         let command = format!(
-            r#"echo "GFS_SCHEMA_VERSION"
+            r#"set -e
+echo "GFS_SCHEMA_VERSION"
 MYSQL_PWD="{password}" mysql -h {host} -P {port} -u root -N -e "SELECT version();"
 echo "GFS_SCHEMA_SCHEMAS"
 MYSQL_PWD="{password}" mysql -h {host} -P {port} -u root -D {db} -N -e "$(cat <<'SCHEMAS_EOF'
@@ -609,6 +657,54 @@ pub fn register(registry: &impl DatabaseProviderRegistry) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_query_is_passed_on_stdin_never_in_the_command() {
+        let provider = MysqlProvider::new();
+        let sql = "SELECT 'secret-value' AS probe;";
+        let command = provider
+            .query_in_instance_stdin_command(sql, Some("catalog"))
+            .expect("stdin command");
+        assert_eq!(command.stdin, sql);
+        assert!(
+            command
+                .command
+                .contains("mysql -h 127.0.0.1 -u root --database='catalog'")
+        );
+        assert!(!command.command.contains("secret-value"));
+    }
+
+    #[test]
+    fn a_query_without_database_reads_the_default_database() {
+        let provider = MysqlProvider::new();
+        let command = provider
+            .query_in_instance_stdin_command("SELECT 1", None)
+            .expect("stdin command");
+        assert!(
+            command
+                .command
+                .contains(r#"--database="${MYSQL_DATABASE:-mysql}""#)
+        );
+    }
+
+    #[test]
+    fn a_database_name_starting_with_a_dash_stays_the_database_value() {
+        let provider = MysqlProvider::new();
+        let command = provider
+            .query_in_instance_stdin_command("SELECT 1", Some("--host=elsewhere"))
+            .expect("stdin command");
+        assert!(command.command.ends_with("--database='--host=elsewhere'"));
+    }
+
+    #[test]
+    fn an_empty_query_is_refused() {
+        let provider = MysqlProvider::new();
+        assert!(
+            provider
+                .query_in_instance_stdin_command("  ", None)
+                .is_err()
+        );
+    }
 
     #[test]
     fn connection_string_uses_defaults() {
@@ -691,6 +787,29 @@ mod tests {
     }
 
     #[test]
+    fn max_connections_follows_the_class_memory() {
+        let p = MysqlProvider::new();
+        let at = |mb| {
+            p.params_for_resources(&ComputeResources::try_new(250, mb).unwrap())
+                .get("max_connections")
+                .cloned()
+        };
+        assert_eq!(at(1024).as_deref(), Some("16"), "small-1gb");
+        assert_eq!(at(4096).as_deref(), Some("64"), "large-4gb");
+        assert_eq!(at(512).as_deref(), Some("10"), "floor");
+    }
+
+    #[test]
+    fn default_args_leave_max_connections_to_the_engine() {
+        let def = MysqlProvider::new().definition();
+        assert!(
+            !def.args.iter().any(|a| a.starts_with("--max_connections=")),
+            "a pinned ceiling applies to every class: {:?}",
+            def.args
+        );
+    }
+
+    #[test]
     fn render_param_overrides_emits_double_dash_flags() {
         let provider = MysqlProvider::new();
         let mut params = std::collections::BTreeMap::new();
@@ -708,8 +827,7 @@ mod tests {
         let mut params = std::collections::BTreeMap::new();
         params.insert("max_connections".to_string(), "200".to_string());
         let def = provider.definition_with_overrides(&params);
-        // Default ships --max_connections=5; the override flag is appended last,
-        // and mysqld honours the last occurrence.
+        // The override flag is appended last, and mysqld honours the last occurrence.
         assert_eq!(def.args.len(), base_len + 1);
         assert_eq!(def.args.last(), Some(&"--max_connections=200".to_string()));
     }
@@ -767,6 +885,12 @@ mod tests {
             ],
         };
         let spec = provider.export_spec(&params, "sql").unwrap();
+        // Statements small enough for the server's 256K max_allowed_packet.
+        assert!(
+            spec.command.contains("--net-buffer-length=64K"),
+            "{}",
+            spec.command
+        );
         assert!(spec.command.contains("mysqldump"));
         assert!(spec.command.contains("-h 172.17.0.3"));
         assert!(spec.command.contains("-P 3306"));
@@ -815,5 +939,43 @@ mod tests {
         };
         let spec = provider.export_spec(&params, "sql").unwrap();
         assert_eq!(spec.definition.image, provider.definition().image);
+    }
+
+    #[test]
+    fn a_script_on_stdin_prints_a_table_on_a_terminal_as_dash_e_did() {
+        assert_eq!(table_output_flag(Some("select 1"), true), Some("-t"));
+        // Piped, `-e` printed tab-separated rows, and so does a script.
+        assert_eq!(table_output_flag(Some("select 1"), false), None);
+        // An interactive session formats its own output.
+        assert_eq!(table_output_flag(None, true), None);
+    }
+
+    #[test]
+    fn query_client_command_keeps_the_password_and_sql_off_the_command_line() {
+        let params = ConnectionParams {
+            host: "127.0.0.1".to_string(),
+            port: 3306,
+            env: vec![(ENV_ROOT_PASSWORD.to_string(), "pw-on-argv".to_string())],
+        };
+        for query in [Some("SELECT 'sql-on-argv'"), None] {
+            let cmd = MysqlProvider::new()
+                .query_client_command(&params, query)
+                .unwrap();
+            let args: Vec<_> = cmd.get_args().map(|a| a.to_string_lossy()).collect();
+            assert_eq!(cmd.get_program(), "mysql");
+            assert!(!args.iter().any(|a| a.contains("pw-on-argv")), "{args:?}");
+            assert!(!args.iter().any(|a| a.contains("sql-on-argv")), "{args:?}");
+            assert!(
+                !args.iter().any(|a| a.starts_with("-p") || a == "-e"),
+                "{args:?}"
+            );
+            assert_eq!(
+                cmd.get_envs()
+                    .find(|(k, _)| *k == "MYSQL_PWD")
+                    .and_then(|(_, v)| v)
+                    .map(|v| v.to_string_lossy().into_owned()),
+                Some("pw-on-argv".to_string())
+            );
+        }
     }
 }

@@ -19,6 +19,17 @@ const DEFAULT_PORT: u16 = 9200;
 const CONTAINER_DATA_DIR: &str = "/usr/share/elasticsearch/data";
 
 const ENV_PASSWORD: &str = "ELASTIC_PASSWORD";
+const ENV_JAVA_OPTS: &str = "ES_JAVA_OPTS";
+/// Heap when nothing is declared, kept as it always was.
+const DEFAULT_HEAP_MB: u32 = 512;
+/// Above ~32 GiB the JVM loses compressed object pointers.
+const MAX_HEAP_MB: u32 = 31 * 1024;
+/// What the node needs beside its heap at idle, measured under a no-swap
+/// limit: heap plus 520-580 MiB, rounded up for load.
+const OFF_HEAP_MB: u32 = 800;
+const MIN_HEAP_MB: u32 = 256;
+/// Below this no heap left the node enough to boot under a no-swap limit.
+const MIN_MEMORY_MB: u32 = 1024;
 const USER: &str = "elastic";
 const NAME_PREFIX: &str = "gfs-elasticsearch";
 const ELASTICSEARCH_UID: i64 = 1000;
@@ -86,7 +97,7 @@ impl ElasticsearchProvider {
                 env("xpack.security.enabled", "true"),
                 env("xpack.security.http.ssl.enabled", "false"),
                 env("discovery.type", "single-node"),
-                env("ES_JAVA_OPTS", "-Xms512m -Xmx512m"),
+                env(ENV_JAVA_OPTS, &heap_opts(DEFAULT_HEAP_MB)),
             ],
             ports: vec![PortMapping {
                 compute_port: DEFAULT_PORT,
@@ -106,6 +117,7 @@ impl ElasticsearchProvider {
                 }),
                 readiness_command: Some(READINESS_PROBE.to_string()),
                 host_user_group: Some(ROOT_GROUP),
+                ..InstanceProfile::default()
             },
         }
     }
@@ -300,6 +312,10 @@ impl DatabaseProvider for ElasticsearchProvider {
     }
 }
 
+fn heap_opts(heap_mb: u32) -> String {
+    format!("-Xms{heap_mb}m -Xmx{heap_mb}m")
+}
+
 impl ContainerProvider for ElasticsearchProvider {
     fn definition(&self) -> ComputeDefinition {
         Self::definition_impl()
@@ -323,6 +339,34 @@ impl ContainerProvider for ElasticsearchProvider {
 
     fn data_dir_owner(&self) -> Option<&'static str> {
         Some("1000:0")
+    }
+
+    /// Heap sized to fit under the container's memory limit: what is left
+    /// after the off-heap share, at least 256m, at most half (Elastic's
+    /// ceiling). A fixed 512m heap was OOM-killed at boot under a 1 GiB
+    /// no-swap limit.
+    fn fit_to_resources(&self, definition: &mut ComputeDefinition) {
+        let Some(declared) = definition.resources.filter(|r| r.memory_mb > 0) else {
+            return;
+        };
+        let memory = declared.memory_mb;
+        let heap = memory
+            .saturating_sub(OFF_HEAP_MB)
+            .max(MIN_HEAP_MB)
+            .min(memory / 2)
+            .min(MAX_HEAP_MB);
+        let heap = heap_opts(heap);
+        for variable in definition
+            .env
+            .iter_mut()
+            .filter(|v| v.name == ENV_JAVA_OPTS)
+        {
+            variable.default = Some(heap.clone());
+        }
+    }
+
+    fn minimum_memory_mb(&self) -> Option<u32> {
+        Some(MIN_MEMORY_MB)
     }
 
     fn container_startup_probes(&self) -> &'static [&'static str] {
@@ -404,6 +448,7 @@ impl ContainerProvider for ElasticsearchProvider {
             definition: Self::tool_sidecar(params)?,
             command,
             input_filename: input_filename.to_string(),
+            atomic: false,
         })
     }
 
@@ -470,6 +515,33 @@ mod tests {
             Some("-Xms512m -Xmx512m")
         );
         assert_eq!(value_of("ELASTIC_PASSWORD"), None);
+    }
+
+    fn java_opts_for(memory_mb: Option<u32>) -> Option<String> {
+        let provider = ElasticsearchProvider::new();
+        let mut definition = provider.definition();
+        definition.resources = memory_mb
+            .map(|mb| gfs_domain::ports::compute::ComputeResources::try_new(250, mb).unwrap());
+        provider.fit_to_resources(&mut definition);
+        definition
+            .env
+            .iter()
+            .find(|variable| variable.name == "ES_JAVA_OPTS")
+            .and_then(|variable| variable.default.clone())
+    }
+
+    #[test]
+    fn the_heap_leaves_room_off_heap_and_never_exceeds_half() {
+        let heap = |mb| java_opts_for(Some(mb));
+        assert_eq!(heap(1024).as_deref(), Some("-Xms256m -Xmx256m"));
+        assert_eq!(heap(2048).as_deref(), Some("-Xms1024m -Xmx1024m"));
+        assert_eq!(heap(4096).as_deref(), Some("-Xms2048m -Xmx2048m"));
+        assert_eq!(heap(128 * 1024).as_deref(), Some("-Xms31744m -Xmx31744m"));
+    }
+
+    #[test]
+    fn without_a_declaration_the_heap_stays_512m() {
+        assert_eq!(java_opts_for(None).as_deref(), Some("-Xms512m -Xmx512m"));
     }
 
     #[test]
@@ -999,6 +1071,13 @@ printf '{"errors":%s}' "${BULK_ERRORS:-false}"
         assert!(spec.command.contains("base='http://db.example.com:19200'"));
         assert!(spec.command.contains("/_mapping"));
         assert!(spec.command.contains("scroll=2m"));
+        for reader in ["sed -n '1{", "awk -v index_name="] {
+            assert!(
+                spec.command
+                    .contains(&format!("fold -b -w 8388608 \"$work/page\" | {reader}")),
+                "{reader} reads the page unfolded"
+            );
+        }
         assert!(
             spec.command
                 .contains("gzip -c \"$work/dump.ndjson\" > /data/dump.ndjson.gz")
@@ -1063,19 +1142,26 @@ printf '{"errors":%s}' "${BULK_ERRORS:-false}"
         let program = directory.path().join("hits.awk");
         let input = directory.path().join("page.json");
         std::fs::write(&program, HITS_AWK).unwrap();
-        std::fs::write(&input, page).unwrap();
+        let expected = "{\"index\":{\"_index\":\"tickets\",\"_id\":\"t\\\"1\"}}\n{\"a\":\"x}\",\"b\":[1,{\"c\":2}]}\n";
 
-        let output = std::process::Command::new("awk")
-            .args(["-v", "index_name=tickets", "-f"])
-            .arg(&program)
-            .arg(&input)
-            .output()
-            .unwrap();
+        // The export folds a page into short lines; wherever they break, the
+        // output must be the one of the page read whole.
+        let folded: Vec<String> = page
+            .as_bytes()
+            .chunks(5)
+            .map(|chunk| String::from_utf8(chunk.to_vec()).unwrap())
+            .collect();
+        for input_text in [page.to_string(), folded.join("\n")] {
+            std::fs::write(&input, input_text).unwrap();
+            let output = std::process::Command::new("awk")
+                .args(["-v", "index_name=tickets", "-f"])
+                .arg(&program)
+                .arg(&input)
+                .output()
+                .unwrap();
 
-        assert_eq!(
-            String::from_utf8(output.stdout).unwrap(),
-            "{\"index\":{\"_index\":\"tickets\",\"_id\":\"t\\\"1\"}}\n{\"a\":\"x}\",\"b\":[1,{\"c\":2}]}\n"
-        );
+            assert_eq!(String::from_utf8(output.stdout).unwrap(), expected);
+        }
     }
 
     #[test]

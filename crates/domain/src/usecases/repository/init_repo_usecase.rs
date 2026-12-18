@@ -8,9 +8,11 @@ use crate::utils::credential_env;
 use crate::utils::current_user;
 use crate::utils::data_dir;
 
+use super::startup_probes::wait_until_healthy;
 use crate::model::config::{EnvironmentConfig, GfsConfig, RuntimeConfig};
 use crate::ports::compute::{
-    Compute, ComputeDefinition, ComputeError, ComputeResources, RuntimeDescriptor, StartOptions,
+    Compute, ComputeDefinition, ComputeError, ComputeResources, InstanceId, RuntimeDescriptor,
+    StartOptions,
 };
 use crate::ports::database_provider::DatabaseProviderRegistry;
 use crate::ports::repository::{Repository, RepositoryError};
@@ -33,11 +35,32 @@ pub enum InitRepoError {
     #[error("database_version is required when database_provider is set")]
     DatabaseVersionRequired,
 
+    #[error(
+        "{provider} needs at least {minimum} MiB of memory to run under a memory limit; {declared} MiB was declared"
+    )]
+    BelowMinimumMemory {
+        provider: String,
+        declared: u32,
+        minimum: u32,
+    },
+
     #[error("'{version}' is not a supported {provider} version. Supported: {supported}")]
     UnsupportedDatabaseVersion {
         provider: String,
         version: String,
         supported: String,
+    },
+
+    #[error("the {provider} database never started accepting connections: {source}")]
+    NotReady {
+        provider: String,
+        source: ComputeError,
+    },
+
+    #[error("{cause}\n{leftover}")]
+    LeftBehind {
+        cause: Box<InitRepoError>,
+        leftover: String,
     },
 }
 
@@ -112,6 +135,12 @@ pub struct ProvisionSpec {
     /// runtime units. Recorded with the repository so every rebuild re-applies
     /// it instead of re-deriving it.
     pub resources: Option<ComputeResources>,
+    /// Engine settings in effect from first boot (e.g. `max_connections`),
+    /// merged over any `[compute.params]` and recorded there, so every rebuild
+    /// re-applies them.
+    pub params: std::collections::BTreeMap<String, String>,
+    pub instance_name: Option<String>,
+    pub extension: Option<crate::ports::instance_extension::InstanceExtension>,
 }
 
 impl<R: DatabaseProviderRegistry> InitRepositoryUseCase<R> {
@@ -147,7 +176,6 @@ impl<R: DatabaseProviderRegistry> InitRepositoryUseCase<R> {
     /// replaces.
     async fn refuse_a_workspace_the_container_cannot_see(
         &self,
-        repo_path: &std::path::Path,
         compute: &std::sync::Arc<dyn Compute>,
         id: &crate::ports::compute::InstanceId,
         container: &dyn crate::ports::database_provider::ContainerProvider,
@@ -235,11 +263,8 @@ impl<R: DatabaseProviderRegistry> InitRepositoryUseCase<R> {
              capture 0 bytes and restore as an empty database. Create the repository \
              under a path your container runtime shares — on colima or Docker Desktop \
              that means your home directory rather than somewhere like /private/tmp — \
-             and run `gfs init` again. Repository left at {} for you to remove.",
+             and run `gfs init` again.",
             workspace.display(),
-            std::fs::canonicalize(repo_path)
-                .unwrap_or_else(|_| repo_path.to_path_buf())
-                .display()
         )))
     }
 
@@ -270,6 +295,10 @@ impl<R: DatabaseProviderRegistry> InitRepositoryUseCase<R> {
         // reached it without either check, accepting `sqlite 4` and writing it
         // to config.toml permanently while the CLI refused the same input.
         if let Some(name) = database_provider.as_deref() {
+            let has_version = database_version.as_deref().is_some_and(|v| !v.is_empty());
+            if !has_version && image.is_none() {
+                return Err(InitRepoError::DatabaseVersionRequired);
+            }
             let resolved = self
                 .registry
                 .list()
@@ -288,12 +317,27 @@ impl<R: DatabaseProviderRegistry> InitRepositoryUseCase<R> {
                     });
                 }
             }
+
+            let minimum = resolved.container().and_then(|c| c.minimum_memory_mb());
+            if let (Some(declared), Some(minimum)) = (provision.resources, minimum)
+                && declared.memory_mb < minimum
+            {
+                return Err(InitRepoError::BelowMinimumMemory {
+                    provider: resolved.name().to_string(),
+                    declared: declared.memory_mb,
+                    minimum,
+                });
+            }
         }
 
         self.repository.init(&path, mount_point).await?;
 
-        if let Some(provider) = database_provider {
-            self.deploy_database(
+        let Some(provider) = database_provider else {
+            return Ok(());
+        };
+        let mut provisioned = None;
+        let deployed = self
+            .deploy_database(
                 &path,
                 provider,
                 database_version,
@@ -302,11 +346,44 @@ impl<R: DatabaseProviderRegistry> InitRepositoryUseCase<R> {
                 display_name,
                 image,
                 provision,
+                &mut provisioned,
             )
-            .await?;
+            .await;
+        match deployed {
+            Ok(()) => Ok(()),
+            Err(cause) => Err(self.roll_back(&path, provisioned, cause).await),
         }
+    }
 
-        Ok(())
+    async fn roll_back(
+        &self,
+        repo_path: &std::path::Path,
+        provisioned: Option<InstanceId>,
+        cause: InitRepoError,
+    ) -> InitRepoError {
+        if let (Some(id), Some(compute)) = (provisioned, self.compute.as_ref())
+            && let Err(e) = compute.remove_instance(&id).await
+        {
+            return InitRepoError::LeftBehind {
+                cause: Box::new(cause),
+                leftover: format!(
+                    "the database instance '{id}' could not be removed ({e}); run `gfs destroy` \
+                     in {} to remove it and the repository, then run `gfs init` again",
+                    repo_path.display()
+                ),
+            };
+        }
+        match self.repository.discard(repo_path).await {
+            Ok(()) => cause,
+            Err(e) => InitRepoError::LeftBehind {
+                cause: Box::new(cause),
+                leftover: format!(
+                    "the repository could not be removed ({e}); delete {} before running \
+                     `gfs init` again",
+                    repo_path.join(crate::model::layout::GFS_DIR).display()
+                ),
+            },
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -320,6 +397,7 @@ impl<R: DatabaseProviderRegistry> InitRepositoryUseCase<R> {
         display_name: Option<String>,
         image: Option<String>,
         provision: ProvisionSpec,
+        provisioned: &mut Option<InstanceId>,
     ) -> std::result::Result<(), InitRepoError> {
         let list = self.registry.list();
         let matched_name = list
@@ -386,7 +464,23 @@ impl<R: DatabaseProviderRegistry> InitRepositoryUseCase<R> {
             .require_container()
             .map_err(|e| InitRepoError::Compute(ComputeError::Internal(e.to_string())))?;
 
-        let params = crate::model::config::GfsConfig::load_compute_params(repo_path);
+        // Class-derived settings first, so explicit ones win.
+        let mut params = provision
+            .resources
+            .map(|r| container.params_for_resources(&r))
+            .unwrap_or_default();
+        params.extend(GfsConfig::load_compute_params(repo_path));
+        params.extend(provision.params.clone());
+        if !params.is_empty() {
+            // Best-effort like the resources record below: a database running
+            // with the right settings beats a failed deploy.
+            if let Err(e) = GfsConfig::record_compute_params(repo_path, params.clone()) {
+                tracing::warn!(
+                    error = %e,
+                    "could not record the engine settings; rebuilds will not re-apply them"
+                );
+            }
+        }
         let mut definition = container.definition_with_overrides(&params);
         let image_override = image.clone();
         match image {
@@ -465,6 +559,12 @@ impl<R: DatabaseProviderRegistry> InitRepositoryUseCase<R> {
         gfs_labels.extend(provision.labels);
         definition.labels = gfs_labels;
         definition.resources = provision.resources;
+        if let Some(extension) = &provision.extension {
+            extension.validate(&definition.data_dir)?;
+        }
+        definition.profile.instance_name = provision.instance_name;
+        definition.profile.extension = provision.extension.clone();
+        container.fit_to_resources(&mut definition);
 
         // Record the spec with the repository before the container is built.
         // A declaration applied only at first provision is not a guarantee:
@@ -487,6 +587,13 @@ impl<R: DatabaseProviderRegistry> InitRepositoryUseCase<R> {
                 error = %e,
                 "could not record the discovery labels; rebuilds will not re-apply them"
             );
+        }
+        if provision.extension.is_some() {
+            GfsConfig::record_compute_extension(repo_path, provision.extension).map_err(|e| {
+                InitRepoError::Compute(ComputeError::Internal(format!(
+                    "could not record the instance extension: {e}"
+                )))
+            })?;
         }
         if image_override.is_some() {
             GfsConfig::record_compute_image(repo_path, image_override).map_err(|e| {
@@ -522,6 +629,7 @@ impl<R: DatabaseProviderRegistry> InitRepositoryUseCase<R> {
         }
 
         let id = compute.provision(&definition).await?;
+        *provisioned = Some(id.clone());
         let runtime = compute
             .describe_runtime()
             .await
@@ -564,9 +672,21 @@ impl<R: DatabaseProviderRegistry> InitRepositoryUseCase<R> {
         // nothing reclaims it. Seen live when a Kubernetes API timeout failed a
         // first start.
         compute.start(&id, StartOptions::default()).await?;
+        // Started is not ready: the published port accepts before the database
+        // does, and a query or commit right after init would find it starting up.
+        wait_until_healthy(
+            &**compute,
+            &id,
+            container.container_startup_probes(),
+            container.container_startup_probe_attempts(),
+        )
+        .await
+        .map_err(|source| InitRepoError::NotReady {
+            provider: provider.name().to_string(),
+            source,
+        })?;
 
         self.refuse_a_workspace_the_container_cannot_see(
-            repo_path,
             compute,
             &id,
             container,
@@ -593,9 +713,10 @@ mod tests {
     use async_trait::async_trait;
 
     use crate::adapters::gfs_repository::GfsRepository;
-    use crate::model::config::{EnvironmentConfig, RuntimeConfig};
+    use crate::model::config::{EnvironmentConfig, GfsConfig, RuntimeConfig};
     use crate::ports::compute::{
-        Compute, ComputeDefinition, InstanceId, InstanceState, InstanceStatus, StartOptions,
+        Compute, ComputeDefinition, ComputeResources, InstanceId, InstanceState, InstanceStatus,
+        StartOptions,
     };
     use crate::ports::database_provider::{
         ConnectionParams, ContainerProvider, DatabaseProvider, DatabaseProviderArg,
@@ -620,6 +741,9 @@ mod tests {
             _: &std::path::Path,
             _: Option<String>,
         ) -> crate::ports::repository::Result<()> {
+            Ok(())
+        }
+        async fn discard(&self, _: &std::path::Path) -> crate::ports::repository::Result<()> {
             Ok(())
         }
         async fn get_workspace_data_dir_for_head(
@@ -768,6 +892,9 @@ mod tests {
         /// assert that the use case threads them through to `provision`.
         provisioned_labels: std::sync::Mutex<Option<std::collections::BTreeMap<String, String>>>,
         provisioned_env: std::sync::Mutex<Vec<crate::ports::compute::EnvVar>>,
+        /// Captures the args of the last provisioned definition.
+        provisioned_args: std::sync::Mutex<Vec<String>>,
+        provisioned_profile: std::sync::Mutex<Option<crate::ports::compute::InstanceProfile>>,
         /// What `get_instance_data_mount_host_path` reports. `None` is the shape
         /// Kubernetes has: no host path is bound at all.
         bound_host_path: Option<PathBuf>,
@@ -776,6 +903,12 @@ mod tests {
         exec_stdout: Option<String>,
         /// Whether `start` fails, as a Kubernetes API timeout fails it.
         start_fails: bool,
+        /// How many times the `ready` startup probe fails before it succeeds.
+        probe_failures: u32,
+        /// How many times the `ready` startup probe has run.
+        probes_run: std::sync::atomic::AtomicU32,
+        remove_fails: bool,
+        removed: std::sync::Mutex<Vec<String>>,
     }
 
     #[async_trait]
@@ -786,6 +919,8 @@ mod tests {
         ) -> crate::ports::compute::Result<InstanceId> {
             *self.provisioned_labels.lock().unwrap() = Some(definition.labels.clone());
             *self.provisioned_env.lock().unwrap() = definition.env.clone();
+            *self.provisioned_args.lock().unwrap() = definition.args.clone();
+            *self.provisioned_profile.lock().unwrap() = Some(definition.profile.clone());
             Ok(InstanceId("mock".into()))
         }
         async fn start(
@@ -885,9 +1020,19 @@ mod tests {
         async fn exec(
             &self,
             _id: &InstanceId,
-            _command: &str,
+            command: &str,
             _user: Option<&str>,
         ) -> crate::ports::compute::Result<crate::ports::compute::ExecOutput> {
+            if command == "ready" {
+                let run = self
+                    .probes_run
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                return Ok(crate::ports::compute::ExecOutput {
+                    exit_code: i32::from(run < self.probe_failures),
+                    stdout: String::new(),
+                    stderr: "the database system is starting up".into(),
+                });
+            }
             match self.exec_stdout.as_ref() {
                 Some(out) => Ok(crate::ports::compute::ExecOutput {
                     exit_code: 0,
@@ -897,7 +1042,11 @@ mod tests {
                 None => Err(ComputeError::Internal("exec not supported".into())),
             }
         }
-        async fn remove_instance(&self, _id: &InstanceId) -> crate::ports::compute::Result<()> {
+        async fn remove_instance(&self, id: &InstanceId) -> crate::ports::compute::Result<()> {
+            if self.remove_fails {
+                return Err(ComputeError::Internal("k8s API timeout".into()));
+            }
+            self.removed.lock().unwrap().push(id.0.clone());
             Ok(())
         }
         async fn get_task_connection_info(
@@ -925,7 +1074,10 @@ mod tests {
         }
     }
 
-    struct MockProvider;
+    /// `probes` are its startup probes; empty for every test but the readiness ones.
+    struct MockProvider {
+        probes: &'static [&'static str],
+    }
 
     impl DatabaseProvider for MockProvider {
         fn name(&self) -> &str {
@@ -979,15 +1131,46 @@ mod tests {
         fn default_args(&self) -> Vec<DatabaseProviderArg> {
             vec![]
         }
+        fn render_param_overrides(
+            &self,
+            params: &std::collections::BTreeMap<String, String>,
+        ) -> Vec<DatabaseProviderArg> {
+            params
+                .iter()
+                .map(|(k, v)| DatabaseProviderArg {
+                    name: "-c".into(),
+                    value: format!("{k}={v}"),
+                })
+                .collect()
+        }
+        fn params_for_resources(
+            &self,
+            resources: &ComputeResources,
+        ) -> std::collections::BTreeMap<String, String> {
+            [(
+                "max_connections".to_string(),
+                (resources.memory_mb / 32).to_string(),
+            )]
+            .into()
+        }
         fn default_signal(&self) -> u32 {
             SIGTERM
         }
         fn prepare_for_snapshot(&self, _: &ConnectionParams) -> RegistryResult<Vec<String>> {
             Ok(vec![])
         }
+        fn container_startup_probes(&self) -> &'static [&'static str] {
+            self.probes
+        }
+        fn minimum_memory_mb(&self) -> Option<u32> {
+            Some(1024)
+        }
     }
 
-    struct MockRegistry;
+    /// Serves postgres with `probes` as its startup probes.
+    struct MockRegistry {
+        probes: &'static [&'static str],
+    }
 
     impl DatabaseProviderRegistry for MockRegistry {
         fn register(&self, _: Arc<dyn DatabaseProvider>) -> RegistryResult<()> {
@@ -995,7 +1178,9 @@ mod tests {
         }
         fn get(&self, name: &str) -> Option<Arc<dyn DatabaseProvider>> {
             if name.eq_ignore_ascii_case("postgres") {
-                Some(Arc::new(MockProvider))
+                Some(Arc::new(MockProvider {
+                    probes: self.probes,
+                }))
             } else {
                 None
             }
@@ -1102,8 +1287,11 @@ mod tests {
             ..Default::default()
         });
 
-        let usecase =
-            InitRepositoryUseCase::new(repository.clone(), Some(compute), Arc::new(MockRegistry));
+        let usecase = InitRepositoryUseCase::new(
+            repository.clone(),
+            Some(compute),
+            Arc::new(MockRegistry { probes: &[] }),
+        );
         let result = usecase
             .run(
                 dir.path().to_path_buf(),
@@ -1151,8 +1339,11 @@ mod tests {
             ..Default::default()
         });
 
-        let usecase =
-            InitRepositoryUseCase::new(repository.clone(), Some(compute), Arc::new(MockRegistry));
+        let usecase = InitRepositoryUseCase::new(
+            repository.clone(),
+            Some(compute),
+            Arc::new(MockRegistry { probes: &[] }),
+        );
         let result = usecase
             .run(
                 dir.path().to_path_buf(),
@@ -1229,7 +1420,7 @@ mod tests {
         let usecase = InitRepositoryUseCase::new(
             Arc::new(MockRepository::default()),
             None,
-            Arc::new(MockRegistry),
+            Arc::new(MockRegistry { probes: &[] }),
         );
         let dir = tempfile::tempdir().unwrap();
         let err = usecase
@@ -1253,11 +1444,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_declaration_below_the_engine_minimum_is_refused() {
+        let repository = Arc::new(MockRepository::default());
+        let usecase =
+            InitRepositoryUseCase::new(repository, None, Arc::new(MockRegistry { probes: &[] }));
+        let dir = tempfile::tempdir().unwrap();
+        let declare = |mb| ProvisionSpec {
+            resources: Some(ComputeResources::try_new(250, mb).unwrap()),
+            ..Default::default()
+        };
+        let run = |spec| {
+            usecase.run(
+                dir.path().to_path_buf(),
+                None,
+                Some("postgres".into()),
+                Some("17".into()),
+                None,
+                DatabaseCredentials::default(),
+                None,
+                None,
+                spec,
+            )
+        };
+
+        let err = run(declare(512))
+            .await
+            .expect_err("512 MiB is below the floor");
+        assert!(
+            matches!(
+                err,
+                InitRepoError::BelowMinimumMemory {
+                    declared: 512,
+                    minimum: 1024,
+                    ..
+                }
+            ),
+            "got: {err}"
+        );
+        // At the floor the check passes; this mock has no compute, so init stops there.
+        let err = run(declare(1024)).await.expect_err("no compute");
+        assert!(matches!(err, InitRepoError::Compute(_)), "got: {err}");
+    }
+
+    #[tokio::test]
     async fn init_without_database_provider() {
         let usecase = InitRepositoryUseCase::new(
             Arc::new(MockRepository::default()),
             None,
-            Arc::new(MockRegistry),
+            Arc::new(MockRegistry { probes: &[] }),
         );
         let dir = tempfile::tempdir().unwrap();
         let result = usecase
@@ -1276,12 +1510,68 @@ mod tests {
         assert!(result.is_ok());
     }
 
+    async fn init_against(compute: Arc<MockCompute>) -> Result<(), InitRepoError> {
+        let usecase = InitRepositoryUseCase::new(
+            Arc::new(MockRepository::default()),
+            Some(compute),
+            Arc::new(MockRegistry { probes: &["ready"] }),
+        );
+        let dir = tempfile::tempdir().unwrap();
+        usecase
+            .run(
+                dir.path().to_path_buf(),
+                None,
+                Some("postgres".into()),
+                Some("17".into()),
+                None,
+                DatabaseCredentials::default(),
+                None,
+                None,
+                Default::default(),
+            )
+            .await
+            .map(|_| ())
+    }
+
+    /// A started container is not a ready database: a commit straight after init
+    /// found Postgres "starting up" when init returned on the container starting.
+    #[tokio::test]
+    async fn init_returns_only_once_the_database_answers() {
+        let compute = Arc::new(MockCompute {
+            probe_failures: 3,
+            ..Default::default()
+        });
+        init_against(compute.clone()).await.expect("init");
+        assert_eq!(
+            compute.probes_run.load(std::sync::atomic::Ordering::SeqCst),
+            4,
+            "init must probe until the probe succeeds"
+        );
+    }
+
+    #[tokio::test]
+    async fn init_fails_when_the_database_never_answers() {
+        let compute = Arc::new(MockCompute {
+            probe_failures: u32::MAX,
+            ..Default::default()
+        });
+        let err = init_against(compute)
+            .await
+            .expect_err("init must not succeed");
+        assert!(
+            err.to_string()
+                .contains("the postgres database never started")
+                && err.to_string().contains("startup probe failed"),
+            "unexpected error: {err}"
+        );
+    }
+
     #[tokio::test]
     async fn init_with_database_provider() {
         let usecase = InitRepositoryUseCase::new(
             Arc::new(MockRepository::default()),
             Some(Arc::new(MockCompute::default())),
-            Arc::new(MockRegistry),
+            Arc::new(MockRegistry { probes: &[] }),
         );
         let dir = tempfile::tempdir().unwrap();
         let result = usecase
@@ -1300,18 +1590,17 @@ mod tests {
         assert!(result.is_ok());
     }
 
-    /// A start that fails after provisioning created the instance still leaves
-    /// the repository naming it, so a destroy can find and remove it.
     #[tokio::test]
-    async fn a_failed_start_leaves_the_instance_recorded() {
+    async fn a_failed_start_whose_instance_cannot_be_removed_leaves_the_instance_recorded() {
         let repository = Arc::new(MockRepository::default());
         let usecase = InitRepositoryUseCase::new(
             repository.clone(),
             Some(Arc::new(MockCompute {
                 start_fails: true,
+                remove_fails: true,
                 ..Default::default()
             })),
-            Arc::new(MockRegistry),
+            Arc::new(MockRegistry { probes: &[] }),
         );
         let dir = tempfile::tempdir().unwrap();
 
@@ -1344,7 +1633,7 @@ mod tests {
         let usecase = InitRepositoryUseCase::new(
             Arc::new(MockRepository::default()),
             Some(compute.clone()),
-            Arc::new(MockRegistry),
+            Arc::new(MockRegistry { probes: &[] }),
         );
         let dir = tempfile::tempdir().unwrap();
 
@@ -1401,12 +1690,112 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn provision_params_apply_from_first_boot_and_are_recorded() {
+        let compute = Arc::new(MockCompute::default());
+        let usecase = InitRepositoryUseCase::new(
+            Arc::new(MockRepository::default()),
+            Some(compute.clone()),
+            Arc::new(MockRegistry { probes: &[] }),
+        );
+        let dir = tempfile::tempdir().unwrap();
+        crate::repo_utils::repo_layout::init_repo_layout(dir.path(), None).unwrap();
+
+        let params: std::collections::BTreeMap<String, String> =
+            [("max_connections".to_string(), "60".to_string())].into();
+        usecase
+            .run(
+                dir.path().to_path_buf(),
+                None,
+                Some("postgres".into()),
+                Some("17".into()),
+                None,
+                DatabaseCredentials::default(),
+                None,
+                None,
+                ProvisionSpec {
+                    params,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        let args = compute.provisioned_args.lock().unwrap().clone();
+        assert!(
+            args.windows(2).any(|w| w == ["-c", "max_connections=60"]),
+            "first boot must carry the setting: {args:?}"
+        );
+        assert_eq!(
+            GfsConfig::load_compute_params(dir.path())
+                .get("max_connections")
+                .map(String::as_str),
+            Some("60"),
+            "a rebuild reads [compute.params], so the setting must be recorded there"
+        );
+    }
+
+    async fn first_boot_args(provision: ProvisionSpec) -> (Vec<String>, Option<String>) {
+        let compute = Arc::new(MockCompute::default());
+        let usecase = InitRepositoryUseCase::new(
+            Arc::new(MockRepository::default()),
+            Some(compute.clone()),
+            Arc::new(MockRegistry { probes: &[] }),
+        );
+        let dir = tempfile::tempdir().unwrap();
+        crate::repo_utils::repo_layout::init_repo_layout(dir.path(), None).unwrap();
+        usecase
+            .run(
+                dir.path().to_path_buf(),
+                None,
+                Some("postgres".into()),
+                Some("17".into()),
+                None,
+                DatabaseCredentials::default(),
+                None,
+                None,
+                provision,
+            )
+            .await
+            .unwrap();
+        let args = compute.provisioned_args.lock().unwrap().clone();
+        let recorded = GfsConfig::load_compute_params(dir.path())
+            .get("max_connections")
+            .cloned();
+        (args, recorded)
+    }
+
+    #[tokio::test]
+    async fn the_class_sets_the_ceiling_and_an_explicit_param_overrides_it() {
+        let small = Some(ComputeResources::try_new(250, 1024).unwrap());
+
+        let (args, recorded) = first_boot_args(ProvisionSpec {
+            resources: small,
+            ..Default::default()
+        })
+        .await;
+        assert!(
+            args.windows(2).any(|w| w == ["-c", "max_connections=32"]),
+            "{args:?}"
+        );
+        assert_eq!(recorded.as_deref(), Some("32"));
+
+        let (args, recorded) = first_boot_args(ProvisionSpec {
+            resources: small,
+            params: [("max_connections".to_string(), "60".to_string())].into(),
+            ..Default::default()
+        })
+        .await;
+        assert!(!args.iter().any(|a| a == "max_connections=32"), "{args:?}");
+        assert_eq!(recorded.as_deref(), Some("60"));
+    }
+
+    #[tokio::test]
     async fn caller_labels_override_default_role() {
         let compute = Arc::new(MockCompute::default());
         let usecase = InitRepositoryUseCase::new(
             Arc::new(MockRepository::default()),
             Some(compute.clone()),
-            Arc::new(MockRegistry),
+            Arc::new(MockRegistry { probes: &[] }),
         );
         let dir = tempfile::tempdir().unwrap();
 
@@ -1454,7 +1843,7 @@ mod tests {
         let usecase = InitRepositoryUseCase::new(
             Arc::new(MockRepository::default()),
             Some(Arc::new(MockCompute::default())),
-            Arc::new(MockRegistry),
+            Arc::new(MockRegistry { probes: &[] }),
         );
         let dir = tempfile::tempdir().unwrap();
         let result = usecase
@@ -1481,7 +1870,7 @@ mod tests {
         let usecase = InitRepositoryUseCase::new(
             Arc::new(MockRepository::default()),
             Some(Arc::new(MockCompute::default())),
-            Arc::new(MockRegistry),
+            Arc::new(MockRegistry { probes: &[] }),
         );
         let dir = tempfile::tempdir().unwrap();
         let result = usecase
@@ -1503,12 +1892,157 @@ mod tests {
         ));
     }
 
+    async fn init_postgres_17(
+        usecase: &InitRepositoryUseCase<MockRegistry>,
+        path: &std::path::Path,
+    ) -> Result<(), InitRepoError> {
+        usecase
+            .run(
+                path.to_path_buf(),
+                None,
+                Some("postgres".into()),
+                Some("17".into()),
+                None,
+                DatabaseCredentials::default(),
+                None,
+                None,
+                Default::default(),
+            )
+            .await
+    }
+
+    #[tokio::test]
+    async fn a_failed_init_leaves_no_repository_behind_so_the_retry_succeeds() {
+        let dir = tempfile::tempdir().unwrap();
+        let failing = InitRepositoryUseCase::new(
+            Arc::new(GfsRepository::new()),
+            Some(Arc::new(MockCompute {
+                start_fails: true,
+                ..Default::default()
+            })),
+            Arc::new(MockRegistry { probes: &[] }),
+        );
+
+        init_postgres_17(&failing, dir.path())
+            .await
+            .expect_err("the start fails");
+
+        assert!(
+            !dir.path().join(".gfs").exists(),
+            "the half-made repository must be rolled back"
+        );
+        let retry = InitRepositoryUseCase::new(
+            Arc::new(GfsRepository::new()),
+            Some(Arc::new(MockCompute::default())),
+            Arc::new(MockRegistry { probes: &[] }),
+        );
+        init_postgres_17(&retry, dir.path())
+            .await
+            .expect("the retry must not find a repository already initialized");
+    }
+
+    #[tokio::test]
+    async fn a_failed_init_removes_the_instance_it_provisioned() {
+        let dir = tempfile::tempdir().unwrap();
+        let compute = Arc::new(MockCompute {
+            start_fails: true,
+            ..Default::default()
+        });
+        let usecase = InitRepositoryUseCase::new(
+            Arc::new(GfsRepository::new()),
+            Some(compute.clone()),
+            Arc::new(MockRegistry { probes: &[] }),
+        );
+
+        init_postgres_17(&usecase, dir.path())
+            .await
+            .expect_err("the start fails");
+
+        assert_eq!(*compute.removed.lock().unwrap(), ["mock"]);
+    }
+
+    #[tokio::test]
+    async fn an_instance_that_cannot_be_removed_keeps_the_repository_that_names_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let usecase = InitRepositoryUseCase::new(
+            Arc::new(GfsRepository::new()),
+            Some(Arc::new(MockCompute {
+                start_fails: true,
+                remove_fails: true,
+                ..Default::default()
+            })),
+            Arc::new(MockRegistry { probes: &[] }),
+        );
+
+        let error = init_postgres_17(&usecase, dir.path())
+            .await
+            .expect_err("the start fails");
+
+        assert!(dir.path().join(".gfs").exists());
+        assert!(error.to_string().contains("gfs destroy"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_missing_version_is_refused_before_anything_is_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let usecase = InitRepositoryUseCase::new(
+            Arc::new(GfsRepository::new()),
+            Some(Arc::new(MockCompute::default())),
+            Arc::new(MockRegistry { probes: &[] }),
+        );
+
+        let result = usecase
+            .run(
+                dir.path().to_path_buf(),
+                None,
+                Some("postgres".into()),
+                None,
+                None,
+                DatabaseCredentials::default(),
+                None,
+                None,
+                Default::default(),
+            )
+            .await;
+
+        assert!(
+            matches!(result, Err(InitRepoError::DatabaseVersionRequired)),
+            "{result:?}"
+        );
+        assert!(!dir.path().join(".gfs").exists());
+    }
+
+    #[tokio::test]
+    async fn a_second_init_that_fails_never_removes_the_existing_repository() {
+        let dir = tempfile::tempdir().unwrap();
+        let working = InitRepositoryUseCase::new(
+            Arc::new(GfsRepository::new()),
+            Some(Arc::new(MockCompute::default())),
+            Arc::new(MockRegistry { probes: &[] }),
+        );
+        init_postgres_17(&working, dir.path()).await.unwrap();
+        let failing = InitRepositoryUseCase::new(
+            Arc::new(GfsRepository::new()),
+            Some(Arc::new(MockCompute {
+                start_fails: true,
+                ..Default::default()
+            })),
+            Arc::new(MockRegistry { probes: &[] }),
+        );
+
+        init_postgres_17(&failing, dir.path())
+            .await
+            .expect_err("the repository is already initialized");
+
+        assert!(dir.path().join(".gfs/config.toml").exists());
+    }
+
     #[tokio::test]
     async fn init_fails_when_repository_already_initialized() {
         let usecase = InitRepositoryUseCase::new(
             Arc::new(GfsRepository::new()),
             Some(Arc::new(MockCompute::default())),
-            Arc::new(MockRegistry),
+            Arc::new(MockRegistry { probes: &[] }),
         );
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().to_path_buf();
@@ -1599,7 +2133,7 @@ mod tests {
                     },
                 ],
                 image: "engine:1".into(),
-                ..MockProvider.definition()
+                ..MockProvider { probes: &[] }.definition()
             }
         }
         fn default_port(&self) -> u16 {
@@ -1625,7 +2159,7 @@ mod tests {
         fn get(&self, name: &str) -> Option<Arc<dyn DatabaseProvider>> {
             match name {
                 "passwordless" => Some(Arc::new(PasswordlessProvider)),
-                "postgres" => Some(Arc::new(MockProvider)),
+                "postgres" => Some(Arc::new(MockProvider { probes: &[] })),
                 _ => None,
             }
         }
@@ -1654,6 +2188,15 @@ mod tests {
         fn text(&self) -> String {
             String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
         }
+    }
+
+    // With a single registered dispatcher, tracing computes a callsite's interest from the default
+    // of whichever thread hits it first: a concurrent test with no subscriber caches "never".
+    fn keep_every_callsite_enabled_across_threads() {
+        static GLOBAL_REGISTRY: std::sync::Once = std::sync::Once::new();
+        GLOBAL_REGISTRY.call_once(|| {
+            let _ = tracing::subscriber::set_global_default(tracing_subscriber::registry());
+        });
     }
 
     fn prepared_repository() -> tempfile::TempDir {
@@ -1698,6 +2241,27 @@ mod tests {
         credentials: DatabaseCredentials,
         image: Option<&str>,
     ) -> Arc<MockCompute> {
+        let (compute, initialized) = provision_in(
+            repo,
+            provider,
+            version,
+            credentials,
+            image,
+            Default::default(),
+        )
+        .await;
+        initialized.expect("init succeeds");
+        compute
+    }
+
+    async fn provision_in(
+        repo: &std::path::Path,
+        provider: &str,
+        version: &str,
+        credentials: DatabaseCredentials,
+        image: Option<&str>,
+        provision: ProvisionSpec,
+    ) -> (Arc<MockCompute>, std::result::Result<(), InitRepoError>) {
         let repository = Arc::new(MockRepository {
             data_dir: Some(repo.join("workspace/data")),
             ..Default::default()
@@ -1708,7 +2272,7 @@ mod tests {
             Some(compute.clone() as Arc<dyn Compute>),
             Arc::new(PasswordlessRegistry),
         );
-        usecase
+        let initialized = usecase
             .run(
                 repo.to_path_buf(),
                 None,
@@ -1718,11 +2282,10 @@ mod tests {
                 credentials,
                 None,
                 image.map(str::to_string),
-                Default::default(),
+                provision,
             )
-            .await
-            .expect("init succeeds");
-        compute
+            .await;
+        (compute, initialized)
     }
 
     fn provisioned_value(compute: &MockCompute, name: &str) -> Option<String> {
@@ -1811,6 +2374,79 @@ mod tests {
         );
     }
 
+    fn tls_extension() -> crate::ports::instance_extension::InstanceExtension {
+        use crate::ports::instance_extension::{InstanceExtension, SecretFile, SecretMount};
+        InstanceExtension {
+            secret: SecretMount {
+                volume_name: "guepard-replica-tls".into(),
+                secret_name: "guepard-replica-tls-0123".into(),
+                mount_path: "/etc/guepard-replica-tls".into(),
+                files: vec![SecretFile {
+                    key: "tls.crt".into(),
+                    mode: 0o444,
+                }],
+                env: Default::default(),
+            },
+            init_step: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn an_extension_and_a_chosen_name_reach_the_first_provision_and_the_extension_is_recorded()
+     {
+        let dir = configured_repository();
+
+        let (compute, initialized) = provision_in(
+            dir.path(),
+            "passwordless",
+            "1",
+            DatabaseCredentials::default(),
+            None,
+            ProvisionSpec {
+                instance_name: Some("gfs-pg-chosen".into()),
+                extension: Some(tls_extension()),
+                ..Default::default()
+            },
+        )
+        .await;
+
+        initialized.unwrap();
+        let profile = compute.provisioned_profile.lock().unwrap().clone().unwrap();
+        assert_eq!(profile.instance_name.as_deref(), Some("gfs-pg-chosen"));
+        assert_eq!(profile.extension, Some(tls_extension()));
+        assert_eq!(
+            GfsConfig::load(dir.path()).unwrap().compute_extension(),
+            Some(tls_extension())
+        );
+    }
+
+    #[tokio::test]
+    async fn an_invalid_extension_provisions_nothing() {
+        let dir = configured_repository();
+        let mut reaching_data = tls_extension();
+        reaching_data.secret.mount_path = "/".into();
+
+        let (compute, initialized) = provision_in(
+            dir.path(),
+            "passwordless",
+            "1",
+            DatabaseCredentials::default(),
+            None,
+            ProvisionSpec {
+                extension: Some(reaching_data),
+                ..Default::default()
+            },
+        )
+        .await;
+
+        assert!(initialized.is_err());
+        assert!(compute.provisioned_profile.lock().unwrap().is_none());
+        assert_eq!(
+            GfsConfig::load(dir.path()).unwrap().compute_extension(),
+            None
+        );
+    }
+
     #[tokio::test]
     async fn the_provider_image_is_not_recorded_so_a_version_change_still_applies() {
         let dir = configured_repository();
@@ -1829,6 +2465,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_generated_password_never_reaches_the_logs() {
+        keep_every_callsite_enabled_across_threads();
         let logs = CapturedLogs::default();
         let writer = logs.clone();
         let subscriber = tracing_subscriber::fmt()
