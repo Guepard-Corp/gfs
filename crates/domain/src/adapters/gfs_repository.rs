@@ -472,6 +472,10 @@ impl Repository for GfsRepository {
         Ok(())
     }
 
+    async fn discard(&self, path: &Path) -> Result<()> {
+        std::fs::remove_dir_all(path.join(GFS_DIR)).map_err(RepositoryError::Io)
+    }
+
     async fn get_workspace_data_dir_for_head(&self, repo: &Path) -> Result<PathBuf> {
         repo_layout::get_workspace_data_dir_for_head(repo).map_err(map_err)
     }

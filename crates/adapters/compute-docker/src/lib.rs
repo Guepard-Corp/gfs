@@ -193,6 +193,17 @@ fn container_user(
     None
 }
 
+fn with_declared_group(requested: Option<&str>, declared_group: Option<i64>) -> Option<String> {
+    let requested = requested?;
+    match declared_group {
+        Some(group) if !is_root_user(requested) => {
+            let uid = requested.split(':').next().unwrap_or(requested);
+            Some(format!("{uid}:{group}"))
+        }
+        _ => Some(requested.to_owned()),
+    }
+}
+
 /// Whether a docker `--user` value names uid 0, in `uid`, `uid:gid` or `root` form.
 fn is_root_user(user: &str) -> bool {
     let uid = user.split(':').next().unwrap_or(user).trim();
@@ -202,6 +213,39 @@ fn is_root_user(user: &str) -> bool {
 const INSTANCE_RUN_DIR: &str = "gfs-run";
 const PGPASS_HOST_DIR: &str = "pg";
 const HBA_HOST_DIR: &str = "hba";
+
+fn image_to_pull(definition: &ComputeDefinition) -> String {
+    definition
+        .profile
+        .published_image
+        .as_ref()
+        .and_then(|published| published.reference_for(&definition.image))
+        .unwrap_or_else(|| definition.image.clone())
+}
+
+struct ImagePullFailure {
+    local: String,
+    image: String,
+    source: bollard::errors::Error,
+}
+
+impl std::fmt::Display for ImagePullFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "failed to pull image '{}': {}",
+            self.image, self.source
+        )?;
+        if self.image != self.local {
+            write!(
+                formatter,
+                " (no local image '{}' either; build it to use your own)",
+                self.local
+            )?;
+        }
+        Ok(())
+    }
+}
 
 fn is_postgres_image(image: &str) -> bool {
     image.to_ascii_lowercase().contains("postgres")
@@ -753,56 +797,44 @@ impl Compute for DockerCompute {
     async fn provision(&self, definition: &ComputeDefinition) -> Result<InstanceId> {
         use std::collections::HashMap;
 
-        // Use the locally-present image when we have it (normal `docker run`
-        // semantics) and pull only when it is genuinely absent. This matters
-        // because `create_image` (a registry pull) can block for ~30s on registry
-        // auth/timeout for a locally-built image with no upstream registry (e.g.
-        // `gfs-postgres:17`) before failing — a cost that would otherwise be paid
-        // on every provision (each checkout recreate, init, and start).
-        if self.docker.inspect_image(&definition.image).await.is_err() {
-            let mut pull_builder = bollard::query_parameters::CreateImageOptionsBuilder::default()
-                .from_image(definition.image.as_str());
-            if let Some(p) = self.platform.as_deref() {
-                pull_builder = pull_builder.platform(p);
-            }
-            let pull_opts = pull_builder.build();
-            // Surface a pull error only if the image is still absent afterwards
-            // (a locally-built image that 404s but exists is fine).
-            if let Err(e) = self
-                .docker
-                .create_image(Some(pull_opts), None, None)
-                .try_collect::<Vec<_>>()
-                .await
-                && self.docker.inspect_image(&definition.image).await.is_err()
-            {
-                return Err(ComputeError::Internal(format!(
-                    "failed to pull image '{}': {e}{}",
-                    definition.image,
-                    if self.platform.is_none() {
-                        " (if the image lacks a manifest for your architecture, retry with --platform linux/amd64)"
-                    } else {
-                        ""
-                    }
-                )));
-            }
+        if definition.profile.extension.is_some() {
+            return Err(ComputeError::NotAvailable(
+                "an instance extension needs the kubernetes runtime".into(),
+            ));
         }
 
-        let image_name = definition.image.to_ascii_lowercase();
-        let prefix = if image_name.contains("mysql") {
+        let image = self.resolve_image(definition).await.map_err(|failure| {
+            ComputeError::Internal(format!(
+                "{failure}{}",
+                if self.platform.is_none() {
+                    " (if the image lacks a manifest for your architecture, retry with --platform linux/amd64)"
+                } else {
+                    ""
+                }
+            ))
+        })?;
+
+        let image_name = image.to_ascii_lowercase();
+        let prefix = if let Some(prefix) = definition.profile.name_prefix.as_deref() {
+            prefix
+        } else if image_name.contains("mysql") {
             "gfs-mysql"
         } else if image_name.contains("clickhouse") {
             "gfs-clickhouse"
         } else {
             "gfs-postgres"
         };
-        let name = format!(
-            "{}-{}",
-            prefix,
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_millis()
-        );
+        let name = match definition.profile.instance_name.clone() {
+            Some(name) => name,
+            None => format!(
+                "{}-{}",
+                prefix,
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_millis()
+            ),
+        };
         // Detect Podman once: it drives both the PGDATA redirect below and the
         // bind-mount options. Docker paths are entirely unaffected.
         // Two different questions: podman needs its own bind syntax, while the
@@ -863,7 +895,7 @@ impl Compute for DockerCompute {
                 &container_data_dir,
             ));
         }
-        if is_postgres_image(&definition.image) {
+        if is_postgres_image(&image) {
             let run_dir = instance_run_dir(definition.host_data_dir.as_deref())?;
             let password_dir =
                 write_management_password_file(&run_dir, management_password(&definition.env))?;
@@ -891,8 +923,16 @@ impl Compute for DockerCompute {
         };
 
         let identity = container_identity(
-            container_user(root_owned_bind_root, has_bind, definition.user.as_deref()),
-            self.image_drops_to_run_as(&definition.image).await,
+            container_user(
+                root_owned_bind_root,
+                has_bind,
+                with_declared_group(
+                    definition.user.as_deref(),
+                    definition.profile.host_user_group,
+                )
+                .as_deref(),
+            ),
+            self.image_drops_to_run_as(&image).await,
         );
         let env: Vec<String> = env
             .into_iter()
@@ -905,7 +945,7 @@ impl Compute for DockerCompute {
             .collect();
 
         let config = bollard::models::ContainerCreateBody {
-            image: Some(definition.image.clone()),
+            image: Some(image.clone()),
             env: Some(env),
             exposed_ports: Some(
                 definition
@@ -1342,23 +1382,10 @@ impl Compute for DockerCompute {
         command: &str,
         linked_to: Option<&InstanceId>,
     ) -> Result<ExecOutput> {
-        // 1. Use the locally-present image when we have it and pull only when it is
-        //    absent — a registry pull of a locally-built image (no upstream repo)
-        //    can block ~30s on auth/timeout before failing, on every task.
-        if self.docker.inspect_image(&definition.image).await.is_err() {
-            let pull_opts = bollard::query_parameters::CreateImageOptionsBuilder::default()
-                .from_image(definition.image.as_str())
-                .build();
-            if let Err(e) = self
-                .docker
-                .create_image(Some(pull_opts), None, None)
-                .try_collect::<Vec<_>>()
-                .await
-                && self.docker.inspect_image(&definition.image).await.is_err()
-            {
-                return Err(classify(definition.image.as_str(), e));
-            }
-        }
+        let image = self
+            .resolve_image(definition)
+            .await
+            .map_err(|failure| classify(&failure.image, failure.source))?;
 
         // 2. Resolve the network of the linked instance so the task can reach it.
         let linked_network = if let Some(target) = linked_to {
@@ -1425,7 +1452,7 @@ impl Compute for DockerCompute {
         );
 
         let config = bollard::models::ContainerCreateBody {
-            image: Some(definition.image.clone()),
+            image: Some(image.clone()),
             env: Some(env),
             host_config: Some(host_config),
             entrypoint: Some(vec!["sh".into(), "-c".into()]),
@@ -1856,6 +1883,40 @@ impl Compute for DockerCompute {
 // ---------------------------------------------------------------------------
 
 impl DockerCompute {
+    // A registry pull of a locally built image with no upstream can block ~30s on
+    // auth before failing, so the local image is looked up before any pull.
+    async fn resolve_image(
+        &self,
+        definition: &ComputeDefinition,
+    ) -> std::result::Result<String, ImagePullFailure> {
+        if self.docker.inspect_image(&definition.image).await.is_ok() {
+            return Ok(definition.image.clone());
+        }
+        let image = image_to_pull(definition);
+        if image != definition.image && self.docker.inspect_image(&image).await.is_ok() {
+            return Ok(image);
+        }
+        let mut pull_options =
+            bollard::query_parameters::CreateImageOptionsBuilder::default().from_image(&image);
+        if let Some(platform) = self.platform.as_deref() {
+            pull_options = pull_options.platform(platform);
+        }
+        match self
+            .docker
+            .create_image(Some(pull_options.build()), None, None)
+            .try_collect::<Vec<_>>()
+            .await
+        {
+            Ok(_) => Ok(image),
+            Err(_) if self.docker.inspect_image(&image).await.is_ok() => Ok(image),
+            Err(source) => Err(ImagePullFailure {
+                local: definition.image.clone(),
+                image,
+                source,
+            }),
+        }
+    }
+
     async fn image_drops_to_run_as(&self, image: &str) -> bool {
         self.docker
             .inspect_image(image)
@@ -2106,7 +2167,32 @@ mod container_identity_tests {
 
 #[cfg(test)]
 mod container_user_tests {
-    use super::{container_user, is_root_user};
+    use super::{container_user, is_root_user, with_declared_group};
+
+    #[test]
+    fn the_host_uid_runs_with_the_group_the_provider_declares() {
+        assert_eq!(
+            with_declared_group(Some("501:20"), Some(0)),
+            Some("501:0".to_owned())
+        );
+        assert_eq!(
+            with_declared_group(Some("501"), Some(0)),
+            Some("501:0".to_owned())
+        );
+    }
+
+    #[test]
+    fn without_a_declared_group_or_for_root_the_requested_user_stands() {
+        assert_eq!(
+            with_declared_group(Some("501:20"), None),
+            Some("501:20".to_owned())
+        );
+        assert_eq!(
+            with_declared_group(Some("0:0"), Some(1000)),
+            Some("0:0".to_owned())
+        );
+        assert_eq!(with_declared_group(None, Some(0)), None);
+    }
 
     const HOST_UID: Option<&str> = Some("501:20");
 
@@ -2579,5 +2665,85 @@ mod management_password_file_tests {
             DockerCompute::format_read_only_bind_spec(true, "/host/pg", "/run/guepard/pg"),
             "/host/pg:/run/guepard/pg:ro,Z,U"
         );
+    }
+}
+
+#[cfg(test)]
+mod image_resolution_tests {
+    use std::path::PathBuf;
+
+    use gfs_domain::ports::compute::{ComputeDefinition, InstanceProfile, PublishedImage};
+
+    use super::{ImagePullFailure, image_to_pull};
+
+    fn definition_of(image: &str, published_image: Option<PublishedImage>) -> ComputeDefinition {
+        ComputeDefinition {
+            image: image.into(),
+            env: vec![],
+            ports: vec![],
+            data_dir: PathBuf::from("/var/lib/postgresql/data"),
+            host_data_dir: None,
+            user: None,
+            logs_dir: None,
+            conf_dir: None,
+            args: vec![],
+            labels: Default::default(),
+            resources: None,
+            profile: InstanceProfile {
+                published_image,
+                ..Default::default()
+            },
+        }
+    }
+
+    fn gfs_postgres_on_ghcr() -> Option<PublishedImage> {
+        Some(PublishedImage {
+            local_repository: "gfs-postgres".into(),
+            registry_repository: "ghcr.io/guepard-corp/gfs-postgres".into(),
+            tag_suffix: "-0.7.3".into(),
+        })
+    }
+
+    #[test]
+    fn a_host_without_the_local_image_pulls_the_published_one() {
+        assert_eq!(
+            image_to_pull(&definition_of("gfs-postgres:13", gfs_postgres_on_ghcr())),
+            "ghcr.io/guepard-corp/gfs-postgres:13-0.7.3"
+        );
+    }
+
+    #[test]
+    fn an_image_with_no_published_counterpart_is_pulled_as_named() {
+        assert_eq!(
+            image_to_pull(&definition_of(
+                "pgvector/pgvector:pg17",
+                gfs_postgres_on_ghcr()
+            )),
+            "pgvector/pgvector:pg17"
+        );
+        assert_eq!(
+            image_to_pull(&definition_of("mongo:7.0", None)),
+            "mongo:7.0"
+        );
+    }
+
+    #[test]
+    fn a_failed_pull_of_the_published_image_names_the_local_image_it_stood_in_for() {
+        let failure = ImagePullFailure {
+            local: "gfs-postgres:17".into(),
+            image: "ghcr.io/guepard-corp/gfs-postgres:17-0.7.3".into(),
+            source: bollard::errors::Error::DockerResponseServerError {
+                status_code: 401,
+                message: "unauthorized".into(),
+            },
+        };
+
+        let message = failure.to_string();
+
+        assert!(
+            message.contains("'ghcr.io/guepard-corp/gfs-postgres:17-0.7.3'"),
+            "{message}"
+        );
+        assert!(message.contains("'gfs-postgres:17'"), "{message}");
     }
 }

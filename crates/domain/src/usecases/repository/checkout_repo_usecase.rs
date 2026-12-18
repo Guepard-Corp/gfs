@@ -6,14 +6,13 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
 
 use thiserror::Error;
 
+use super::startup_probes::wait_until_healthy;
 use crate::model::config::RuntimeConfig;
 use crate::ports::compute::{
-    Compute, ComputeCapabilities, ComputeDefinition, ComputeError, InstanceId, InstanceState,
-    RuntimeDescriptor,
+    Compute, ComputeDefinition, ComputeError, InstanceId, InstanceState, RuntimeDescriptor,
 };
 use crate::ports::database_provider::{
     ConnectionParams, DatabaseProviderRegistry, ProviderError, SnapshotGuard,
@@ -478,7 +477,14 @@ impl<R: DatabaseProviderRegistry> CheckoutRepoUseCase<R> {
             .require_container()
             .map_err(|e| CheckoutRepoError::Compute(ComputeError::Internal(e.to_string())))?;
         let mut definition = container.definition_with_overrides(&params);
-        if !environment.database_version.is_empty() {
+        let recorded = crate::model::config::GfsConfig::load(path).ok();
+        definition.profile.extension = recorded
+            .as_ref()
+            .and_then(|config| config.compute_extension());
+        let recorded_image = recorded.and_then(|config| config.compute_image());
+        if let Some(image) = recorded_image {
+            definition.image = image;
+        } else if !environment.database_version.is_empty() {
             let base = definition
                 .image
                 .split(':')
@@ -490,27 +496,7 @@ impl<R: DatabaseProviderRegistry> CheckoutRepoUseCase<R> {
         // container's startup probe connects as the right role (custom-cred repos
         // otherwise probe as the provider default and fail to come up).
         let creds = crate::model::config::RepoCredentials::load(path);
-        if let Some(ref user) = creds.user {
-            for env in &mut definition.env {
-                if env.name.contains("USER") {
-                    env.default = Some(user.clone());
-                }
-            }
-        }
-        if let Some(ref password) = creds.password {
-            for env in &mut definition.env {
-                if env.name.contains("PASSWORD") {
-                    env.default = Some(password.clone());
-                }
-            }
-        }
-        if let Some(ref db) = creds.name {
-            for env in &mut definition.env {
-                if env.name.contains("DB") || env.name.contains("DATABASE") {
-                    env.default = Some(db.clone());
-                }
-            }
-        }
+        creds.apply_to_env(&mut definition.env);
         data_dir::prepare_for_database_provider(provider.name(), &active).map_err(|e| {
             ComputeError::Internal(format!(
                 "failed to prepare data dir '{}': {e}",
@@ -534,6 +520,7 @@ impl<R: DatabaseProviderRegistry> CheckoutRepoUseCase<R> {
             .clone()
             .or_else(|| container.data_dir_owner().map(str::to_string));
         let startup_probes = container.container_startup_probes();
+        let probe_attempts = container.container_startup_probe_attempts();
 
         let current_bind = self
             .compute
@@ -571,8 +558,9 @@ impl<R: DatabaseProviderRegistry> CheckoutRepoUseCase<R> {
                         repair_target.as_deref(),
                     )
                     .await;
-                    self.assert_container_healthy(instance_id, startup_probes)
-                        .await?;
+                    wait_until_healthy(&*self.compute, instance_id, startup_probes, probe_attempts)
+                        .await
+                        .map_err(CheckoutRepoError::Compute)?;
                     return Ok(());
                 }
                 Err(ComputeError::NotFound(_)) => {
@@ -611,8 +599,9 @@ impl<R: DatabaseProviderRegistry> CheckoutRepoUseCase<R> {
             .await;
         }
         let _ = self.compute.start(&new_id, Default::default()).await?;
-        self.assert_container_healthy(&new_id, startup_probes)
-            .await?;
+        wait_until_healthy(&*self.compute, &new_id, startup_probes, probe_attempts)
+            .await
+            .map_err(CheckoutRepoError::Compute)?;
         let runtime = self
             .compute
             .describe_runtime()
@@ -631,87 +620,6 @@ impl<R: DatabaseProviderRegistry> CheckoutRepoUseCase<R> {
                 },
             )
             .await?;
-        Ok(())
-    }
-
-    async fn assert_container_healthy(
-        &self,
-        instance_id: &InstanceId,
-        startup_probes: &[&'static str],
-    ) -> std::result::Result<(), CheckoutRepoError> {
-        if startup_probes.is_empty() {
-            return Ok(());
-        }
-
-        let caps = self
-            .compute
-            .capabilities()
-            .await
-            .unwrap_or(ComputeCapabilities {
-                supports_stream_snapshot: false,
-                supports_exec_as_root: false,
-                db_live_during_snapshot: false,
-            });
-        // Startup probes are connectivity checks (pg_isready, mysqladmin ping) that do
-        // not require root. When exec-as-root is unavailable, run as the container's
-        // default user so health is still verified — do not skip entirely.
-        let exec_user = if caps.supports_exec_as_root {
-            Some("0:0")
-        } else {
-            tracing::warn!(
-                instance = %instance_id,
-                "compute runtime cannot exec as root; running startup probes as default container user"
-            );
-            None
-        };
-
-        // Postgres cold-start on Windows Docker Desktop / WSL2 routinely
-        // exceeds 3 s — bind-mount + initdb on the 9P layer is slow. Probe
-        // for up to ~60 s so first-time checkouts after a snapshot land
-        // before failing. Tests use a tiny budget to stay fast.
-        #[cfg(not(test))]
-        const PROBE_ATTEMPTS: u32 = 120;
-        #[cfg(not(test))]
-        const PROBE_SLEEP_MS: u64 = 500;
-        #[cfg(test)]
-        const PROBE_ATTEMPTS: u32 = 15;
-        #[cfg(test)]
-        const PROBE_SLEEP_MS: u64 = 10;
-
-        for probe in startup_probes {
-            let cmd = probe.trim();
-            if cmd.is_empty() {
-                continue;
-            }
-            let mut last_out = None;
-            let mut ok = false;
-            for attempt in 0..PROBE_ATTEMPTS {
-                if attempt > 0 {
-                    tokio::time::sleep(Duration::from_millis(PROBE_SLEEP_MS)).await;
-                }
-                let out = self
-                    .compute
-                    .exec(instance_id, cmd, exec_user)
-                    .await
-                    .map_err(CheckoutRepoError::Compute)?;
-                if out.exit_code == 0 {
-                    ok = true;
-                    break;
-                }
-                last_out = Some(out);
-            }
-            if !ok {
-                let out = last_out.unwrap();
-                return Err(CheckoutRepoError::Compute(ComputeError::Internal(format!(
-                    "database startup probe failed after {} attempts (exit {}): {}\nstdout: {}\nstderr: {}",
-                    PROBE_ATTEMPTS,
-                    out.exit_code,
-                    cmd,
-                    out.stdout.trim(),
-                    out.stderr.trim()
-                ))));
-            }
-        }
         Ok(())
     }
 
@@ -815,6 +723,7 @@ fn paths_differ(active: &str, current_bind: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ports::compute::ComputeCapabilities;
 
     use std::path::PathBuf;
     use std::sync::Arc;
@@ -1148,6 +1057,7 @@ mod tests {
     impl ContainerProvider for MockProvider {
         fn definition(&self) -> ComputeDefinition {
             ComputeDefinition {
+                profile: Default::default(),
                 resources: None,
                 labels: Default::default(),
                 image: "postgres:17".into(),
@@ -1274,14 +1184,18 @@ mod tests {
     /// Simulates a container that was manually removed from Docker:
     /// `stop`, `remove_instance`, and `get_instance_data_mount_host_path` all
     /// return `NotFound`; `provision` and `start` succeed (new container).
-    struct MockComputeRemoved;
+    #[derive(Default)]
+    struct MockComputeRemoved {
+        provisioned_image: std::sync::Mutex<Option<String>>,
+    }
 
     #[async_trait]
     impl Compute for MockComputeRemoved {
         async fn provision(
             &self,
-            _: &ComputeDefinition,
+            definition: &ComputeDefinition,
         ) -> crate::ports::compute::Result<InstanceId> {
+            *self.provisioned_image.lock().unwrap() = Some(definition.image.clone());
             Ok(InstanceId("new-container".into()))
         }
         async fn start(
@@ -1569,7 +1483,7 @@ mod tests {
         };
         let usecase = CheckoutRepoUseCase::new(
             Arc::new(repo),
-            Arc::new(MockComputeRemoved),
+            Arc::new(MockComputeRemoved::default()),
             Arc::new(MockRegistry),
         );
         let dir = tempfile::tempdir().unwrap();
@@ -1592,7 +1506,7 @@ mod tests {
         };
         let usecase = CheckoutRepoUseCase::new(
             Arc::new(repo),
-            Arc::new(MockComputeRemoved),
+            Arc::new(MockComputeRemoved::default()),
             Arc::new(MockRegistry),
         );
         let dir = tempfile::tempdir().unwrap();
@@ -1602,6 +1516,47 @@ mod tests {
         assert!(
             result.is_ok(),
             "checkout should recreate compute when container was removed: {result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_recreated_instance_keeps_the_image_the_repository_was_created_with() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".gfs")).unwrap();
+        let mirrored = "ghcr.io/guepard-corp/postgres:17@sha256:41e8195b2791692695e1dc9bd21cd51d0a3af05fff8ace9304a5c1acf94f1ae1";
+        crate::model::config::GfsConfig {
+            mount_point: None,
+            version: "1".into(),
+            description: String::new(),
+            user: None,
+            environment: None,
+            runtime: None,
+            storage: None,
+            compute: Some(crate::model::config::ComputeConfig {
+                image: Some(mirrored.into()),
+                ..Default::default()
+            }),
+            deleted_branch_retention_days: None,
+        }
+        .save(dir.path())
+        .unwrap();
+        let compute = Arc::new(MockComputeRemoved::default());
+        let usecase = CheckoutRepoUseCase::new(
+            Arc::new(MockRepositoryWithEnv {
+                current_commit: "abc123".into(),
+            }),
+            compute.clone(),
+            Arc::new(MockRegistry),
+        );
+
+        usecase
+            .run(dir.path().to_path_buf(), "main".into(), None)
+            .await
+            .expect("checkout recreates the instance");
+
+        assert_eq!(
+            compute.provisioned_image.lock().unwrap().as_deref(),
+            Some(mirrored)
         );
     }
 
@@ -1770,8 +1725,10 @@ mod tests {
         }
     }
 
-    /// Provider that exposes one startup probe so `assert_container_healthy` is exercised.
-    struct MockProviderWithProbe;
+    /// Provider that exposes one startup probe so `wait_until_healthy` is exercised.
+    struct MockProviderWithProbe {
+        probe_attempts: u32,
+    }
 
     impl DatabaseProvider for MockProviderWithProbe {
         fn name(&self) -> &str {
@@ -1805,6 +1762,7 @@ mod tests {
     impl ContainerProvider for MockProviderWithProbe {
         fn definition(&self) -> ComputeDefinition {
             ComputeDefinition {
+                profile: Default::default(),
                 resources: None,
                 labels: Default::default(),
                 image: "postgres:17".into(),
@@ -1833,9 +1791,14 @@ mod tests {
         fn container_startup_probes(&self) -> &'static [&'static str] {
             &["pg_isready -U postgres"]
         }
+        fn container_startup_probe_attempts(&self) -> u32 {
+            self.probe_attempts
+        }
     }
 
-    struct MockRegistryWithProbeProvider;
+    struct MockRegistryWithProbeProvider {
+        probe_attempts: u32,
+    }
 
     impl DatabaseProviderRegistry for MockRegistryWithProbeProvider {
         fn register(&self, _: Arc<dyn DatabaseProvider>) -> RegistryResult<()> {
@@ -1843,7 +1806,9 @@ mod tests {
         }
         fn get(&self, name: &str) -> Option<Arc<dyn DatabaseProvider>> {
             if name.eq_ignore_ascii_case("postgres") {
-                Some(Arc::new(MockProviderWithProbe))
+                Some(Arc::new(MockProviderWithProbe {
+                    probe_attempts: self.probe_attempts,
+                }))
             } else {
                 None
             }
@@ -1868,7 +1833,9 @@ mod tests {
         let usecase = CheckoutRepoUseCase::new(
             Arc::new(repo),
             Arc::new(compute),
-            Arc::new(MockRegistryWithProbeProvider),
+            Arc::new(MockRegistryWithProbeProvider {
+                probe_attempts: 120,
+            }),
         );
         let dir = tempfile::tempdir().unwrap();
         let result = usecase
@@ -1892,7 +1859,9 @@ mod tests {
         let usecase = CheckoutRepoUseCase::new(
             Arc::new(repo),
             Arc::new(compute),
-            Arc::new(MockRegistryWithProbeProvider),
+            Arc::new(MockRegistryWithProbeProvider {
+                probe_attempts: 120,
+            }),
         );
         let dir = tempfile::tempdir().unwrap();
         let result = usecase
@@ -1902,6 +1871,30 @@ mod tests {
             matches!(result, Err(CheckoutRepoError::Compute(_))),
             "probe should fail after exhausting retries: {result:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn checkout_gives_up_after_the_probe_attempts_the_provider_declares() {
+        let compute = MockComputeWithProbeFailures {
+            exec_fail_remaining: AtomicUsize::new(3),
+        };
+        let usecase = CheckoutRepoUseCase::new(
+            Arc::new(MockRepositoryWithEnv {
+                current_commit: "abc123".into(),
+            }),
+            Arc::new(compute),
+            Arc::new(MockRegistryWithProbeProvider { probe_attempts: 2 }),
+        );
+        let dir = tempfile::tempdir().unwrap();
+
+        let result = usecase
+            .run(dir.path().to_path_buf(), "main".into(), None)
+            .await;
+
+        let Err(CheckoutRepoError::Compute(error)) = result else {
+            panic!("two attempts cannot outlast three failures: {result:?}");
+        };
+        assert!(error.to_string().contains("after 2 attempts"), "{error}");
     }
 
     // -----------------------------------------------------------------------
@@ -2214,7 +2207,9 @@ mod tests {
         let usecase = CheckoutRepoUseCase::new(
             Arc::new(repo),
             Arc::new(MockComputeNoRootSuccess),
-            Arc::new(MockRegistryWithProbeProvider),
+            Arc::new(MockRegistryWithProbeProvider {
+                probe_attempts: 120,
+            }),
         );
         let dir = tempfile::tempdir().unwrap();
         let result = usecase
@@ -2236,7 +2231,9 @@ mod tests {
         let usecase = CheckoutRepoUseCase::new(
             Arc::new(repo),
             Arc::new(MockComputeNoRootFail),
-            Arc::new(MockRegistryWithProbeProvider),
+            Arc::new(MockRegistryWithProbeProvider {
+                probe_attempts: 120,
+            }),
         );
         let dir = tempfile::tempdir().unwrap();
         let result = usecase
