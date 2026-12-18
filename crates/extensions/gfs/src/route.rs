@@ -80,20 +80,17 @@ pub(crate) unsafe fn gfs_route(
     if !ctx.federate_targets.is_empty() {
         // A federated swap runs the query at the SOURCE over the foreign tables, which
         // cannot see local writes -> a federated result would MISS a local INSERT,
-        // return the STALE value of a local UPDATE, or RESURRECT a local DELETE. If any
-        // target table has diverged (local insert/update/delete), do NOT swap; fall
+        // return the STALE value of a local UPDATE, or RESURRECT a local DELETE. The swap
+        // rewrites EVERY clone table of the query, not only the targets, so if any table
+        // the query reads has diverged (local insert/update/delete), do NOT swap; fall
         // through to the whole-own hydration below (do_hydrate copies the source with
         // ON CONFLICT DO NOTHING + tombstone exclusion, preserving the local writes),
         // so the clone's own state is honored on the federate path.
         // (Optimization TODO: reconcile inside the federated query -- UNION local
         // inserts, prefer local rows for updates, anti-join tombstones -- instead of
         // owning the table whole.)
-        let any_diverged = ctx
-            .federate_targets
-            .iter()
-            .any(|t| unsafe { relation_diverged(t.relid) });
         if !is_write
-            && !any_diverged
+            && !plan_reads_diverged(stmt)
             && !parse_copy.is_null()
             && swap_clone_rtes_to_foreign(parse_copy) > 0
         {
