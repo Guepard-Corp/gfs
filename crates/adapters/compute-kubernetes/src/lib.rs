@@ -1789,9 +1789,58 @@ impl KubernetesCompute {
 
         match tokio::time::timeout(Duration::from_secs(120), find_ready).await {
             Ok(result) => result,
-            Err(_) => Err(ComputeError::Internal(format!(
-                "pod for instance '{instance}' not Ready in time"
+            Err(_) => Err(ComputeError::NotAvailable(format!(
+                "instance '{instance}' did not become ready within 120s{}",
+                self.describe_not_ready(instance).await
             ))),
+        }
+    }
+
+    /// Why the instance's pods are not ready, in the cluster's own words.
+    ///
+    /// "not Ready in time" is true and useless: the cluster already knows the
+    /// answer — `ImagePullBackOff` on a version that does not exist,
+    /// `CrashLoopBackOff`, or a pod that cannot schedule because its volume will
+    /// never bind — and a caller that has just waited two minutes has earned it.
+    ///
+    /// Best-effort and bounded: this runs on a path that has already failed, so
+    /// it must not fail again or hang. An empty string simply adds nothing.
+    async fn describe_not_ready(&self, instance: &str) -> String {
+        let lp = ListParams::default().labels(&format!("{INSTANCE_LABEL_KEY}={instance}"));
+        let Ok(pods) = self.api_pods().list(&lp).await else {
+            return String::new();
+        };
+        let mut reasons: Vec<String> = Vec::new();
+        for pod in &pods.items {
+            if let Some(reason) = pod_not_ready_reason(pod) {
+                reasons.push(reason);
+                continue;
+            }
+            // A pod waiting on a volume that cannot be provisioned reports
+            // nothing itself (WaitForFirstConsumer): the reason is on the claim.
+            let claims = pod
+                .spec
+                .iter()
+                .flat_map(|spec| spec.volumes.iter().flatten())
+                .filter_map(|v| v.persistent_volume_claim.as_ref())
+                .map(|c| c.claim_name.clone());
+            for claim in claims {
+                let Ok(pvc) = self.api_pvcs().get(&claim).await else {
+                    continue;
+                };
+                let events = Api::<Event>::namespaced(self.client.clone(), &self.namespace)
+                    .list(&ListParams::default().fields(&format!(
+                        "involvedObject.kind=PersistentVolumeClaim,involvedObject.name={claim},type=Warning"
+                    )))
+                    .await
+                    .map(|list| list.items)
+                    .unwrap_or_default();
+                reasons.extend(pending_claim_reason(&pvc, &events));
+            }
+        }
+        match reasons.is_empty() {
+            true => String::new(),
+            false => format!(" — {}", reasons.join(" | ")),
         }
     }
 
@@ -2376,9 +2425,12 @@ impl Compute for KubernetesCompute {
         api.patch(&id.0, &PatchParams::default(), &Patch::Strategic(&patch))
             .await
             .map_err(|e| ComputeError::Internal(format!("k8s scale up failed: {e}")))?;
-        // Wait (best-effort, bounded) for the pod to become Ready so we report the
-        // real post-start state instead of a transient "unknown" while it schedules.
-        let _ = self.wait_ready_pod_name(&id.0).await;
+        // Propagate a readiness failure rather than discarding it. This used to
+        // be `let _ =`, so `start` waited the full 120s against a pod in
+        // CrashLoopBackOff and then returned success — and everything built on
+        // start, `gfs checkout` included, printed its tick and exited 0. A
+        // timeout is not a success.
+        self.wait_ready_pod_name(&id.0).await?;
         Ok(Self::instance_status_from_pod(id, self.get_pod(id).await?))
     }
 
@@ -2937,11 +2989,168 @@ impl KubernetesCompute {
 // Keep this crate linkable on all platforms.
 fn _unused(_p: &Path) {}
 
+/// Why a claim is not bound, from its latest warning event (for example
+/// `ProvisioningFailed`), or `None` when it is bound or says nothing.
+fn pending_claim_reason(pvc: &PersistentVolumeClaim, events: &[Event]) -> Option<String> {
+    let phase = pvc.status.as_ref()?.phase.clone().unwrap_or_default();
+    if phase == "Bound" {
+        return None;
+    }
+    let latest = events
+        .iter()
+        .filter(|e| e.message.as_deref().is_some_and(|m| !m.is_empty()))
+        .max_by_key(|e| e.last_timestamp.as_ref().map(|t| t.0))?;
+    Some(format!(
+        "{} is {phase}: {}",
+        pvc.metadata.name.as_deref().unwrap_or_default(),
+        latest.message.as_deref().unwrap_or_default()
+    ))
+}
+
+/// Why one pod is not ready, in the cluster's own words, or `None` when it
+/// says nothing useful.
+///
+/// A container stuck waiting names its own reason (ImagePullBackOff,
+/// CrashLoopBackOff, CreateContainerConfigError). A pod that cannot schedule
+/// at all (unbound PVC, no node with room) has no container status yet and
+/// says so in its failing conditions.
+fn pod_not_ready_reason(pod: &Pod) -> Option<String> {
+    let name = pod.metadata.name.clone().unwrap_or_default();
+    let status = pod.status.as_ref()?;
+    let phase = status.phase.clone().unwrap_or_else(|| "Unknown".into());
+
+    let waiting: Vec<String> = status
+        .container_statuses
+        .iter()
+        .flatten()
+        .chain(status.init_container_statuses.iter().flatten())
+        .filter_map(|cs| cs.state.as_ref()?.waiting.as_ref())
+        .filter_map(|w| {
+            let reason = w.reason.clone()?;
+            Some(match w.message.as_deref() {
+                Some(m) if !m.is_empty() => format!("{reason}: {m}"),
+                _ => reason,
+            })
+        })
+        .collect();
+
+    let unschedulable: Vec<String> = status
+        .conditions
+        .iter()
+        .flatten()
+        .filter(|c| c.status == "False")
+        .filter_map(|c| c.message.clone())
+        .collect();
+
+    let detail = if !waiting.is_empty() {
+        waiting.join("; ")
+    } else if !unschedulable.is_empty() {
+        unschedulable.join("; ")
+    } else {
+        return None;
+    };
+    Some(format!("{name} is {phase}: {detail}"))
+}
+
 #[cfg(test)]
 mod tests {
     use gfs_domain::ports::compute::ComputeResources;
 
     use super::*;
+
+    fn pending_pod(status: serde_json::Value) -> Pod {
+        serde_json::from_value(serde_json::json!({
+            "metadata": { "name": "gfs-pg-1-0" },
+            "status": status,
+        }))
+        .expect("valid pod")
+    }
+
+    /// The shape a checkout left behind when its restored volume could not be
+    /// scheduled: Pending, no container status, PodScheduled False.
+    #[test]
+    fn an_unschedulable_pod_reports_its_scheduling_message() {
+        let pod = pending_pod(serde_json::json!({
+            "phase": "Pending",
+            "conditions": [{
+                "type": "PodScheduled",
+                "status": "False",
+                "reason": "Unschedulable",
+                "message": "0/1 nodes are available: 1 node(s) did not have enough free storage."
+            }]
+        }));
+        assert_eq!(
+            pod_not_ready_reason(&pod).as_deref(),
+            Some(
+                "gfs-pg-1-0 is Pending: 0/1 nodes are available: 1 node(s) did not have \
+                 enough free storage."
+            )
+        );
+    }
+
+    #[test]
+    fn a_waiting_container_reports_its_reason_before_the_conditions() {
+        let pod = pending_pod(serde_json::json!({
+            "phase": "Pending",
+            "conditions": [{ "type": "Ready", "status": "False", "message": "containers with unready status: [db]" }],
+            "containerStatuses": [{
+                "name": "db", "image": "gfs-postgres:99", "imageID": "", "ready": false, "restartCount": 0,
+                "state": { "waiting": { "reason": "ImagePullBackOff", "message": "Back-off pulling image" } }
+            }]
+        }));
+        assert_eq!(
+            pod_not_ready_reason(&pod).as_deref(),
+            Some("gfs-pg-1-0 is Pending: ImagePullBackOff: Back-off pulling image")
+        );
+    }
+
+    #[test]
+    fn a_pending_claim_reports_its_latest_warning() {
+        let pvc: PersistentVolumeClaim = serde_json::from_value(serde_json::json!({
+            "metadata": { "name": "gfs-pg-1-data" },
+            "status": { "phase": "Pending" }
+        }))
+        .expect("valid pvc");
+        let event = |at: &str, message: &str| -> Event {
+            serde_json::from_value(serde_json::json!({
+                "metadata": { "name": "e" },
+                "involvedObject": {},
+                "lastTimestamp": at,
+                "message": message,
+            }))
+            .expect("valid event")
+        };
+        let events = [
+            event("2026-12-07T10:00:00Z", "older"),
+            event(
+                "2026-12-07T10:01:00Z",
+                "requested volume size 1073741824 is less than the size 2147483648 for the source snapshot",
+            ),
+        ];
+        assert_eq!(
+            pending_claim_reason(&pvc, &events).as_deref(),
+            Some(
+                "gfs-pg-1-data is Pending: requested volume size 1073741824 is less than the \
+                 size 2147483648 for the source snapshot"
+            )
+        );
+    }
+
+    #[test]
+    fn a_bound_claim_reports_nothing() {
+        let pvc: PersistentVolumeClaim = serde_json::from_value(serde_json::json!({
+            "metadata": { "name": "gfs-pg-1-data" },
+            "status": { "phase": "Bound" }
+        }))
+        .expect("valid pvc");
+        assert_eq!(pending_claim_reason(&pvc, &[]), None);
+    }
+
+    #[test]
+    fn a_pod_with_nothing_to_say_adds_nothing() {
+        let pod = pending_pod(serde_json::json!({ "phase": "Running" }));
+        assert_eq!(pod_not_ready_reason(&pod), None);
+    }
 
     #[test]
     fn a_node_selector_reads_comma_separated_key_value_pairs() {
