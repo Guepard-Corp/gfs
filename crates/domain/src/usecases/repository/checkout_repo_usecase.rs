@@ -42,6 +42,14 @@ pub enum CheckoutRepoError {
     )]
     WorkspaceDirty(String),
 
+    /// The commit records a file list, but it cannot be read, so whether the
+    /// workspace holds uncommitted work is unknown. Not reported as clean.
+    #[error(
+        "cannot tell whether the workspace has uncommitted changes: {0}. \
+         Pass --force to check out anyway, discarding anything uncommitted"
+    )]
+    WorkspaceUnverifiable(String),
+
     #[error("{0}")]
     Busy(String),
 }
@@ -114,6 +122,10 @@ impl<R: DatabaseProviderRegistry> CheckoutRepoUseCase<R> {
     /// revision (a branch about to be created), no commits yet, or a commit
     /// that predates file lists. Checkout then proceeds and reports its own
     /// error, rather than refusing on a fact this does not have.
+    ///
+    /// A commit that does record a file list which then cannot be read is
+    /// different: the list is damaged, and proceeding would overwrite whatever
+    /// the workspace holds unchecked. That refuses, as `WorkspaceUnverifiable`.
     async fn uncommitted_changes(
         &self,
         path: &Path,
@@ -128,8 +140,18 @@ impl<R: DatabaseProviderRegistry> CheckoutRepoUseCase<R> {
         let Ok(commit) = repo_layout::get_commit_from_hash(path, &commit_hash) else {
             return Ok(None);
         };
-        let Ok(Some(baseline)) = repo_layout::get_file_entries_for_commit(path, &commit) else {
-            return Ok(None);
+        let baseline = match repo_layout::get_file_entries_for_commit(path, &commit) {
+            Ok(Some(baseline)) => baseline,
+            Ok(None) => return Ok(None),
+            // A recorded list that cannot be read is no evidence of "clean";
+            // refuse unless there is no workspace that could hold any work.
+            Err(_) if matches!(workspace.try_exists(), Ok(false)) => return Ok(None),
+            Err(e) => {
+                return Err(CheckoutRepoError::WorkspaceUnverifiable(format!(
+                    "the file list of commit {} cannot be read ({e})",
+                    repo_layout::format_commit_hash(&commit_hash, false)
+                )));
+            }
         };
         // The provider says which files it maintains for itself; an unknown or
         // absent one yields nothing, which keeps the conservative behaviour.
@@ -1103,6 +1125,93 @@ mod tests {
         }
         fn unregister(&self, _: &str) -> Option<Arc<dyn DatabaseProvider>> {
             None
+        }
+    }
+
+    /// A repository with one real commit on `main` whose file list is recorded,
+    /// and a populated `main` workspace. Returns the commit's object path.
+    async fn repo_with_a_recorded_file_list(repo: &Path) -> PathBuf {
+        use crate::adapters::gfs_repository::GfsRepository;
+        use crate::model::commit::NewCommit;
+        repo_layout::init_repo_layout(repo, None).unwrap();
+        let snap = "ab".to_string() + &"c".repeat(62);
+        let snap_dir = repo_layout::ensure_snapshot_path(repo, &snap).unwrap();
+        std::fs::create_dir_all(&snap_dir).unwrap();
+        std::fs::write(snap_dir.join("data.txt"), "committed\n").unwrap();
+        let new_commit = NewCommit::new(
+            "first".into(),
+            "t".into(),
+            None,
+            "t".into(),
+            None,
+            snap,
+            None,
+        );
+        let hash = GfsRepository::new().commit(repo, new_commit).await.unwrap();
+        let (_, workspace) = repo_layout::checkout_target(repo, "main").unwrap();
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::write(workspace.join("data.txt"), "uncommitted\n").unwrap();
+        let (dir, file) = hash.split_at(2);
+        repo.join(".gfs/objects").join(dir).join(file)
+    }
+
+    fn real_repo_usecase() -> CheckoutRepoUseCase<MockRegistry> {
+        CheckoutRepoUseCase::new(
+            Arc::new(crate::adapters::gfs_repository::GfsRepository::new()),
+            Arc::new(MockCompute),
+            Arc::new(MockRegistry),
+        )
+    }
+
+    /// A recorded file list that cannot be read used to read as "clean", so
+    /// checkout overwrote the workspace without asking. Both ways it happens on
+    /// disk: the list's object is missing, or it is there and does not decode.
+    #[tokio::test]
+    async fn an_unreadable_file_list_refuses_checkout_instead_of_reading_as_clean() {
+        for damage in ["missing", "undecodable"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let repo = tmp.path().canonicalize().unwrap();
+            let object = repo_with_a_recorded_file_list(&repo).await;
+            let mut commit: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&object).unwrap()).unwrap();
+            let files_ref = commit["files_ref"].as_str().unwrap().to_string();
+            if damage == "missing" {
+                commit["files_ref"] = serde_json::Value::from("f".repeat(64));
+                std::fs::write(&object, serde_json::to_vec(&commit).unwrap()).unwrap();
+            } else {
+                let (dir, file) = files_ref.split_at(2);
+                std::fs::write(repo.join(".gfs/objects").join(dir).join(file), b"\xff\xff")
+                    .unwrap();
+            }
+
+            match real_repo_usecase()
+                .run(repo.clone(), "main".into(), None)
+                .await
+            {
+                Err(CheckoutRepoError::WorkspaceUnverifiable(msg)) => {
+                    assert!(msg.contains("cannot be read"), "{damage}: {msg}")
+                }
+                other => panic!("{damage}: expected a refusal, got {other:?}"),
+            }
+            let forced = real_repo_usecase()
+                .with_force(true)
+                .run(repo.clone(), "main".into(), None)
+                .await;
+            assert!(
+                forced.is_ok(),
+                "{damage}: --force must go through, got {forced:?}"
+            );
+
+            // No workspace, nothing to lose: not refused.
+            let (_, workspace) = repo_layout::checkout_target(&repo, "main").unwrap();
+            std::fs::remove_dir_all(&workspace).unwrap();
+            let r = real_repo_usecase()
+                .run(repo.clone(), "main".into(), None)
+                .await;
+            assert!(
+                !matches!(r, Err(CheckoutRepoError::WorkspaceUnverifiable(_))),
+                "{damage}: refused with no workspace to protect: {r:?}"
+            );
         }
     }
 
