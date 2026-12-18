@@ -19,6 +19,7 @@ use crate::hydrate::do_hydrate;
 use crate::keyrange::extract_key_range;
 use crate::model::{CloneInfo, Hydration};
 use crate::pushdown::deparse_restriction;
+use crate::snapshot;
 use crate::worker;
 
 struct Ctx {
@@ -111,11 +112,33 @@ pub(crate) unsafe fn gfs_route(
     for h in &ctx.hydrations {
         do_hydrate(h);
     }
+    if did
+        && !is_write
+        && !parse_copy.is_null()
+        && snapshot::may_run_under_planning_snapshot()
+        && !plan_reads_diverged(stmt)
+        && swap_clone_rtes_to_foreign(parse_copy) > 0
+    {
+        gfs_throttle();
+        return base_plan(parse_copy, qs, cursor, params);
+    }
+    for h in ctx.hydrations.iter().chain(&ctx.federate_targets).chain(&ctx.partials) {
+        snapshot::note_copied(h.relid, &h.local_ref);
+    }
     if did && !parse_copy.is_null() {
         base_plan(parse_copy, qs, cursor, params)
     } else {
         stmt // everything already owned/covered -> local
     }
+}
+
+unsafe fn plan_reads_diverged(stmt: *mut pg_sys::PlannedStmt) -> bool {
+    !stmt.is_null()
+        && PgList::<pg_sys::RangeTblEntry>::from_pg((*stmt).rtable).iter_ptr().any(|rte| {
+            !rte.is_null()
+                && (*rte).rtekind == pg_sys::RTEKind::RTE_RELATION
+                && relation_diverged((*rte).relid)
+        })
 }
 
 /// A whole-table federate/own descriptor for the same relation as `h` (used when a
