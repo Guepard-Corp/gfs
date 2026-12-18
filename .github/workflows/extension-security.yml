@@ -57,7 +57,7 @@ jobs:
           PG_MAJOR: ${{ matrix.pg }}
         run: |
           status=0
-          scripts="definer_privilege hydrate_privilege search_path upkeep_owner shadow_owner typed_predicate preload"
+          scripts="definer_privilege hydrate_privilege search_path upkeep_owner shadow_owner typed_predicate preload subplan_routing"
           if [ "$PG_MAJOR" -ge 16 ]; then scripts="$scripts upgrade"; fi
           for script in $scripts; do
             echo "::group::${script}_test.sh"
