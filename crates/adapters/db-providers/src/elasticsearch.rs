@@ -866,15 +866,20 @@ mod tests {
         status: std::process::ExitStatus,
         requests: String,
         bulk: String,
+        stderr: String,
     }
 
     #[cfg(unix)]
-    fn import_with_fake_curl(dump: &str, existing: &str) -> ImportRun {
-        import_with_fake_curl_and_limit(dump, existing, BULK_REQUEST_BYTES)
+    fn import_with_fake_curl(dump: &str, env: &[(&str, &str)]) -> ImportRun {
+        import_with_fake_curl_and_limit(dump, env, BULK_REQUEST_BYTES)
     }
 
     #[cfg(unix)]
-    fn import_with_fake_curl_and_limit(dump: &str, existing: &str, bytes: usize) -> ImportRun {
+    fn import_with_fake_curl_and_limit(
+        dump: &str,
+        env: &[(&str, &str)],
+        bytes: usize,
+    ) -> ImportRun {
         use std::os::unix::fs::PermissionsExt;
         let directory = tempfile::tempdir().unwrap();
         let dump_path = directory.path().join("dump.ndjson");
@@ -895,12 +900,12 @@ while [ $# -gt 0 ]; do
   shift
 done
 if [ "$head" = yes ]; then
-  case " $EXISTING " in *" ${url##*/} "*) printf 200 ;; *) printf 404 ;; esac
+  case " $EXISTING " in *" ${url##*/} "*) printf 200 ;; *) printf "${MISSING_STATUS:-404}" ;; esac
   exit 0
 fi
 echo "$method ${url#http://db.example.com:19200}" >> "$REQUESTS"
 case "$url" in *_bulk*) cat "${data#@}" >> "$BULK" ;; esac
-printf '{"errors":false}'
+printf '{"errors":%s}' "${BULK_ERRORS:-false}"
 "#,
         )
         .unwrap();
@@ -916,7 +921,7 @@ printf '{"errors":false}'
             );
         let requests = directory.path().join("requests");
         let bulk = directory.path().join("bulk");
-        let status = std::process::Command::new("sh")
+        let output = std::process::Command::new("sh")
             .arg("-c")
             .arg(command)
             .env(
@@ -928,22 +933,22 @@ printf '{"errors":false}'
                 ),
             )
             .env("ELASTIC_PASSWORD", "s3cret")
-            .env("EXISTING", existing)
+            .envs(env.iter().copied())
             .env("REQUESTS", &requests)
             .env("BULK", &bulk)
-            .status()
+            .output()
             .unwrap();
         ImportRun {
-            status,
+            status: output.status,
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
             requests: std::fs::read_to_string(requests).unwrap_or_default(),
             bulk: std::fs::read_to_string(bulk).unwrap_or_default(),
         }
     }
 
     #[cfg(unix)]
-    #[test]
-    fn an_import_loads_only_the_documents_of_the_indices_it_created() {
-        let dump = [
+    fn tickets_fresh_and_an_undeclared_index() -> String {
+        [
             r#"{"gfs_index":"tickets","mappings":{}}"#,
             r#"{"index":{"_index":"tickets","_id":"t1"}}"#,
             r#"{"subject":"newer in the target"}"#,
@@ -954,15 +959,73 @@ printf '{"errors":false}'
             r#"{"n":2}"#,
             "",
         ]
-        .join("\n");
+        .join("\n")
+    }
 
-        let run = import_with_fake_curl(&dump, "tickets");
+    #[cfg(unix)]
+    #[test]
+    fn an_import_loads_the_documents_of_the_indices_the_file_declares() {
+        let run = import_with_fake_curl(&tickets_fresh_and_an_undeclared_index(), &[]);
 
-        assert!(run.status.success());
-        assert_eq!(run.requests, "PUT /fresh\nPOST /_bulk?refresh=wait_for\n");
+        assert!(run.status.success(), "{}", run.stderr);
+        assert_eq!(
+            run.requests,
+            "PUT /tickets\nPUT /fresh\nPOST /_bulk?refresh=wait_for\n"
+        );
         assert_eq!(
             run.bulk,
-            "{\"index\":{\"_index\":\"fresh\",\"_id\":\"f1\"}}\n{\"gfs_index\":\"looks like a header\",\"n\":1}\n"
+            "{\"index\":{\"_index\":\"tickets\",\"_id\":\"t1\"}}\n{\"subject\":\"newer in the target\"}\n\
+             {\"index\":{\"_index\":\"fresh\",\"_id\":\"f1\"}}\n{\"gfs_index\":\"looks like a header\",\"n\":1}\n"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_import_into_a_cluster_holding_any_of_its_indices_fails_and_loads_nothing() {
+        let dump = [
+            r#"{"gfs_index":"logs","mappings":{}}"#,
+            &tickets_fresh_and_an_undeclared_index(),
+        ]
+        .join("\n");
+
+        let run = import_with_fake_curl(&dump, &[("EXISTING", "tickets logs")]);
+
+        assert!(!run.status.success());
+        assert_eq!(run.requests, "");
+        assert_eq!(run.bulk, "");
+        assert!(
+            run.stderr
+                .contains("these indices already exist: logs tickets; nothing was imported"),
+            "{}",
+            run.stderr
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_import_that_cannot_check_an_index_fails_and_loads_nothing() {
+        let run = import_with_fake_curl(
+            &tickets_fresh_and_an_undeclared_index(),
+            &[("MISSING_STATUS", "401")],
+        );
+
+        assert!(!run.status.success());
+        assert_eq!(run.requests, "");
+        assert!(run.stderr.contains("(HTTP 401)"), "{}", run.stderr);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_bulk_load_deletes_the_indices_the_import_created() {
+        let run = import_with_fake_curl(
+            &tickets_fresh_and_an_undeclared_index(),
+            &[("BULK_ERRORS", "true")],
+        );
+
+        assert!(!run.status.success());
+        assert_eq!(
+            run.requests,
+            "PUT /tickets\nPUT /fresh\nPOST /_bulk?refresh=wait_for\nDELETE /tickets\nDELETE /fresh\n"
         );
     }
 
@@ -982,7 +1045,7 @@ printf '{"errors":false}'
         dump.push_str(&pairs);
 
         // Two pairs (about 400 bytes) fit under 450; a third does not.
-        let run = import_with_fake_curl_and_limit(&dump, "", 450);
+        let run = import_with_fake_curl_and_limit(&dump, &[], 450);
 
         assert!(run.status.success());
         assert_eq!(
@@ -997,7 +1060,7 @@ printf '{"errors":false}'
     fn an_import_refuses_an_index_name_that_would_address_another_api_path() {
         let dump = "{\"gfs_index\":\"_security/user/eve\",\"mappings\":{}}\n";
 
-        let run = import_with_fake_curl(dump, "");
+        let run = import_with_fake_curl(dump, &[]);
 
         assert!(!run.status.success());
         assert_eq!(run.requests, "");
@@ -1006,7 +1069,7 @@ printf '{"errors":false}'
     #[cfg(unix)]
     #[test]
     fn an_import_refuses_a_line_that_is_neither_header_nor_action() {
-        let run = import_with_fake_curl("{\"hello\":1}\n", "");
+        let run = import_with_fake_curl("{\"hello\":1}\n", &[]);
 
         assert!(!run.status.success());
         assert_eq!(run.requests, "");
