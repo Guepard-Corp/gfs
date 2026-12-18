@@ -50,6 +50,11 @@ fn parse_transport() -> (bool, u16) {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    // As in the gfs CLI: with both rustls backends in the dependency graph,
+    // rustls panics on the first TLS connection, the Kubernetes API's, unless
+    // a process-level provider is installed first. kube defaults to aws-lc-rs.
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+
     // Log only to stderr so stdout is reserved for MCP JSON-RPC when using stdio.
     tracing_subscriber::fmt()
         .with_writer(io::stderr)

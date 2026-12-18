@@ -55,6 +55,9 @@ pub(crate) unsafe fn gfs_route(
         Ctx { hydrations: Vec::new(), federate_targets: Vec::new(), partials: Vec::new() };
     if !stmt.is_null() {
         classify_walk((*stmt).planTree, (*stmt).rtable, &mut ctx);
+        for subplan in PgList::<pg_sys::Plan>::from_pg((*stmt).subplans).iter_ptr() {
+            classify_walk(subplan, (*stmt).rtable, &mut ctx);
+        }
     }
 
     // PARTIAL pre-pass: pull each selective slice with a HARD cap. The capped pull
