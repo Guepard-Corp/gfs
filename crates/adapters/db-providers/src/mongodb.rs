@@ -439,7 +439,7 @@ impl ContainerProvider for MongodbProvider {
             atomic: false,
             command: format!(
                 "{SIDECAR_PASSWORD_FILE}mongorestore {IN_INSTANCE_TOOL_SERVER} {SIDECAR_CREDENTIALS} \
-                 --archive{gzip} --nsExclude='admin.*' --nsExclude='config.*' --nsExclude='local.*'"
+                 --archive{gzip} --stopOnError --nsExclude='admin.*' --nsExclude='config.*' --nsExclude='local.*'"
             ),
         }))
     }
@@ -506,6 +506,11 @@ mod tests {
         );
         assert!(
             import.command.contains(" --archive --gzip "),
+            "{}",
+            import.command
+        );
+        assert!(
+            import.command.contains(" --stopOnError "),
             "{}",
             import.command
         );
