@@ -22,6 +22,11 @@ pub enum RepositoryError {
     #[error("branch already exists: '{0}'")]
     BranchAlreadyExists(String),
 
+    /// The caller asked for a branch name `gfs branch` refuses. A client error,
+    /// kept apart from `Internal` so a server can answer 4xx rather than 500.
+    #[error("{0}")]
+    InvalidBranchName(String),
+
     #[error("merge conflict: {0}")]
     Conflict(String),
 
