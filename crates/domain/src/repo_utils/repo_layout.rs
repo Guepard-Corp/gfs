@@ -617,6 +617,28 @@ pub fn split_object_hash(hash: &str) -> Result<(&str, &str), RepoError> {
     Ok(hash.split_at(2))
 }
 
+/// Split a hash read out of a stored object (a commit's `files_ref`,
+/// `snapshot_hash`, `schema_hash`) into its `<2>/<rest>` path parts.
+///
+/// Refuses exactly what `split_at(2)` would panic on -- under two bytes, or byte
+/// 2 inside a character -- and nothing more, so a value that worked before still
+/// does: older repositories keep whatever their commits recorded. Such a value is
+/// not user input, so a bad one means the object holding it is damaged, and the
+/// error says that and names the field. Unguarded, a commit whose `files_ref`
+/// was `"a"` panicked a plain `gfs checkout main`.
+pub(crate) fn split_stored_hash<'a>(
+    field: &str,
+    hash: &'a str,
+) -> Result<(&'a str, &'a str), RepoError> {
+    if !hash.is_char_boundary(2) {
+        return Err(RepoError::InvalidLayout(format!(
+            "{field} '{}' is not an object hash; the object that records it is damaged",
+            hash.escape_debug()
+        )));
+    }
+    Ok(hash.split_at(2))
+}
+
 pub fn get_commit_from_hash(repo_path: &Path, commit_hash: &str) -> Result<Commit, RepoError> {
     tracing::trace!("Getting commit from hash {}", commit_hash);
 
@@ -735,7 +757,7 @@ pub fn get_file_entries_by_ref(
     files_ref: &str,
 ) -> Result<Vec<FileEntry>, RepoError> {
     let objects_dir = repo_path.join(GFS_DIR).join(OBJECTS_DIR);
-    let (dir_part, file_part) = files_ref.split_at(2);
+    let (dir_part, file_part) = split_stored_hash("files_ref", files_ref)?;
     let object_path = objects_dir.join(dir_part).join(file_part);
     let bytes = fs::read(object_path).map_err(RepoError::from)?;
     bincode::serde::decode_from_slice(&bytes, files_bincode_config())
@@ -823,7 +845,7 @@ pub fn get_schema_by_hash(
     repo_path: &Path,
     schema_hash: &str,
 ) -> Result<(crate::model::datasource::DatasourceMetadata, String), RepoError> {
-    let (dir_part, file_part) = schema_hash.split_at(2);
+    let (dir_part, file_part) = split_stored_hash("schema_hash", schema_hash)?;
     let schema_dir = repo_path
         .join(GFS_DIR)
         .join(OBJECTS_DIR)
@@ -2851,6 +2873,32 @@ name = "test-repo"
                 get_commit_from_hash(&repo_dir, bad).is_err(),
                 "{bad:?} must error rather than panic"
             );
+        }
+    }
+
+    /// Nothing checks a commit object's content against the hash it is stored
+    /// under, so a damaged `files_ref` or `schema_hash` reaches these readers as
+    /// it is. A one-byte value panicked `gfs checkout`; it must be reported as a
+    /// damaged object, naming the field.
+    #[test]
+    fn a_stored_hash_too_short_to_shard_is_a_damaged_object_not_a_panic() {
+        let temp_dir = TempDir::new().unwrap();
+        let repo_dir = temp_dir.path().join("repo");
+        init_repo_layout(&repo_dir, None).unwrap();
+
+        for bad in ["a", "", "a\u{20ac}"] {
+            match get_file_entries_by_ref(&repo_dir, bad) {
+                Err(RepoError::InvalidLayout(msg)) => assert!(msg.contains("files_ref"), "{msg}"),
+                other => {
+                    panic!("files_ref {bad:?}: expected a damaged-object error, got {other:?}")
+                }
+            }
+            match get_schema_by_hash(&repo_dir, bad) {
+                Err(RepoError::InvalidLayout(msg)) => assert!(msg.contains("schema_hash"), "{msg}"),
+                other => {
+                    panic!("schema_hash {bad:?}: expected a damaged-object error, got {other:?}")
+                }
+            }
         }
     }
 

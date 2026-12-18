@@ -925,7 +925,7 @@ fn a_closed_reader_keeps_the_verdict_of_every_command() {
         (vec!["--help"], 0),
         (vec!["--version"], 0),
         // A non-zero verdict, so a closed reader cannot pass by exiting 0.
-        (vec!["schema", "diff", "HEAD~1", "HEAD"], 2),
+        (vec!["schema", "diff", "HEAD", "HEAD~1"], 2),
     ] {
         let (open, stdout, _) = run_gfs(repo, &args);
         assert_eq!(open, verdict, "precondition: {args:?} exits {verdict}");
