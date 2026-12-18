@@ -47,6 +47,23 @@ chmod 0600 "$dir/server.key"
 # Postgres refuses a key not owned by its own user (or root with 0640).
 [ "$(id -u)" = 0 ] && chown postgres:postgres "$dir/server.crt" "$dir/server.key"
 
+preload_configured() {
+  for arg in "$@"; do
+    case "$arg" in shared_preload_libraries=*) return 0 ;; esac
+  done
+  data="${PGDATA:-/var/lib/postgresql/data}"
+  for conf in "$data/postgresql.auto.conf" "$data/postgresql.conf"; do
+    [ -r "$conf" ] && grep -Eq '^[[:space:]]*shared_preload_libraries[[:space:]]*=' "$conf" && return 0
+  done
+  return 1
+}
+
+# The default of managed PostgreSQL services, so CREATE EXTENSION pg_stat_statements needs no restart.
+# Utility statements stay out of it: before PostgreSQL 16 their literals, passwords included, are kept verbatim.
+if ! preload_configured "$@"; then
+  set -- "$@" -c shared_preload_libraries=pg_stat_statements -c pg_stat_statements.track_utility=off
+fi
+
 exec docker-entrypoint.sh postgres "$@" \
   -c ssl=on \
   -c "ssl_cert_file=$dir/server.crt" \

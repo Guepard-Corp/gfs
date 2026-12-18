@@ -922,10 +922,11 @@ impl DatabaseProvider for SqliteProvider {
         // (init, commit, schema, checkout, export, import) runs through the
         // linked engine and needs nothing installed.
         let mut cmd = std::process::Command::new("sqlite3");
-        cmd.arg(Self::db_path(params)?);
-        if let Some(q) = query {
-            cmd.arg(q);
+        // A script on stdin otherwise runs on past a failing statement.
+        if query.is_some() {
+            cmd.arg("-bail");
         }
+        cmd.arg(Self::db_path(params)?);
         Ok(cmd)
     }
 
@@ -1588,7 +1589,7 @@ mod tests {
     }
 
     #[test]
-    fn query_client_command_opens_a_shell_or_runs_one_statement() {
+    fn query_client_command_opens_a_shell_or_runs_a_script_from_stdin() {
         let p = SqliteProvider::new();
         let params = params_with_path("/srv/db.sqlite");
 
@@ -1597,9 +1598,10 @@ mod tests {
         let args: Vec<_> = interactive.get_args().collect();
         assert_eq!(args, ["/srv/db.sqlite"]);
 
+        // The SQL goes on stdin; `-bail` stops the script at its first error.
         let with_query = p.query_client_command(&params, Some("SELECT 1;")).unwrap();
         let args: Vec<_> = with_query.get_args().collect();
-        assert_eq!(args, ["/srv/db.sqlite", "SELECT 1;"]);
+        assert_eq!(args, ["-bail", "/srv/db.sqlite"]);
     }
 
     /// The guard excludes other writers, and LEAVES THE LOG ALONE.

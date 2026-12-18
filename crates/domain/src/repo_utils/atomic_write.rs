@@ -52,6 +52,8 @@ pub fn write_atomic(path: &Path, contents: &str, mode: Option<u32>) -> Result<()
             use std::os::unix::fs::PermissionsExt;
             file.set_permissions(std::fs::Permissions::from_mode(mode))?;
         }
+        #[cfg(not(unix))]
+        let _ = mode;
         file.write_all(contents.as_bytes())?;
         // Durability before visibility: without this the rename can be seen
         // while the contents are still only in the page cache, so a crash
