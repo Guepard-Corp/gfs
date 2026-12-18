@@ -19,7 +19,7 @@ jobs:
     env:
       FLATSHIFT_ENV_DROP: GITHUB_WORKFLOW
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
@@ -32,25 +32,25 @@ jobs:
           remote-url: gha://flatshift
 
       - name: Cache cargo registry
-        uses: actions/cache@v5
+        uses: actions/cache@v6
         with:
           path: ~/.cargo/registry
           key: ${{ runner.os }}-cargo-registry-${{ hashFiles('**/Cargo.lock') }}
 
       - name: Cache cargo index
-        uses: actions/cache@v5
+        uses: actions/cache@v6
         with:
           path: ~/.cargo/git
           key: ${{ runner.os }}-cargo-git-${{ hashFiles('**/Cargo.lock') }}
 
       - name: Cache cargo debug build
-        uses: actions/cache@v5
+        uses: actions/cache@v6
         with:
           path: target/debug
           key: ${{ runner.os }}-cargo-build-target-debug-${{ hashFiles('**/Cargo.lock') }}
 
       - name: Cache cargo release build
-        uses: actions/cache@v5
+        uses: actions/cache@v6
         with:
           path: target/release
           key: ${{ runner.os }}-cargo-build-target-release-${{ hashFiles('**/Cargo.lock') }}
