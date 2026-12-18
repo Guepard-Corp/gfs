@@ -128,7 +128,7 @@ impl<R: DatabaseProviderRegistry> ExportRepoUseCase<R> {
                     )));
                 }
             }
-            dir
+            resolved_output
         } else {
             path.join(".gfs").join("exports")
         };
@@ -768,6 +768,34 @@ mod tests {
         let output_dir = dir.path().join("export_out");
         let result = usecase.run(dir.path(), Some(output_dir), "sql").await;
         assert!(matches!(result, Err(ExportRepoError::TaskFailed { .. })));
+    }
+
+    #[tokio::test]
+    async fn a_relative_output_dir_is_resolved_from_the_repository() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = EnvironmentConfig {
+            database_provider: "postgres".into(),
+            database_version: "17".into(),
+            database_port: None,
+            display_name: None,
+        };
+        let runtime = RuntimeConfig {
+            runtime_provider: "docker".into(),
+            runtime_version: "24".into(),
+            container_name: "container-1".into(),
+        };
+        create_repo_with_config(dir.path(), &env, &runtime);
+        let usecase = ExportRepoUseCase::new(
+            Arc::new(MockCompute { exit_code: 0 }),
+            Arc::new(MockRegistry),
+        );
+
+        let output = usecase
+            .run(dir.path(), Some(PathBuf::from("dumps")), "sql")
+            .await
+            .unwrap();
+
+        assert_eq!(output.file_path, dir.path().join("dumps/export.sql"));
     }
 
     #[tokio::test]
