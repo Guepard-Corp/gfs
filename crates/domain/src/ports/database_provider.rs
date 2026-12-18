@@ -552,6 +552,15 @@ pub trait DatabaseProvider: Send + Sync {
         Err(ProviderError::UnsupportedFormat("apply_preset".into()))
     }
 
+    fn share_reads_command(
+        &self,
+        username: &str,
+        readers: &[String],
+    ) -> std::result::Result<String, ProviderError> {
+        let _ = (username, readers);
+        Err(ProviderError::UnsupportedFormat("share_reads".into()))
+    }
+
     /// Build the in-instance command that bootstraps a database's deploy
     /// environment: create the `NOLOGIN` group + the least-privileged
     /// `owner` login, grant the owner `CONNECT` + `USAGE,CREATE ON SCHEMA public`
