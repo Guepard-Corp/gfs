@@ -22,6 +22,11 @@ pub enum RepositoryError {
     #[error("branch already exists: '{0}'")]
     BranchAlreadyExists(String),
 
+    /// The caller asked for a branch name `gfs branch` refuses. A client error,
+    /// kept apart from `Internal` so a server can answer 4xx rather than 500.
+    #[error("{0}")]
+    InvalidBranchName(String),
+
     #[error("merge conflict: {0}")]
     Conflict(String),
 
@@ -88,6 +93,13 @@ pub struct RemoteOptions {
 pub trait Repository: Send + Sync {
     /// Initialise a new, empty repository at `path`, with an optional mount point written to config.
     async fn init(&self, path: &Path, mount_point: Option<String>) -> Result<()>;
+
+    async fn discard(&self, path: &Path) -> Result<()> {
+        Err(RepositoryError::Internal(format!(
+            "this repository store cannot remove '{}'",
+            path.display()
+        )))
+    }
 
     /// Return the workspace data directory for the current HEAD commit.
     /// Used to provide the host-side bind-mount path when provisioning a database.

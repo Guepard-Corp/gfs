@@ -7,7 +7,9 @@ use gfs_domain::model::db_user::{
     DeployEnvSpec, GrantSpec, GrantableObject, PRESET_GROUP_ROLES, Privilege, RevokeSpec,
     RolePreset, RoleSpec, is_scram_verifier,
 };
-use gfs_domain::ports::compute::{ComputeDefinition, EnvVar, PortMapping};
+use gfs_domain::ports::compute::{
+    ComputeDefinition, EnvVar, InstanceProfile, PortMapping, PublishedImage,
+};
 use gfs_domain::ports::database_provider::{
     CloneSpec, ConnectionParams, ContainerProvider, DataFormat, DatabaseProvider,
     DatabaseProviderArg, DatabaseProviderRegistry, ExportSpec, ImportSpec, ProviderError,
@@ -22,6 +24,8 @@ const NAME: &str = "postgres";
 /// checkout), so the effective image follows the user's chosen PG version,
 /// defaulting to the supported `17`.
 const DEFAULT_IMAGE: &str = "gfs-postgres:17";
+
+const PUBLISHED_IMAGE_REPOSITORY: &str = "ghcr.io/guepard-corp/gfs-postgres";
 
 /// Path inside the container where PostgreSQL stores data (PGDATA).
 const CONTAINER_DATA_DIR: &str = "/var/lib/postgresql/data";
@@ -98,7 +102,7 @@ impl PostgresqlProvider {
 
     fn definition_impl() -> ComputeDefinition {
         ComputeDefinition {
-            profile: Default::default(),
+            profile: published_image_profile(),
             resources: None,
             labels: Default::default(),
             image: DEFAULT_IMAGE.to_string(),
@@ -239,12 +243,26 @@ fn shell_single_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
+fn published_image_profile() -> InstanceProfile {
+    InstanceProfile {
+        published_image: Some(PublishedImage {
+            local_repository: DEFAULT_IMAGE
+                .split_once(':')
+                .map_or(DEFAULT_IMAGE, |(repository, _)| repository)
+                .to_string(),
+            registry_repository: PUBLISHED_IMAGE_REPOSITORY.to_string(),
+            tag_suffix: format!("-{}", env!("CARGO_PKG_VERSION")),
+        }),
+        ..Default::default()
+    }
+}
+
 /// Build the ephemeral tool-sidecar `ComputeDefinition` shared by export,
 /// import, schema-extraction, and clone: the database image with `PGPASSWORD`
 /// set and the data exchange directory mounted at `data_dir`.
 fn sidecar_definition(image: String, password: &str, data_dir: &str) -> ComputeDefinition {
     ComputeDefinition {
-        profile: Default::default(),
+        profile: published_image_profile(),
         resources: None,
         labels: Default::default(),
         image,
@@ -397,7 +415,6 @@ impl DatabaseProvider for PostgresqlProvider {
 
     fn supported_versions(&self) -> Vec<String> {
         vec![
-            "13".into(),
             "14".into(),
             "15".into(),
             "16".into(),
@@ -1251,17 +1268,21 @@ impl ContainerProvider for PostgresqlProvider {
         // Run schema extraction inside a container (no psql on host required).
         // Output uses delimiters for parsing.
         //
-        // The trailing `pg_dump … || true` is deliberate: it is the LAST command
-        // in this `sh -c` script (no `set -e`), so its exit status becomes the
-        // task's exit status. The metadata queries above are tolerant; `pg_dump`
-        // is the fragile step (client/server version skew, large schemas, partial
+        // `set -e`: a metadata query that fails ends the script with psql's
+        // error and a non-zero exit. Without it the next `echo` ran, the
+        // section came out empty, and extraction reported success with no
+        // tables.
+        //
+        // The trailing `pg_dump … || true` is deliberate: `pg_dump` is the
+        // fragile step (client/server version skew, large schemas, partial
         // permissions). Without `|| true`, a dump failure would propagate a
         // non-zero exit and make `ExtractSchemaUseCase` discard the metadata it
         // already captured — leaving the commit with no stored schema (the exact
         // bug this path fixes). `|| true` degrades a dump failure to an empty DDL
         // while keeping metadata-driven `schema show`/`schema diff` working.
         let command = format!(
-            r#"echo "GFS_SCHEMA_VERSION"
+            r#"set -e
+echo "GFS_SCHEMA_VERSION"
 {pin} {password_file} psql -h {host} -p {port} -U {user} -d {db} -t -A -c "SELECT version();"
 echo "GFS_SCHEMA_SCHEMAS"
 {pin} {password_file} psql -h {host} -p {port} -U {user} -d {db} -t -A -c "$(cat <<'SCHEMAS_EOF'
@@ -1327,6 +1348,13 @@ fn password_verifier(password: &str) -> String {
 /// Escape a value for use inside a single-quoted SQL string literal.
 fn sql_lit(s: &str) -> String {
     s.replace('\'', "''")
+}
+
+/// A value for a libpq keyword/value connection string: single-quoted with `\`
+/// and `'` escaped, so a space or a quote stays inside the value and no value
+/// can add a keyword of its own.
+fn conninfo_value(s: &str) -> String {
+    format!("'{}'", s.replace('\\', "\\\\").replace('\'', "\\'"))
 }
 
 /// Validate a database identifier and wrap it in double quotes for SQL.
@@ -1632,10 +1660,14 @@ fn build_clone_bootstrap_sql(remote: &RemoteSource) -> String {
     // remote (schema/table/key discovery).
     let mut conn = format!(
         "host={} port={} dbname={} user={} password={}",
-        remote.host, remote.port, remote.dbname, remote.user, remote.password,
+        conninfo_value(&remote.host),
+        remote.port,
+        conninfo_value(&remote.dbname),
+        conninfo_value(&remote.user),
+        conninfo_value(&remote.password),
     );
     if let Some(sslmode) = &remote.sslmode {
-        conn.push_str(&format!(" sslmode={sslmode}"));
+        conn.push_str(&format!(" sslmode={}", conninfo_value(sslmode)));
     }
 
     let sslmode_opt = remote
@@ -1817,6 +1849,52 @@ mod tests {
             .expect("PGDATA env var must be set");
         assert_eq!(pgdata.default.as_deref(), Some(CONTAINER_DATA_DIR));
         assert_eq!(def.data_dir.to_string_lossy(), CONTAINER_DATA_DIR);
+    }
+
+    #[test]
+    fn a_host_without_the_image_is_sent_to_the_image_this_release_published() {
+        let definition = PostgresqlProvider::new().definition();
+
+        let published = definition
+            .profile
+            .published_image
+            .expect("the postgres image must say where it is published");
+
+        assert_eq!(
+            published.reference_for("gfs-postgres:16"),
+            Some(format!(
+                "ghcr.io/guepard-corp/gfs-postgres:16-{}",
+                env!("CARGO_PKG_VERSION")
+            ))
+        );
+    }
+
+    #[test]
+    fn a_sidecar_task_is_sent_to_the_published_image_too() {
+        let provider = PostgresqlProvider::new();
+        let params = ConnectionParams {
+            host: "172.17.0.2".into(),
+            port: 5432,
+            env: vec![("POSTGRES_PASSWORD".into(), "secret".into())],
+        };
+
+        let spec = provider
+            .schema_extraction_spec(&params)
+            .unwrap()
+            .expect("postgres provider supports schema extraction");
+
+        assert_eq!(
+            spec.definition.profile.published_image,
+            provider.definition().profile.published_image
+        );
+    }
+
+    #[test]
+    fn only_the_majors_the_release_publishes_an_image_for_are_supported() {
+        assert_eq!(
+            PostgresqlProvider::new().supported_versions(),
+            ["14", "15", "16", "17", "18"]
+        );
     }
 
     #[test]
@@ -2006,6 +2084,8 @@ mod tests {
         );
     }
 
+    // The command runs under the instance's POSIX `sh`; this checks what that shell expands.
+    #[cfg(unix)]
     #[test]
     fn inline_psql_command_hands_sql_to_psql_unexpanded() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -3162,6 +3242,18 @@ mod tests {
 
     // -- lazy clone ----------------------------------------------------------
 
+    #[test]
+    fn a_connection_string_value_keeps_spaces_quotes_and_backslashes_inside_it() {
+        assert_eq!(conninfo_value("p@ss"), "'p@ss'");
+        assert_eq!(conninfo_value(r"pa ss'x\y"), r"'pa ss\'x\\y'");
+        // A value cannot open a keyword of its own: the space stays quoted.
+        assert_eq!(conninfo_value("x host=other"), "'x host=other'");
+        let mut remote = sample_remote();
+        remote.password = "pa ss".into();
+        let sql = build_clone_bootstrap_sql(&remote);
+        assert!(sql.contains("password=''pa ss''"), "{sql}");
+    }
+
     fn sample_remote() -> RemoteSource {
         RemoteSource {
             host: "rds.example.com".into(),
@@ -3209,9 +3301,9 @@ mod tests {
         assert!(sql.contains("CREATE EXTENSION IF NOT EXISTS %I"));
         assert!(sql.contains("to_regclass(fq_remote) IS NULL"));
         // dblink introspection connection string is present.
-        assert!(
-            sql.contains("host=rds.example.com port=5432 dbname=shop user=reader password=p@ss")
-        );
+        assert!(sql.contains(
+            "host=''rds.example.com'' port=5432 dbname=''shop'' user=''reader'' password=''p@ss''"
+        ));
         // No leftover placeholders — every `__…__` substitution sentinel is gone.
         for ph in [
             "__RHOST__",
@@ -3233,7 +3325,7 @@ mod tests {
         remote.sslmode = Some("require".into());
         let sql = build_clone_bootstrap_sql(&remote);
         assert!(sql.contains(", sslmode 'require'"));
-        assert!(sql.contains("password=p@ss sslmode=require"));
+        assert!(sql.contains("password=''p@ss'' sslmode=''require''"));
     }
 
     #[test]
