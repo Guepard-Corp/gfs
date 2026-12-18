@@ -785,10 +785,8 @@ mod tests {
             container_name: "container-1".into(),
         };
         create_repo_with_config(dir.path(), &env, &runtime);
-        let usecase = ExportRepoUseCase::new(
-            Arc::new(MockCompute { exit_code: 0 }),
-            Arc::new(MockRegistry),
-        );
+        let usecase =
+            ExportRepoUseCase::new(Arc::new(MockCompute::default()), Arc::new(MockRegistry));
 
         let output = usecase
             .run(dir.path(), Some(PathBuf::from("dumps")), "sql")
