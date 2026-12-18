@@ -5,5 +5,6 @@
 pub mod cli_runner;
 pub mod clickhouse;
 pub mod container_runtime;
+pub mod mysql;
 pub mod postgres;
 pub mod shared_tempdir;

@@ -250,6 +250,7 @@ impl<R: DatabaseProviderRegistry> ImportRepoUseCase<R> {
                     output.exit_code,
                     &output.stdout,
                     &output.stderr,
+                    in_instance.atomic,
                 ));
             }
             return Ok(ImportOutput {
@@ -296,6 +297,7 @@ impl<R: DatabaseProviderRegistry> ImportRepoUseCase<R> {
         }
 
         spec.definition.host_data_dir = Some(staging_dir.clone());
+        let atomic = spec.atomic;
         // Channel the sidecar image to the database's configured version rather
         // than the provider's hardcoded default tag.
         spec.definition.image = crate::usecases::repository::task_image::task_image_for_version(
@@ -319,6 +321,7 @@ impl<R: DatabaseProviderRegistry> ImportRepoUseCase<R> {
                 output.exit_code,
                 &output.stdout,
                 &output.stderr,
+                atomic,
             ));
         }
 
@@ -342,16 +345,24 @@ fn input_filename_of(input_file: &Path) -> &str {
 /// A failed import's error: the tool's own message, and what the failure did
 /// to the database, which that message never says. A Kubernetes task returns
 /// its pod log as stdout, so stdout stands in when stderr is empty.
-fn task_failed(exit_code: i32, stdout: &str, stderr: &str) -> ImportRepoError {
+fn task_failed(exit_code: i32, stdout: &str, stderr: &str, atomic: bool) -> ImportRepoError {
     // A Kubernetes task's pod log arrives as stdout, with stderr empty.
     let said = if stderr.trim().is_empty() {
         stdout
     } else {
         stderr
     };
+    // Say what the failure did to the database: the tool's own error
+    // names the statement, never what else was loaded.
+    let applied = if atomic {
+        "The import runs as one transaction, so none of the file was applied."
+    } else {
+        "What the import loaded before it stopped was applied and remains: this \
+         database cannot load a file as one transaction."
+    };
     ImportRepoError::TaskFailed {
         exit_code,
-        stderr: said.trim_end().to_string(),
+        stderr: format!("{}\n{applied}", said.trim_end()),
     }
 }
 
@@ -628,7 +639,9 @@ mod tests {
         }
     }
 
-    struct MockProvider;
+    struct MockProvider {
+        atomic: bool,
+    }
 
     impl DatabaseProvider for MockProvider {
         fn name(&self) -> &str {
@@ -695,6 +708,7 @@ mod tests {
         ) -> std::result::Result<Option<InInstanceImport>, ProviderError> {
             Ok(Some(InInstanceImport {
                 command: "load-from-stdin".into(),
+                atomic: self.atomic,
             }))
         }
         fn import_spec(
@@ -721,6 +735,7 @@ mod tests {
                     },
                     command: "psql".into(),
                     input_filename: input_filename.to_string(),
+                    atomic: self.atomic,
                 })
             } else {
                 Err(ProviderError::UnsupportedFormat(format.to_string()))
@@ -736,10 +751,28 @@ mod tests {
         }
         fn get(&self, name: &str) -> Option<Arc<dyn DatabaseProvider>> {
             if name.eq_ignore_ascii_case("postgres") {
-                Some(Arc::new(MockProvider))
+                Some(Arc::new(MockProvider { atomic: true }))
             } else {
                 None
             }
+        }
+        fn list(&self) -> Vec<String> {
+            vec!["postgres".into()]
+        }
+        fn unregister(&self, _: &str) -> Option<Arc<dyn DatabaseProvider>> {
+            None
+        }
+    }
+
+    /// Hands out a provider whose import cannot run as one transaction.
+    struct NonAtomicRegistry;
+
+    impl DatabaseProviderRegistry for NonAtomicRegistry {
+        fn register(&self, _: Arc<dyn DatabaseProvider>) -> RegistryResult<()> {
+            Ok(())
+        }
+        fn get(&self, _: &str) -> Option<Arc<dyn DatabaseProvider>> {
+            Some(Arc::new(MockProvider { atomic: false }))
         }
         fn list(&self) -> Vec<String> {
             vec!["postgres".into()]
@@ -879,6 +912,67 @@ mod tests {
             message.contains("relation \"x\" does not exist"),
             "{message}"
         );
+    }
+
+    /// A failed import says what it left in the database, which the tool's
+    /// own error never does.
+    async fn failed_import_message<R: DatabaseProviderRegistry>(
+        registry: Arc<R>,
+        streaming: bool,
+    ) -> String {
+        let dir = tempfile::tempdir().unwrap();
+        let env = EnvironmentConfig {
+            database_provider: "postgres".into(),
+            database_version: "17".into(),
+            database_port: None,
+            display_name: None,
+        };
+        let runtime = RuntimeConfig {
+            runtime_provider: "docker".into(),
+            runtime_version: "24".into(),
+            container_name: "container-1".into(),
+        };
+        create_repo_with_config(dir.path(), &env, &runtime);
+        let input_file = dir.path().join("data.sql");
+        std::fs::write(&input_file, "SELECT 1;").unwrap();
+        let usecase = ImportRepoUseCase::new(
+            Arc::new(MockCompute {
+                exit_code: 3,
+                streaming,
+                ..Default::default()
+            }),
+            registry,
+        );
+        match usecase.run(dir.path(), input_file, "sql").await {
+            Err(e @ ImportRepoError::TaskFailed { .. }) => e.to_string(),
+            Err(e) => panic!("expected the task's failure, got: {e}"),
+            Ok(_) => panic!("a non-zero exit must fail the import"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_atomic_import_says_nothing_was_applied() {
+        for streaming in [false, true] {
+            let message = failed_import_message(Arc::new(MockRegistry), streaming).await;
+            assert!(
+                message.contains("none of the file was applied"),
+                "{message}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_non_atomic_import_says_what_it_loaded_remains() {
+        for streaming in [false, true] {
+            let message = failed_import_message(Arc::new(NonAtomicRegistry), streaming).await;
+            // Not "before the failure": an Elasticsearch bulk request applies the
+            // documents after a rejected one too.
+            assert!(
+                message.contains("loaded before it stopped was applied and remains"),
+                "{message}"
+            );
+            assert!(!message.contains("none of the file"), "{message}");
+        }
     }
 
     #[tokio::test]
