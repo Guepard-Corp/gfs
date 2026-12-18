@@ -725,6 +725,7 @@ mod tests {
         import_with_fake_curl_and_limit(dump, existing, BULK_REQUEST_BYTES)
     }
 
+    #[cfg(unix)]
     fn import_with_fake_curl_and_limit(dump: &str, existing: &str, bytes: usize) -> ImportRun {
         use std::os::unix::fs::PermissionsExt;
         let directory = tempfile::tempdir().unwrap();
