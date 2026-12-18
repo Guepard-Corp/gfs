@@ -52,6 +52,7 @@ mod model;
 mod predicate;
 mod pushdown;
 mod route;
+mod snapshot;
 mod worker;
 
 // ===========================================================================
@@ -65,6 +66,7 @@ pub extern "C-unwind" fn _PG_init() {
     unsafe {
         PREV_PLANNER = pg_sys::planner_hook;
         pg_sys::planner_hook = Some(gfs_planner);
+        snapshot::install();
     }
 }
 
