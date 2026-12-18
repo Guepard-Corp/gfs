@@ -619,6 +619,10 @@ fn is_sqlite_database(path: &Path) -> bool {
     if !path.is_file() {
         return false;
     }
+    // Closing a file drops every POSIX lock this process holds on it.
+    if locked_databases().contains(&resolved(path)) {
+        return true;
+    }
     let Ok(mut f) = std::fs::File::open(path) else {
         return false;
     };
@@ -922,10 +926,11 @@ impl DatabaseProvider for SqliteProvider {
         // (init, commit, schema, checkout, export, import) runs through the
         // linked engine and needs nothing installed.
         let mut cmd = std::process::Command::new("sqlite3");
-        cmd.arg(Self::db_path(params)?);
-        if let Some(q) = query {
-            cmd.arg(q);
+        // A script on stdin otherwise runs on past a failing statement.
+        if query.is_some() {
+            cmd.arg("-bail");
         }
+        cmd.arg(Self::db_path(params)?);
         Ok(cmd)
     }
 
@@ -1152,7 +1157,9 @@ impl LocalEngine for SqliteProvider {
         conn.execute_batch("BEGIN IMMEDIATE")
             .map_err(|e| classify_lock_failure(&path, e, self.lock_timeout))?;
 
-        Ok(Some(Box::new(SqliteSnapshotGuard { conn })))
+        let database = resolved(&path);
+        locked_databases().insert(database.clone());
+        Ok(Some(Box::new(SqliteSnapshotGuard { conn, database })))
     }
 
     /// Write a SQL dump that recreates the database when replayed.
@@ -1361,6 +1368,13 @@ const LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 /// Holds SQLite's write lock open for the duration of a storage snapshot.
 struct SqliteSnapshotGuard {
     conn: rusqlite::Connection,
+    database: PathBuf,
+}
+
+fn locked_databases() -> std::sync::MutexGuard<'static, std::collections::HashSet<PathBuf>> {
+    static LOCKED: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<PathBuf>>> =
+        std::sync::LazyLock::new(Default::default);
+    LOCKED.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 impl SnapshotGuard for SqliteSnapshotGuard {
@@ -1371,6 +1385,7 @@ impl SnapshotGuard for SqliteSnapshotGuard {
 
 impl Drop for SqliteSnapshotGuard {
     fn drop(&mut self) {
+        locked_databases().remove(&self.database);
         // The transaction only ever held the lock, so rolling back and
         // committing are equivalent; rollback is the honest description. A
         // failure here is not actionable — closing the connection releases the
@@ -1588,7 +1603,7 @@ mod tests {
     }
 
     #[test]
-    fn query_client_command_opens_a_shell_or_runs_one_statement() {
+    fn query_client_command_opens_a_shell_or_runs_a_script_from_stdin() {
         let p = SqliteProvider::new();
         let params = params_with_path("/srv/db.sqlite");
 
@@ -1597,9 +1612,10 @@ mod tests {
         let args: Vec<_> = interactive.get_args().collect();
         assert_eq!(args, ["/srv/db.sqlite"]);
 
+        // The SQL goes on stdin; `-bail` stops the script at its first error.
         let with_query = p.query_client_command(&params, Some("SELECT 1;")).unwrap();
         let args: Vec<_> = with_query.get_args().collect();
-        assert_eq!(args, ["/srv/db.sqlite", "SELECT 1;"]);
+        assert_eq!(args, ["-bail", "/srv/db.sqlite"]);
     }
 
     /// The guard excludes other writers, and LEAVES THE LOG ALONE.
@@ -1728,6 +1744,49 @@ mod tests {
             matches!(err, ProviderError::Busy(_)),
             "real contention must be classified as busy: {err}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn finding_the_database_again_keeps_the_snapshot_write_lock() {
+        const CONTENDER_DB: &str = "GFS_TEST_CONTENDER_DB";
+        if let Ok(db) = std::env::var(CONTENDER_DB) {
+            let conn = rusqlite::Connection::open(db).unwrap();
+            conn.busy_timeout(std::time::Duration::ZERO).unwrap();
+            conn.execute_batch("BEGIN IMMEDIATE; ROLLBACK")
+                .expect("the write lock is free");
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("app.db");
+        rusqlite::Connection::open(&db)
+            .unwrap()
+            .execute_batch("CREATE TABLE t(a)")
+            .unwrap();
+        let another_process_can_write = || {
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "sqlite::tests::finding_the_database_again_keeps_the_snapshot_write_lock",
+                ])
+                .env(CONTENDER_DB, &db)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        };
+        let params = params_for_dir(dir.path());
+        assert!(another_process_can_write(), "precondition: no guard yet");
+
+        let guard = SqliteProvider::new().prepare_for_snapshot(&params).unwrap();
+        assert!(guard.is_some());
+        assert!(!another_process_can_write(), "precondition: guard held");
+        SqliteProvider::resolve(&params).unwrap();
+        assert!(!another_process_can_write());
+
+        drop(guard);
+        assert!(another_process_can_write());
     }
 
     /// A read-only database has no writer to exclude, so claiming a write lock
