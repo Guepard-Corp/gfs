@@ -94,6 +94,13 @@ pub trait Repository: Send + Sync {
     /// Initialise a new, empty repository at `path`, with an optional mount point written to config.
     async fn init(&self, path: &Path, mount_point: Option<String>) -> Result<()>;
 
+    async fn discard(&self, path: &Path) -> Result<()> {
+        Err(RepositoryError::Internal(format!(
+            "this repository store cannot remove '{}'",
+            path.display()
+        )))
+    }
+
     /// Return the workspace data directory for the current HEAD commit.
     /// Used to provide the host-side bind-mount path when provisioning a database.
     async fn get_workspace_data_dir_for_head(&self, repo: &Path) -> Result<PathBuf>;
