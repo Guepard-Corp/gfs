@@ -326,7 +326,17 @@ impl<R: DatabaseProviderRegistry> CheckoutRepoUseCase<R> {
                     RepositoryError::RevisionNotFound("(empty branch name)".to_string()),
                 ));
             }
-            Some(_) => {
+            Some(branch_name) => {
+                // Here as well as in `create_branch`, because that runs after the
+                // compute is stopped: refused only there, a bad name would leave
+                // the database offline.
+                crate::repo_utils::branch_name::validate_branch_name(branch_name.trim()).map_err(
+                    |e| {
+                        CheckoutRepoError::Repository(RepositoryError::InvalidBranchName(
+                            e.to_string(),
+                        ))
+                    },
+                )?;
                 let start_rev = if revision.is_empty() {
                     "HEAD"
                 } else {
@@ -1266,6 +1276,133 @@ mod tests {
             .run(dir.path().to_path_buf(), "main".into(), Some("".into()))
             .await;
         assert!(matches!(result, Err(CheckoutRepoError::Repository(_))));
+    }
+
+    /// A compute that fails the test if it is ever touched. Only the methods the
+    /// trait leaves without a default are written out.
+    struct ComputeMustNotBeTouched;
+
+    #[async_trait]
+    impl Compute for ComputeMustNotBeTouched {
+        async fn provision(
+            &self,
+            _: &ComputeDefinition,
+        ) -> crate::ports::compute::Result<InstanceId> {
+            unimplemented!("provision")
+        }
+        async fn start(
+            &self,
+            _: &InstanceId,
+            _: StartOptions,
+        ) -> crate::ports::compute::Result<InstanceStatus> {
+            unimplemented!("start")
+        }
+        async fn stop(&self, _: &InstanceId) -> crate::ports::compute::Result<InstanceStatus> {
+            panic!("compute stopped before the branch name was checked")
+        }
+        async fn restart(&self, _: &InstanceId) -> crate::ports::compute::Result<InstanceStatus> {
+            unimplemented!("restart")
+        }
+        async fn status(&self, _: &InstanceId) -> crate::ports::compute::Result<InstanceStatus> {
+            unimplemented!("status")
+        }
+        async fn prepare_for_snapshot(
+            &self,
+            _: &InstanceId,
+            _: &[String],
+        ) -> crate::ports::compute::Result<()> {
+            unimplemented!("prepare_for_snapshot")
+        }
+        async fn logs(
+            &self,
+            _: &InstanceId,
+            _: crate::ports::compute::LogsOptions,
+        ) -> crate::ports::compute::Result<Vec<crate::ports::compute::LogEntry>> {
+            unimplemented!("logs")
+        }
+        async fn pause(&self, _: &InstanceId) -> crate::ports::compute::Result<InstanceStatus> {
+            unimplemented!("pause")
+        }
+        async fn unpause(&self, _: &InstanceId) -> crate::ports::compute::Result<InstanceStatus> {
+            unimplemented!("unpause")
+        }
+        async fn get_connection_info(
+            &self,
+            _: &InstanceId,
+            _: u16,
+        ) -> crate::ports::compute::Result<crate::ports::compute::InstanceConnectionInfo> {
+            unimplemented!("get_connection_info")
+        }
+        async fn get_instance_data_mount_host_path(
+            &self,
+            _: &InstanceId,
+            _: &str,
+        ) -> crate::ports::compute::Result<Option<PathBuf>> {
+            unimplemented!("get_instance_data_mount_host_path")
+        }
+        async fn remove_instance(&self, _: &InstanceId) -> crate::ports::compute::Result<()> {
+            unimplemented!("remove_instance")
+        }
+        async fn get_task_connection_info(
+            &self,
+            _: &InstanceId,
+            _: u16,
+        ) -> crate::ports::compute::Result<crate::ports::compute::InstanceConnectionInfo> {
+            unimplemented!("get_task_connection_info")
+        }
+        async fn run_task(
+            &self,
+            _: &ComputeDefinition,
+            _: &str,
+            _: Option<&InstanceId>,
+        ) -> crate::ports::compute::Result<crate::ports::compute::ExecOutput> {
+            unimplemented!("run_task")
+        }
+    }
+
+    /// The MCP checkout tool and the data plane's local checkout call `run`
+    /// directly, without the CLI's check. A refused name must be refused here,
+    /// and before the compute is stopped, so a bad request never takes the
+    /// database offline. `MockRepository::create_branch` accepts anything, so
+    /// the refusal can only come from `run` itself.
+    #[tokio::test]
+    async fn checkout_create_branch_refuses_reserved_names_before_stopping_compute() {
+        for name in [
+            "detached",
+            "Detached",
+            "detached/x",
+            "x.lock",
+            "-x",
+            ".hidden",
+            "a b",
+            "a//b",
+        ] {
+            let usecase = CheckoutRepoUseCase::new(
+                Arc::new(MockRepository {
+                    current_commit: "abc123".into(),
+                    runtime_config: Some(RuntimeConfig {
+                        runtime_provider: "docker".into(),
+                        runtime_version: "24".into(),
+                        container_name: "container-1".into(),
+                    }),
+                }),
+                Arc::new(ComputeMustNotBeTouched),
+                Arc::new(MockRegistry),
+            );
+            let dir = tempfile::tempdir().unwrap();
+            let result = usecase
+                .run(dir.path().to_path_buf(), "main".into(), Some(name.into()))
+                .await;
+            assert!(
+                matches!(
+                    result,
+                    Err(CheckoutRepoError::Repository(
+                        RepositoryError::InvalidBranchName(_)
+                    ))
+                ),
+                "{name:?} should be refused as an invalid branch name, got {result:?}"
+            );
+        }
     }
 
     #[tokio::test]
