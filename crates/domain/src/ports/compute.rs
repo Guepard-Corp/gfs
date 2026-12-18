@@ -420,6 +420,30 @@ pub struct InstanceProfile {
     pub instance_name: Option<String>,
     #[serde(default)]
     pub extension: Option<super::instance_extension::InstanceExtension>,
+    #[serde(default)]
+    pub published_image: Option<PublishedImage>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublishedImage {
+    pub local_repository: String,
+    pub registry_repository: String,
+    pub tag_suffix: String,
+}
+
+impl PublishedImage {
+    pub fn reference_for(&self, image: &str) -> Option<String> {
+        let tag = image
+            .strip_prefix(self.local_repository.as_str())?
+            .strip_prefix(':')?;
+        if tag.is_empty() || tag.contains(['@', ':', '/']) {
+            return None;
+        }
+        Some(format!(
+            "{}:{tag}{}",
+            self.registry_repository, self.tag_suffix
+        ))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1171,5 +1195,56 @@ mod tests {
             serde_json::from_str(r#"{"cpu_millicores":0,"memory_mb":0}"#).unwrap();
         assert_eq!(zeroed.cpu_millicores, 0);
         assert_eq!(zeroed.memory_mb, 0);
+    }
+
+    fn gfs_postgres_published_on_ghcr() -> PublishedImage {
+        PublishedImage {
+            local_repository: "gfs-postgres".into(),
+            registry_repository: "ghcr.io/guepard-corp/gfs-postgres".into(),
+            tag_suffix: "-0.7.3".into(),
+        }
+    }
+
+    #[test]
+    fn a_local_image_name_resolves_to_its_published_reference() {
+        assert_eq!(
+            gfs_postgres_published_on_ghcr().reference_for("gfs-postgres:17"),
+            Some("ghcr.io/guepard-corp/gfs-postgres:17-0.7.3".to_string())
+        );
+    }
+
+    #[test]
+    fn an_image_from_another_repository_has_no_published_reference() {
+        let published = gfs_postgres_published_on_ghcr();
+
+        assert_eq!(published.reference_for("pgvector/pgvector:pg17"), None);
+        assert_eq!(published.reference_for("gfs-postgres-dev:17"), None);
+        assert_eq!(
+            published.reference_for("registry.lan:5000/gfs-postgres:17"),
+            None
+        );
+    }
+
+    #[test]
+    fn an_untagged_or_digest_pinned_image_has_no_published_reference() {
+        let published = gfs_postgres_published_on_ghcr();
+
+        assert_eq!(published.reference_for("gfs-postgres"), None);
+        assert_eq!(published.reference_for("gfs-postgres:"), None);
+        assert_eq!(
+            published.reference_for("gfs-postgres@sha256:41e8195b"),
+            None
+        );
+        assert_eq!(
+            published.reference_for("gfs-postgres:17@sha256:41e8195b"),
+            None
+        );
+    }
+
+    #[test]
+    fn a_definition_serialised_before_published_images_existed_still_loads() {
+        let profile: InstanceProfile = serde_json::from_str(r#"{"name_prefix":null}"#).unwrap();
+
+        assert_eq!(profile.published_image, None);
     }
 }
