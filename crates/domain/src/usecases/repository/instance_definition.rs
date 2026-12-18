@@ -9,6 +9,7 @@ pub fn rebuilt_instance_definition(
 ) -> ComputeDefinition {
     let mut definition = container.definition_with_overrides(&config.compute_params());
     definition.image = config.instance_image(&definition.image);
+    definition.profile.extension = config.compute_extension();
     credentials.apply_to_env(&mut definition.env);
     definition
 }
@@ -111,5 +112,30 @@ mod tests {
         );
 
         assert_eq!(definition.image, "mirror.example/engine:1@sha256:00");
+    }
+
+    #[test]
+    fn a_rebuilt_instance_carries_the_extension_recorded_at_init() {
+        use crate::ports::instance_extension::{InstanceExtension, SecretFile, SecretMount};
+        let extension = InstanceExtension {
+            secret: SecretMount {
+                volume_name: "guepard-replica-tls".into(),
+                secret_name: "guepard-replica-tls-0123".into(),
+                mount_path: "/etc/guepard-replica-tls".into(),
+                files: vec![SecretFile {
+                    key: "tls.crt".into(),
+                    mode: 0o444,
+                }],
+                env: Default::default(),
+            },
+            init_step: None,
+        };
+        let mut recorded = config(None);
+        recorded.compute.as_mut().unwrap().extension = Some(extension.clone());
+
+        let definition =
+            rebuilt_instance_definition(&PasswordlessEngine, &recorded, &credentials());
+
+        assert_eq!(definition.profile.extension, Some(extension));
     }
 }

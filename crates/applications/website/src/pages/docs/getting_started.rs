@@ -24,7 +24,7 @@ pub fn GettingStarted() -> impl IntoView {
 
             <h2>"Supported Databases"</h2>
             <ul>
-                <li>"PostgreSQL (versions 13-18)"</li>
+                <li>"PostgreSQL (versions 14-18)"</li>
                 <li>"MySQL (versions 8.0-8.1)"</li>
             </ul>
 
