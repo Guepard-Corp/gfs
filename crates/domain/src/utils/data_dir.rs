@@ -11,8 +11,11 @@ use crate::utils::current_user;
 
 pub fn prepare_for_database_provider(provider_name: &str, host_data_dir: &Path) -> io::Result<()> {
     #[cfg(unix)]
-    if provider_name.eq_ignore_ascii_case("clickhouse") {
-        prepare_clickhouse_data_dir(host_data_dir)?;
+    if ["clickhouse", "elasticsearch"]
+        .iter()
+        .any(|name| provider_name.eq_ignore_ascii_case(name))
+    {
+        open_data_dir_to_container_user(host_data_dir)?;
     }
 
     let _ = (provider_name, host_data_dir);
@@ -20,7 +23,7 @@ pub fn prepare_for_database_provider(provider_name: &str, host_data_dir: &Path) 
 }
 
 #[cfg(unix)]
-fn prepare_clickhouse_data_dir(host_data_dir: &Path) -> io::Result<()> {
+fn open_data_dir_to_container_user(host_data_dir: &Path) -> io::Result<()> {
     let metadata = std::fs::metadata(host_data_dir)?;
     let mut permissions = metadata.permissions();
     permissions.set_mode(0o777);
