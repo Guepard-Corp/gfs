@@ -69,3 +69,4 @@ gfs-storage-apfs = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 gfs-storage-btrfs = { workspace = true }
+gfs-storage-zfs = { workspace = true }
