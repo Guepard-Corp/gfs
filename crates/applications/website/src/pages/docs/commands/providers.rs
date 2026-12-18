@@ -18,7 +18,7 @@ pub fn CommandProviders() -> impl IntoView {
             <h3>"List all providers"</h3>
             <CodeBlock code="gfs providers"/>
             <p>"Output:"</p>
-            <pre><code>"  database_provider    | version                        | features                                          \n  ---------------------+--------------------------------+---------------------------------------------------\n  clickhouse           | 24.8.14.39                     | schema, import                                    \n  elasticsearch        | 8.15.3                         | schema, import, export                            \n  mongodb              | 7.0                            | schema, import, export                            \n  mysql                | 8.0, 8.1                       | tls, schema, masking, backup, import              \n  postgres             | 13, 14, 15, 16, 17, 18         | tls, schema, masking, auto-scaling, performance...\n\n  Images are pulled from Docker Hub by default."</code></pre>
+            <pre><code>"  database_provider    | version                        | features                                          \n  ---------------------+--------------------------------+---------------------------------------------------\n  clickhouse           | 24.8.14.39                     | schema, import                                    \n  elasticsearch        | 8.15.3                         | schema, import, export                            \n  mongodb              | 7.0                            | schema, import, export                            \n  mysql                | 8.0, 8.1                       | tls, schema, masking, backup, import              \n  postgres             | 14, 15, 16, 17, 18             | tls, schema, masking, auto-scaling, performance...\n\n  Images are pulled from Docker Hub by default."</code></pre>
 
             <h3>"Show details for a specific provider"</h3>
             <CodeBlock code="gfs providers postgres"/>
@@ -26,7 +26,7 @@ pub fn CommandProviders() -> impl IntoView {
             <h2>"Supported Providers"</h2>
             <h3>"PostgreSQL"</h3>
             <ul>
-                <li><strong>"Versions:"</strong>" 13, 14, 15, 16, 17, 18"</li>
+                <li><strong>"Versions:"</strong>" 14, 15, 16, 17, 18"</li>
                 <li><strong>"Features:"</strong>" TLS, schema management, data masking, auto-scaling, performance monitoring"</li>
             </ul>
 

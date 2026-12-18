@@ -5,16 +5,13 @@
 //! makes that start fail with "port is already allocated", the same shape as a
 //! start that fails for any other reason once the instance exists.
 //!
-//! Before the fix, the repository named the container only after a successful
-//! start: `init` failed, `destroy` then reported success and removed `.gfs`,
-//! and the created container was left behind with nothing pointing at it.
+//! A failed init removes the container it created and the `.gfs` it wrote, so
+//! the corrected retry is not refused as "already initialized".
 //!
 //! Needs a container runtime and the locally built `gfs-postgres:17` image;
 //! skipped (not failed) without them.
 
 mod common;
-
-use std::path::Path;
 
 use common::cli_runner::run_gfs;
 use common::container_runtime::runtime_command;
@@ -43,14 +40,6 @@ impl Drop for Cleanup {
 fn image_available() -> bool {
     runtime_command()
         .args(["image", "inspect", IMAGE])
-        .output()
-        .map(|out| out.status.success())
-        .unwrap_or(false)
-}
-
-fn container_exists(name: &str) -> bool {
-    runtime_command()
-        .args(["container", "inspect", name])
         .output()
         .map(|out| out.status.success())
         .unwrap_or(false)
@@ -114,22 +103,8 @@ fn hold_a_host_port() -> (String, String) {
     (id, host_port)
 }
 
-fn recorded_container_name(repo: &Path) -> Option<String> {
-    let config = std::fs::read_to_string(repo.join(".gfs/config.toml")).ok()?;
-    config.lines().find_map(|line| {
-        let value = line.trim().strip_prefix("container_name")?;
-        Some(
-            value
-                .trim_start_matches([' ', '='])
-                .trim()
-                .trim_matches('"')
-                .to_string(),
-        )
-    })
-}
-
 #[test]
-fn a_failed_start_leaves_a_container_that_destroy_removes() {
+fn a_failed_start_removes_the_container_and_the_repository_it_created() {
     if !image_available() {
         eprintln!("SKIP: image {IMAGE} absent or no container runtime");
         return;
@@ -159,24 +134,21 @@ fn a_failed_start_leaves_a_container_that_destroy_removes() {
         "init failed for another reason: {stderr}"
     );
 
-    let created = containers_labelled_for(repo);
-    assert_eq!(
-        created.len(),
-        1,
-        "expected one container for {repo}: {created:?}"
-    );
-    let container = created[0].clone();
-    cleanup.database = Some(container.clone());
-    assert_eq!(
-        recorded_container_name(dir.path()).as_deref(),
-        Some(container.as_str()),
-        "the failed init does not record the container it created"
+    assert!(
+        stderr.contains("port is already in use"),
+        "the port conflict is not named as such: {stderr}"
     );
 
-    let (ok, _, stderr) = run_gfs(["gfs", "destroy", "--path", repo, "-y"]);
-    assert!(ok, "destroy failed: {stderr}");
+    let created = containers_labelled_for(repo);
+    if let Some(container) = created.first() {
+        cleanup.database = Some(container.clone());
+    }
     assert!(
-        !container_exists(&container),
-        "destroy left the container {container} behind"
+        created.is_empty(),
+        "the failed init left its container behind: {created:?}"
+    );
+    assert!(
+        !dir.path().join(".gfs").exists(),
+        "the failed init left its repository behind, so a retry is refused"
     );
 }
