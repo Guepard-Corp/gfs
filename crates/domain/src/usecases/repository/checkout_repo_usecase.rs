@@ -173,6 +173,7 @@ impl<R: DatabaseProviderRegistry> CheckoutRepoUseCase<R> {
         // The provider compares such a file against the commit's own copy.
         if let Some(provider) = &provider
             && commit.snapshot_hash.len() > 2
+            && commit.snapshot_hash.is_char_boundary(2)
         {
             let snapshot = repo_layout::snapshot_path(path, &commit.snapshot_hash);
             changed.retain(|file| {
