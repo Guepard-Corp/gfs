@@ -1914,6 +1914,13 @@ mod tests {
         // blind spot being closed: SQLite writes in place, in 4096-byte pages,
         // so a one-row INSERT is a size-identical write.
         fs::write(ws.join("db"), "aaaa").unwrap();
+        let rewritten_at = std::time::SystemTime::now() + std::time::Duration::from_secs(1);
+        fs::File::options()
+            .write(true)
+            .open(ws.join("db"))
+            .unwrap()
+            .set_modified(rewritten_at)
+            .unwrap();
         fs::write(ws.join("new"), "x").unwrap();
         assert_eq!(
             workspace_changes(ws, &baseline, &[]).unwrap(),
