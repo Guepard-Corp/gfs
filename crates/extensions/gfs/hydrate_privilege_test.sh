@@ -68,7 +68,7 @@ as_user app_rw -c "CREATE FUNCTION app_rw.note() RETURNS text LANGUAGE sql AS \$
 echo "== hydration by readers"
 [[ "$(as_user app_rw -c 'SELECT count(*) FROM customers' 2>&1)" == "3" ]] \
   && ok "a readwrite reader hydrates a cold table" || bad "a readwrite reader hydrates a cold table"
-[[ "$(as_user app_ro -c 'SELECT count(*) FROM orders; SELECT current_user' 2>&1 | tr '\n' ' ')" == "2 app_ro " ]] \
+[[ "$(as_user app_ro -1 -c 'SELECT count(*) FROM orders' -c 'SELECT current_user' 2>&1 | tr '\n' ' ')" == "2 app_ro " ]] \
   && ok "a readonly reader hydrates a cold table and stays itself" || bad "a readonly reader hydrates a cold table and stays itself"
 [[ "$(super -c "SELECT whole_cached FROM gfs.clone_source WHERE relid = 'public.customers'::regclass")" == "t" ]] \
   && ok "the hydration recorded the table as wholly copied" || bad "the hydration recorded the table as wholly copied"
