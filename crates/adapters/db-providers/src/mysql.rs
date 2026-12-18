@@ -7,8 +7,9 @@ use std::sync::Arc;
 use gfs_domain::ports::compute::{ComputeDefinition, ComputeResources, EnvVar, PortMapping};
 use gfs_domain::ports::database_provider::{
     ConnectionParams, ContainerProvider, DataFormat, DatabaseProvider, DatabaseProviderArg,
-    DatabaseProviderRegistry, ExportSpec, ImportSpec, ProviderError, Result, RoleLogin, SIGTERM,
-    SchemaExtractionSpec, StdinCommand, SupportedFeature,
+    DatabaseProviderRegistry, ExportSpec, ImportSpec, InInstanceExport, InInstanceImport,
+    ProviderError, Result, RoleLogin, SIGTERM, SchemaExtractionSpec, StdinCommand,
+    SupportedFeature,
 };
 
 const NAME: &str = "mysql";
@@ -31,6 +32,11 @@ const ENV_DATABASE: &str = "MYSQL_DATABASE";
 
 const DEFAULT_ROOT_PASSWORD: &str = "mysql";
 const DEFAULT_DB: &str = "mysql";
+
+/// A client run inside the database's own container: the root password from
+/// that container's environment, as `query_in_instance_command` takes it.
+const IN_INSTANCE_CLIENT: &str = r#"MYSQL_PWD="${MYSQL_ROOT_PASSWORD:-mysql}""#;
+const IN_INSTANCE_TARGET: &str = r#"-h 127.0.0.1 -u root "${MYSQL_DATABASE:-mysql}""#;
 
 /// Flushes every dirty page and waits for a checkpoint at the end of the redo
 /// log; see [`ContainerProvider::prepare_for_snapshot`]. `settled` prints that
@@ -720,6 +726,36 @@ impl ContainerProvider for MysqlProvider {
         }
     }
 
+    fn import_in_instance(
+        &self,
+        format: &str,
+        _input_filename: &str,
+    ) -> std::result::Result<Option<InInstanceImport>, ProviderError> {
+        // The same client and semantics as the sidecar, the file on stdin.
+        match format {
+            "sql" => Ok(Some(InInstanceImport {
+                command: format!("{IN_INSTANCE_CLIENT} mysql {IN_INSTANCE_TARGET}"),
+                atomic: false,
+            })),
+            other => Err(ProviderError::UnsupportedFormat(other.to_string())),
+        }
+    }
+
+    fn export_in_instance(
+        &self,
+        format: &str,
+    ) -> std::result::Result<Option<InInstanceExport>, ProviderError> {
+        let (flags, filename) = match format {
+            "sql" => (format!(" {DUMP_FITS_SERVER}"), "export.sql"),
+            "schema" => (" --no-data".to_string(), "schema.sql"),
+            other => return Err(ProviderError::UnsupportedFormat(other.to_string())),
+        };
+        Ok(Some(InInstanceExport {
+            command: format!("{IN_INSTANCE_CLIENT} mysqldump{flags} {IN_INSTANCE_TARGET}"),
+            output_filename: filename.to_string(),
+        }))
+    }
+
     fn query_in_instance_command(
         &self,
         sql: &str,
@@ -875,6 +911,37 @@ fn instance_database_argument(database: Option<&str>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Inside the database's container: loopback, the file on stdin and the
+    /// dump on stdout.
+    #[test]
+    fn in_instance_commands_use_loopback_and_the_standard_streams() {
+        let p = MysqlProvider::new();
+        let import = p.import_in_instance("sql", "seed.sql").unwrap().unwrap();
+        assert!(
+            import.command.contains("mysql -h 127.0.0.1 -u root"),
+            "{}",
+            import.command
+        );
+        assert!(!import.command.contains("/data/"), "{}", import.command);
+        let sql = p.export_in_instance("sql").unwrap().unwrap();
+        assert!(
+            sql.command
+                .contains("mysqldump --net-buffer-length=64K -h 127.0.0.1"),
+            "{}",
+            sql.command
+        );
+        assert!(!sql.command.contains('>'), "writes stdout: {}", sql.command);
+        assert_eq!(sql.output_filename, "export.sql");
+        let schema = p.export_in_instance("schema").unwrap().unwrap();
+        assert!(
+            schema.command.contains("mysqldump --no-data"),
+            "{}",
+            schema.command
+        );
+        assert_eq!(schema.output_filename, "schema.sql");
+        assert!(p.import_in_instance("csv", "x.csv").is_err());
+    }
 
     const OWNER: RoleLogin<'static> = RoleLogin {
         username: "owner",
