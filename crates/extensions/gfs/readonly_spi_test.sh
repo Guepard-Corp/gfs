@@ -87,7 +87,7 @@ expect "ftwice() again" 600 "$(super -c 'SELECT ftwice()' 2>&1)"
 
 echo "== a STABLE SQL function, a cursor and an EXECUTE reuse the snapshot of the statement that planned them"
 expect "STABLE SQL function" 300 "$(super -c 'SELECT fsql()' 2>&1)"
-expect "DECLARE CURSOR" 300 "$(super -c "BEGIN; DECLARE c CURSOR FOR SELECT id FROM cur; FETCH ALL FROM c; COMMIT;" 2>&1 | grep -c '^[0-9]')"
+expect "DECLARE CURSOR" 300 "$(super <<<"BEGIN; DECLARE c CURSOR FOR SELECT id FROM cur; FETCH ALL FROM c; COMMIT;" 2>&1 | grep -c '^[0-9]')"
 expect "the cursor read owned cur" t "$(whole cur)"
 expect "EXECUTE of a prepared statement" 300 "$(super -c "PREPARE p AS SELECT count(*) FROM prep; EXECUTE p;" 2>&1)"
 
