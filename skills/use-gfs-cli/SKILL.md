@@ -9,7 +9,7 @@ GFS brings Git-like version control to your databases. Commit database states, c
 
 ## Supported Databases
 
-- PostgreSQL (versions 13-18)
+- PostgreSQL (versions 14-18)
 - MySQL (versions 8.0-8.1)
 - SQLite (version 3) — file-based; needs no container runtime
 

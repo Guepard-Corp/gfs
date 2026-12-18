@@ -19,7 +19,7 @@ use anyhow::{Result, bail};
 use gfs_db_providers as containers;
 use gfs_domain::adapters::gfs_repository::GfsRepository;
 use gfs_domain::model::config::GfsConfig;
-use gfs_domain::ports::compute::{Compute, InstanceId};
+use gfs_domain::ports::compute::{Compute, ComputeError, InstanceId};
 use gfs_domain::ports::database_provider::{
     DatabaseProviderRegistry, InMemoryDatabaseProviderRegistry,
 };
@@ -27,7 +27,7 @@ use gfs_domain::ports::repository::Repository;
 
 use super::compute_support::compute_for_repo;
 use crate::cli_utils::get_repo_dir;
-use crate::output::{cyan, green, yellow};
+use crate::output::{cyan, green};
 
 pub async fn destroy(path: Option<PathBuf>, yes: bool) -> Result<()> {
     let repo_path = path.unwrap_or_else(get_repo_dir);
@@ -70,12 +70,21 @@ pub async fn destroy(path: Option<PathBuf>, yes: bool) -> Result<()> {
                 Ok(()) => {
                     println_safe!("  {} removed compute instance {}", green("✓"), cyan(name))?
                 }
-                Err(e) => {
-                    eprintln!(
-                        "  {} could not remove instance {name}: {e} (continuing)",
-                        yellow("!")
-                    )
-                }
+                Err(ComputeError::NotFound(_)) => println_safe!(
+                    "  {} compute instance {} was already gone",
+                    green("✓"),
+                    cyan(name)
+                )?,
+                // `.gfs` is the only record of which instance this is: removing
+                // it now would leave the instance running with nothing pointing
+                // at it.
+                Err(e) => bail!(
+                    "could not remove the compute instance {name}: {e}. {} was kept, as it \
+                     is the only record of the instance: run `gfs destroy` again once the \
+                     runtime can be reached, or delete it by hand if the instance no longer \
+                     exists anywhere",
+                    gfs_dir.display()
+                ),
             }
         }
     }
@@ -139,12 +148,7 @@ async fn remove_gfs_as_root(
     // Reuse the repo's own engine image (guaranteed present locally): re-tag the
     // provider default with the configured major version.
     let mut definition = provider.require_container()?.definition();
-    if let Some(env) = config.environment.as_ref()
-        && !env.database_version.is_empty()
-        && let Some((base, _)) = definition.image.clone().rsplit_once(':')
-    {
-        definition.image = format!("{base}:{}", env.database_version);
-    }
+    definition.image = config.instance_image(&definition.image);
     definition.host_data_dir = Some(repo_path.to_path_buf());
     definition.data_dir = PathBuf::from("/work");
     definition.user = Some("0:0".to_string());

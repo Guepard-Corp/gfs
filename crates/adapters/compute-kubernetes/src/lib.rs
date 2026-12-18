@@ -19,6 +19,7 @@ use gfs_domain::ports::compute::{
     InstanceConnectionInfo, InstanceId, InstanceState, InstanceStatus, LogEntry, LogStream,
     LogsOptions, NodeAllocation, PortMapping, Result, RuntimeDescriptor, StartOptions,
 };
+use gfs_domain::ports::instance_extension::{InstanceExtension, is_dns_label};
 use gfs_domain::utils::pg_hba::{LOCAL_LOGIN_RULES, SEALED_HBA_PATH};
 use gfs_domain::utils::pgpass::{
     MANAGEMENT_PGPASS_DIR, MANAGEMENT_PGPASS_FILE, MANAGEMENT_PGPASS_PATH, PGPASSFILE_ENV,
@@ -112,6 +113,118 @@ fn k8s_tls_secret() -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+fn add_extension(
+    extension: &InstanceExtension,
+    image: &str,
+    (volumes, mounts): (&mut Vec<Volume>, &mut Vec<VolumeMount>),
+    env: &mut Vec<k8s_openapi::api::core::v1::EnvVar>,
+    init_containers: &mut Vec<Container>,
+) {
+    let secret = &extension.secret;
+    volumes.push(Volume {
+        name: secret.volume_name.clone(),
+        secret: Some(SecretVolumeSource {
+            secret_name: Some(secret.secret_name.clone()),
+            optional: Some(true),
+            default_mode: Some(0o400),
+            items: Some(
+                secret
+                    .files
+                    .iter()
+                    .map(|file| KeyToPath {
+                        key: file.key.clone(),
+                        path: file.key.clone(),
+                        mode: i32::try_from(file.mode).ok(),
+                    })
+                    .collect(),
+            ),
+        }),
+        ..Default::default()
+    });
+    mounts.push(VolumeMount {
+        name: secret.volume_name.clone(),
+        mount_path: secret.mount_path.clone(),
+        read_only: Some(true),
+        ..Default::default()
+    });
+    env.extend(
+        secret
+            .env
+            .iter()
+            .map(|(name, value)| k8s_openapi::api::core::v1::EnvVar {
+                name: name.clone(),
+                value: Some(value.clone()),
+                ..Default::default()
+            }),
+    );
+    if let Some(step) = &extension.init_step {
+        let step_mounts = step
+            .volumes
+            .iter()
+            .filter_map(|name| mounts.iter().find(|mount| &mount.name == name))
+            .map(|mount| VolumeMount {
+                name: mount.name.clone(),
+                mount_path: mount.mount_path.clone(),
+                ..Default::default()
+            })
+            .collect();
+        init_containers.push(Container {
+            name: step.name.clone(),
+            image: Some(image.to_string()),
+            image_pull_policy: Some("IfNotPresent".to_string()),
+            command: Some(vec![
+                "sh".to_string(),
+                "-c".to_string(),
+                step.command.clone(),
+            ]),
+            volume_mounts: Some(step_mounts),
+            ..Default::default()
+        });
+    }
+}
+
+fn refuse_an_unservable_extension(
+    def: &ComputeDefinition,
+    statefulset: &StatefulSet,
+) -> Result<()> {
+    let Some(extension) = &def.profile.extension else {
+        return Ok(());
+    };
+    extension.validate(&def.data_dir)?;
+    let pod = statefulset
+        .spec
+        .as_ref()
+        .and_then(|spec| spec.template.spec.as_ref());
+    let scratch_volumes: Vec<&str> = pod
+        .and_then(|pod| pod.volumes.as_ref())
+        .into_iter()
+        .flatten()
+        .filter(|volume| volume.empty_dir.is_some())
+        .map(|volume| volume.name.as_str())
+        .collect();
+    let mount_paths: Vec<&str> = pod
+        .into_iter()
+        .flat_map(|pod| &pod.containers)
+        .flat_map(|container| container.volume_mounts.iter().flatten())
+        .filter(|mount| mount.name != extension.secret.volume_name)
+        .map(|mount| mount.mount_path.as_str())
+        .collect();
+    if mount_paths.contains(&extension.secret.mount_path.as_str()) {
+        return Err(ComputeError::Internal(format!(
+            "invalid instance extension: mount path '{}' is taken",
+            extension.secret.mount_path
+        )));
+    }
+    for volume in extension.init_step.iter().flat_map(|step| &step.volumes) {
+        if !scratch_volumes.contains(&volume.as_str()) {
+            return Err(ComputeError::Internal(format!(
+                "invalid instance extension: an init step mounts only scratch volumes, not '{volume}'"
+            )));
+        }
+    }
+    Ok(())
+}
+
 const TLS_VOLUME: &str = "gfs-tls";
 const TLS_MOUNT_PATH: &str = "/etc/gfs-tls";
 
@@ -138,6 +251,28 @@ fn tls_secret_volume(secret_name: &str) -> (Volume, VolumeMount) {
         ..Default::default()
     };
     (volume, mount)
+}
+
+fn is_mysql_family(image: &str) -> bool {
+    ["mysql", "maria", "percona"]
+        .iter()
+        .any(|family| image.contains(family))
+}
+
+const MYSQL_TLS_VOLUME: &str = "gfs-mysql-tls";
+const MYSQL_TLS_DIR: &str = "/var/lib/gfs-tls";
+
+/// mysqld drops to its own user, which cannot read the root-owned key the
+/// secret mounts, so a root init container hands it a copy it owns. The copy
+/// keeps the names and modes the Postgres entrypoint writes, so certificate
+/// renewal can replace either engine's pair in place.
+fn mysql_tls_copy_command() -> String {
+    format!(
+        "cp {TLS_MOUNT_PATH}/tls.crt {MYSQL_TLS_DIR}/server.crt \
+         && cp {TLS_MOUNT_PATH}/tls.key {MYSQL_TLS_DIR}/server.key \
+         && chmod 0644 {MYSQL_TLS_DIR}/server.crt && chmod 0600 {MYSQL_TLS_DIR}/server.key \
+         && if [ \"$(id -u)\" = 0 ]; then chown mysql:mysql {MYSQL_TLS_DIR}/server.crt {MYSQL_TLS_DIR}/server.key; fi"
+    )
 }
 
 const PGPASS_VOLUME: &str = "gfs-pgpass";
@@ -352,6 +487,20 @@ fn postgres_readiness_command(port: i32) -> Vec<String> {
     ]
 }
 
+fn pod_security_context_for(def: &ComputeDefinition) -> PodSecurityContext {
+    match def.profile.run_as {
+        Some(user) => PodSecurityContext {
+            run_as_user: Some(user.uid),
+            fs_group: Some(user.fs_group),
+            ..Default::default()
+        },
+        None => PodSecurityContext {
+            run_as_user: Some(0),
+            ..Default::default()
+        },
+    }
+}
+
 /// Name of the engine container in every instance pod (see `statefulset_manifest`).
 const DB_CONTAINER_NAME: &str = "db";
 
@@ -496,9 +645,21 @@ fn ensure_dns_label(s: &str) -> String {
     out.trim_matches('-').to_string()
 }
 
+fn chosen_or_generated_instance_name(def: &ComputeDefinition) -> Result<String> {
+    match def.profile.instance_name.as_deref() {
+        Some(name) if is_dns_label(name) => Ok(name.to_string()),
+        Some(name) => Err(ComputeError::Internal(format!(
+            "instance name '{name}' is not a DNS label"
+        ))),
+        None => Ok(ensure_dns_label(&instance_name_from_definition(def))),
+    }
+}
+
 fn instance_name_from_definition(def: &ComputeDefinition) -> String {
     let image = def.image.to_ascii_lowercase();
-    let prefix = if image.contains("postgres") {
+    let prefix = if let Some(prefix) = def.profile.name_prefix.as_deref() {
+        prefix
+    } else if image.contains("postgres") {
         "gfs-pg"
     } else if image.contains("mysql") {
         "gfs-mysql"
@@ -1019,6 +1180,20 @@ fn overlay_env(env: &mut Vec<(String, String)>, overrides: Vec<(String, String)>
 
 pub mod checkout;
 
+/// A delete succeeded or found nothing to delete. Any other answer, including
+/// a cluster that cannot be reached, is an error: treating it as done let
+/// `gfs destroy` report the instance removed and drop the only record of a
+/// database that was still running.
+fn deleted<T>(kind: &str, name: &str, result: std::result::Result<T, kube::Error>) -> Result<()> {
+    match result {
+        Ok(_) => Ok(()),
+        Err(kube::Error::Api(err)) if err.code == 404 => Ok(()),
+        Err(e) => Err(ComputeError::Internal(format!(
+            "k8s {kind} '{name}' delete failed: {e}"
+        ))),
+    }
+}
+
 #[derive(Clone)]
 pub struct KubernetesCompute {
     client: Client,
@@ -1183,6 +1358,48 @@ impl KubernetesCompute {
                 mounts.push(mount);
             }
         }
+        if let Some(extension) = &def.profile.extension {
+            add_extension(
+                extension,
+                &def.image,
+                (&mut volumes, &mut mounts),
+                &mut env,
+                &mut init_containers,
+            );
+        }
+
+        // MySQL serves the same mounted pair. Without it the server falls back to
+        // its self-signed certificate, which no client can verify.
+        if let Some(secret_name) = tls_secret.filter(|_| is_mysql_family(&def.image)) {
+            let (secret_volume, secret_mount) = tls_secret_volume(secret_name);
+            volumes.push(secret_volume);
+            volumes.push(Volume {
+                name: MYSQL_TLS_VOLUME.to_string(),
+                empty_dir: Some(Default::default()),
+                ..Default::default()
+            });
+            let copy_mount = VolumeMount {
+                name: MYSQL_TLS_VOLUME.to_string(),
+                mount_path: MYSQL_TLS_DIR.to_string(),
+                ..Default::default()
+            };
+            init_containers.push(Container {
+                name: "gfs-copy-tls".to_string(),
+                image: Some(def.image.clone()),
+                image_pull_policy: Some("IfNotPresent".to_string()),
+                command: Some(vec![
+                    "sh".to_string(),
+                    "-c".to_string(),
+                    mysql_tls_copy_command(),
+                ]),
+                volume_mounts: Some(vec![secret_mount, copy_mount.clone()]),
+                ..Default::default()
+            });
+            // Writable: renewal swaps a new pair in and reloads TLS without a restart.
+            mounts.push(copy_mount);
+            args.push(format!("--ssl-cert={MYSQL_TLS_DIR}/server.crt"));
+            args.push(format!("--ssl-key={MYSQL_TLS_DIR}/server.key"));
+        }
 
         // Readiness probe: prove the engine is actually query-serving, so the
         // pod's Ready condition — and therefore the instance's `Running` state
@@ -1201,10 +1418,12 @@ impl KubernetesCompute {
             let is_postgres = ["postgres", "postgis", "timescale"]
                 .iter()
                 .any(|f| image.contains(f));
-            let is_mysql = ["mysql", "maria", "percona"]
-                .iter()
-                .any(|f| image.contains(f));
-            let exec_command: Option<Vec<String>> = if is_postgres {
+            let is_mysql = is_mysql_family(image);
+            let exec_command: Option<Vec<String>> = if let Some(command) =
+                def.profile.readiness_command.as_deref()
+            {
+                Some(vec!["sh".into(), "-c".into(), command.to_string()])
+            } else if is_postgres {
                 // pg_isready exits 0 only once the server accepts connections; it
                 // reports "rejecting" (57P03) throughout initdb/WAL recovery.
                 //
@@ -1313,6 +1532,8 @@ impl KubernetesCompute {
                         // Lazy-clone dblink/pg_dump reach external hosts; k3s CoreDNS
                         // is often broken on agents — use the node's resolver.
                         dns_policy: Some("Default".to_string()),
+                        automount_service_account_token: Some(false),
+                        enable_service_links: Some(false),
                         // Run as root so the postgres entrypoint can chown its data dir on
                         // a freshly-provisioned (root-owned) PVC, then drop to the postgres
                         // user itself. The image bakes in USER postgres (uid 100), which
@@ -1322,10 +1543,7 @@ impl KubernetesCompute {
                         // NOTE: restricted Pod-Security-Admission clusters that forbid
                         // runAsUser=0 need a non-root postgres image or an fsGroup-based
                         // volume chown instead of this root entrypoint.
-                        security_context: Some(PodSecurityContext {
-                            run_as_user: Some(0),
-                            ..Default::default()
-                        }),
+                        security_context: Some(pod_security_context_for(def)),
                         init_containers: if init_containers.is_empty() {
                             None
                         } else {
@@ -1446,9 +1664,10 @@ impl KubernetesCompute {
     }
 
     async fn ensure_statefulset(&self, instance: &str, def: &ComputeDefinition) -> Result<()> {
+        let sts = self.statefulset_manifest(instance, def);
+        refuse_an_unservable_extension(def, &sts)?;
         self.bring_pgpass_key_in_step(instance).await?;
         let api = self.api_statefulsets();
-        let sts = self.statefulset_manifest(instance, def);
         let pp = PatchParams::apply("gfs").force();
         api.patch(instance, &pp, &Patch::Apply(&sts))
             .await
@@ -1570,9 +1789,58 @@ impl KubernetesCompute {
 
         match tokio::time::timeout(Duration::from_secs(120), find_ready).await {
             Ok(result) => result,
-            Err(_) => Err(ComputeError::Internal(format!(
-                "pod for instance '{instance}' not Ready in time"
+            Err(_) => Err(ComputeError::NotAvailable(format!(
+                "instance '{instance}' did not become ready within 120s{}",
+                self.describe_not_ready(instance).await
             ))),
+        }
+    }
+
+    /// Why the instance's pods are not ready, in the cluster's own words.
+    ///
+    /// "not Ready in time" is true and useless: the cluster already knows the
+    /// answer — `ImagePullBackOff` on a version that does not exist,
+    /// `CrashLoopBackOff`, or a pod that cannot schedule because its volume will
+    /// never bind — and a caller that has just waited two minutes has earned it.
+    ///
+    /// Best-effort and bounded: this runs on a path that has already failed, so
+    /// it must not fail again or hang. An empty string simply adds nothing.
+    async fn describe_not_ready(&self, instance: &str) -> String {
+        let lp = ListParams::default().labels(&format!("{INSTANCE_LABEL_KEY}={instance}"));
+        let Ok(pods) = self.api_pods().list(&lp).await else {
+            return String::new();
+        };
+        let mut reasons: Vec<String> = Vec::new();
+        for pod in &pods.items {
+            if let Some(reason) = pod_not_ready_reason(pod) {
+                reasons.push(reason);
+                continue;
+            }
+            // A pod waiting on a volume that cannot be provisioned reports
+            // nothing itself (WaitForFirstConsumer): the reason is on the claim.
+            let claims = pod
+                .spec
+                .iter()
+                .flat_map(|spec| spec.volumes.iter().flatten())
+                .filter_map(|v| v.persistent_volume_claim.as_ref())
+                .map(|c| c.claim_name.clone());
+            for claim in claims {
+                let Ok(pvc) = self.api_pvcs().get(&claim).await else {
+                    continue;
+                };
+                let events = Api::<Event>::namespaced(self.client.clone(), &self.namespace)
+                    .list(&ListParams::default().fields(&format!(
+                        "involvedObject.kind=PersistentVolumeClaim,involvedObject.name={claim},type=Warning"
+                    )))
+                    .await
+                    .map(|list| list.items)
+                    .unwrap_or_default();
+                reasons.extend(pending_claim_reason(&pvc, &events));
+            }
+        }
+        match reasons.is_empty() {
+            true => String::new(),
+            false => format!(" — {}", reasons.join(" | ")),
         }
     }
 
@@ -1946,17 +2214,30 @@ impl KubernetesCompute {
         id: &InstanceId,
         extra_pvcs: &[String],
     ) -> Result<()> {
-        let stss = self.api_statefulsets();
-        let svcs = self.api_services();
-        let pvcs = self.api_pvcs();
-
-        let _ = stss.delete(&id.0, &DeleteParams::default()).await;
-        let _ = svcs
-            .delete(&Self::svc_name(&id.0), &DeleteParams::default())
+        self.teardown_instance_for_restore(id, extra_pvcs).await?;
+        let svc = Self::svc_name(&id.0);
+        let result = self
+            .api_services()
+            .delete(&svc, &DeleteParams::default())
             .await;
+        deleted("service", &svc, result)
+    }
 
+    /// Keeps the Service so the cluster cannot hand its NodePort to another
+    /// Service before the restore pins it again (`provided port is already
+    /// allocated`, and no StatefulSet left).
+    pub async fn teardown_instance_for_restore(
+        &self,
+        id: &InstanceId,
+        extra_pvcs: &[String],
+    ) -> Result<()> {
+        let stss = self.api_statefulsets();
+        let pvcs = self.api_pvcs();
+        let params = DeleteParams::default();
+
+        deleted("statefulset", &id.0, stss.delete(&id.0, &params).await)?;
         for name in Self::pvc_names(id, extra_pvcs) {
-            let _ = pvcs.delete(name.as_str(), &DeleteParams::default()).await;
+            deleted("pvc", &name, pvcs.delete(name.as_str(), &params).await)?;
         }
         Ok(())
     }
@@ -1967,7 +2248,7 @@ impl KubernetesCompute {
     /// commit would otherwise leak) AND retire the per-instance credentials
     /// Secret. Consumers that DESTROY a database call this (the CLI via
     /// `remove_instance`, and the node daemon directly); consumers that RESTORE
-    /// from a snapshot MUST use `teardown_instance_keep_snapshots` instead, which
+    /// from a snapshot MUST use `teardown_instance_for_restore` instead, which
     /// deliberately preserves the Secret (the durable deploy-time password).
     pub async fn remove_instance_with_pvcs(
         &self,
@@ -2128,7 +2409,7 @@ impl Compute for KubernetesCompute {
     }
 
     async fn provision(&self, definition: &ComputeDefinition) -> Result<InstanceId> {
-        let instance = ensure_dns_label(&instance_name_from_definition(definition));
+        let instance = chosen_or_generated_instance_name(definition)?;
         // Fresh deploy is the ONLY writer of the credentials Secret. It must
         // exist before the StatefulSet so the first pod resolves the real
         // password while the engine bakes it into the data volume on init.
@@ -2144,9 +2425,12 @@ impl Compute for KubernetesCompute {
         api.patch(&id.0, &PatchParams::default(), &Patch::Strategic(&patch))
             .await
             .map_err(|e| ComputeError::Internal(format!("k8s scale up failed: {e}")))?;
-        // Wait (best-effort, bounded) for the pod to become Ready so we report the
-        // real post-start state instead of a transient "unknown" while it schedules.
-        let _ = self.wait_ready_pod_name(&id.0).await;
+        // Propagate a readiness failure rather than discarding it. This used to
+        // be `let _ =`, so `start` waited the full 120s against a pod in
+        // CrashLoopBackOff and then returned success — and everything built on
+        // start, `gfs checkout` included, printed its tick and exited 0. A
+        // timeout is not a success.
+        self.wait_ready_pod_name(&id.0).await?;
         Ok(Self::instance_status_from_pod(id, self.get_pod(id).await?))
     }
 
@@ -2410,7 +2694,7 @@ impl Compute for KubernetesCompute {
     async fn remove_instance(&self, id: &InstanceId) -> Result<()> {
         // Full destroy: `remove_instance_with_pvcs` reclaims the per-commit
         // VolumeSnapshots AND retires the credentials Secret. (The checkout /
-        // clone-seed restore path instead uses `teardown_instance_keep_snapshots`,
+        // clone-seed restore path instead uses `teardown_instance_for_restore`,
         // which deliberately preserves the Secret — the durable deploy-time
         // password that must survive StatefulSet recreation.)
         self.remove_instance_with_pvcs(id, &[]).await
@@ -2705,11 +2989,168 @@ impl KubernetesCompute {
 // Keep this crate linkable on all platforms.
 fn _unused(_p: &Path) {}
 
+/// Why a claim is not bound, from its latest warning event (for example
+/// `ProvisioningFailed`), or `None` when it is bound or says nothing.
+fn pending_claim_reason(pvc: &PersistentVolumeClaim, events: &[Event]) -> Option<String> {
+    let phase = pvc.status.as_ref()?.phase.clone().unwrap_or_default();
+    if phase == "Bound" {
+        return None;
+    }
+    let latest = events
+        .iter()
+        .filter(|e| e.message.as_deref().is_some_and(|m| !m.is_empty()))
+        .max_by_key(|e| e.last_timestamp.as_ref().map(|t| t.0))?;
+    Some(format!(
+        "{} is {phase}: {}",
+        pvc.metadata.name.as_deref().unwrap_or_default(),
+        latest.message.as_deref().unwrap_or_default()
+    ))
+}
+
+/// Why one pod is not ready, in the cluster's own words, or `None` when it
+/// says nothing useful.
+///
+/// A container stuck waiting names its own reason (ImagePullBackOff,
+/// CrashLoopBackOff, CreateContainerConfigError). A pod that cannot schedule
+/// at all (unbound PVC, no node with room) has no container status yet and
+/// says so in its failing conditions.
+fn pod_not_ready_reason(pod: &Pod) -> Option<String> {
+    let name = pod.metadata.name.clone().unwrap_or_default();
+    let status = pod.status.as_ref()?;
+    let phase = status.phase.clone().unwrap_or_else(|| "Unknown".into());
+
+    let waiting: Vec<String> = status
+        .container_statuses
+        .iter()
+        .flatten()
+        .chain(status.init_container_statuses.iter().flatten())
+        .filter_map(|cs| cs.state.as_ref()?.waiting.as_ref())
+        .filter_map(|w| {
+            let reason = w.reason.clone()?;
+            Some(match w.message.as_deref() {
+                Some(m) if !m.is_empty() => format!("{reason}: {m}"),
+                _ => reason,
+            })
+        })
+        .collect();
+
+    let unschedulable: Vec<String> = status
+        .conditions
+        .iter()
+        .flatten()
+        .filter(|c| c.status == "False")
+        .filter_map(|c| c.message.clone())
+        .collect();
+
+    let detail = if !waiting.is_empty() {
+        waiting.join("; ")
+    } else if !unschedulable.is_empty() {
+        unschedulable.join("; ")
+    } else {
+        return None;
+    };
+    Some(format!("{name} is {phase}: {detail}"))
+}
+
 #[cfg(test)]
 mod tests {
     use gfs_domain::ports::compute::ComputeResources;
 
     use super::*;
+
+    fn pending_pod(status: serde_json::Value) -> Pod {
+        serde_json::from_value(serde_json::json!({
+            "metadata": { "name": "gfs-pg-1-0" },
+            "status": status,
+        }))
+        .expect("valid pod")
+    }
+
+    /// The shape a checkout left behind when its restored volume could not be
+    /// scheduled: Pending, no container status, PodScheduled False.
+    #[test]
+    fn an_unschedulable_pod_reports_its_scheduling_message() {
+        let pod = pending_pod(serde_json::json!({
+            "phase": "Pending",
+            "conditions": [{
+                "type": "PodScheduled",
+                "status": "False",
+                "reason": "Unschedulable",
+                "message": "0/1 nodes are available: 1 node(s) did not have enough free storage."
+            }]
+        }));
+        assert_eq!(
+            pod_not_ready_reason(&pod).as_deref(),
+            Some(
+                "gfs-pg-1-0 is Pending: 0/1 nodes are available: 1 node(s) did not have \
+                 enough free storage."
+            )
+        );
+    }
+
+    #[test]
+    fn a_waiting_container_reports_its_reason_before_the_conditions() {
+        let pod = pending_pod(serde_json::json!({
+            "phase": "Pending",
+            "conditions": [{ "type": "Ready", "status": "False", "message": "containers with unready status: [db]" }],
+            "containerStatuses": [{
+                "name": "db", "image": "gfs-postgres:99", "imageID": "", "ready": false, "restartCount": 0,
+                "state": { "waiting": { "reason": "ImagePullBackOff", "message": "Back-off pulling image" } }
+            }]
+        }));
+        assert_eq!(
+            pod_not_ready_reason(&pod).as_deref(),
+            Some("gfs-pg-1-0 is Pending: ImagePullBackOff: Back-off pulling image")
+        );
+    }
+
+    #[test]
+    fn a_pending_claim_reports_its_latest_warning() {
+        let pvc: PersistentVolumeClaim = serde_json::from_value(serde_json::json!({
+            "metadata": { "name": "gfs-pg-1-data" },
+            "status": { "phase": "Pending" }
+        }))
+        .expect("valid pvc");
+        let event = |at: &str, message: &str| -> Event {
+            serde_json::from_value(serde_json::json!({
+                "metadata": { "name": "e" },
+                "involvedObject": {},
+                "lastTimestamp": at,
+                "message": message,
+            }))
+            .expect("valid event")
+        };
+        let events = [
+            event("2026-12-07T10:00:00Z", "older"),
+            event(
+                "2026-12-07T10:01:00Z",
+                "requested volume size 1073741824 is less than the size 2147483648 for the source snapshot",
+            ),
+        ];
+        assert_eq!(
+            pending_claim_reason(&pvc, &events).as_deref(),
+            Some(
+                "gfs-pg-1-data is Pending: requested volume size 1073741824 is less than the \
+                 size 2147483648 for the source snapshot"
+            )
+        );
+    }
+
+    #[test]
+    fn a_bound_claim_reports_nothing() {
+        let pvc: PersistentVolumeClaim = serde_json::from_value(serde_json::json!({
+            "metadata": { "name": "gfs-pg-1-data" },
+            "status": { "phase": "Bound" }
+        }))
+        .expect("valid pvc");
+        assert_eq!(pending_claim_reason(&pvc, &[]), None);
+    }
+
+    #[test]
+    fn a_pod_with_nothing_to_say_adds_nothing() {
+        let pod = pending_pod(serde_json::json!({ "phase": "Running" }));
+        assert_eq!(pod_not_ready_reason(&pod), None);
+    }
 
     #[test]
     fn a_node_selector_reads_comma_separated_key_value_pairs() {
@@ -2762,6 +3203,7 @@ mod tests {
 
     fn definition_with_env(env: Vec<EnvVar>) -> ComputeDefinition {
         ComputeDefinition {
+            profile: Default::default(),
             resources: None,
             labels: Default::default(),
             image: "postgres:17".into(),
@@ -3416,6 +3858,8 @@ mod tests {
         );
     }
 
+    // Renders the file with the init container's POSIX `sh` command, run on the host.
+    #[cfg(unix)]
     #[test]
     fn the_file_the_seal_renders_holds_three_scram_lines_and_no_trust() {
         let dir = tempfile::tempdir().unwrap();
@@ -3726,6 +4170,162 @@ mod tests {
         );
     }
 
+    fn extension() -> InstanceExtension {
+        use gfs_domain::ports::instance_extension::{InitStep, SecretFile, SecretMount};
+        InstanceExtension {
+            secret: SecretMount {
+                volume_name: "guepard-replica-tls".into(),
+                secret_name: "guepard-replica-tls-0123".into(),
+                mount_path: "/etc/guepard-replica-tls".into(),
+                files: vec![
+                    SecretFile {
+                        key: "tls.crt".into(),
+                        mode: 0o444,
+                    },
+                    SecretFile {
+                        key: "tls.key".into(),
+                        mode: 0o400,
+                    },
+                ],
+                env: BTreeMap::from([(
+                    "GFS_TLS_CERT_FILE".into(),
+                    "/etc/guepard-replica-tls/tls.crt".into(),
+                )]),
+            },
+            init_step: Some(InitStep {
+                name: "guepard-replica-tls-only-hba".into(),
+                command: "echo sealed".into(),
+                volumes: vec!["gfs-hba".into()],
+            }),
+        }
+    }
+
+    fn extended_definition(extension: InstanceExtension) -> ComputeDefinition {
+        let mut definition = definition_with_image("gfs-postgres:17");
+        definition.profile.extension = Some(extension);
+        definition
+    }
+
+    fn extended_statefulset(definition: &ComputeDefinition) -> StatefulSet {
+        KubernetesCompute::statefulset_manifest_in("gfs", "gfs-pg-1", definition, None)
+    }
+
+    #[test]
+    fn an_extension_mounts_its_secret_in_the_first_pod_and_seals_after_gfs() {
+        let pod = extended_statefulset(&extended_definition(extension()))
+            .spec
+            .unwrap()
+            .template
+            .spec
+            .unwrap();
+
+        let volume = pod
+            .volumes
+            .iter()
+            .flatten()
+            .find(|volume| volume.name == "guepard-replica-tls")
+            .unwrap();
+        let secret = volume.secret.as_ref().unwrap();
+        assert_eq!(
+            secret.secret_name.as_deref(),
+            Some("guepard-replica-tls-0123")
+        );
+        assert_eq!(secret.optional, Some(true));
+        let modes: Vec<_> = secret
+            .items
+            .iter()
+            .flatten()
+            .map(|item| (item.key.as_str(), item.mode))
+            .collect();
+        assert_eq!(modes, [("tls.crt", Some(0o444)), ("tls.key", Some(0o400))]);
+        let db = &pod.containers[0];
+        let mount = db
+            .volume_mounts
+            .iter()
+            .flatten()
+            .find(|mount| mount.name == "guepard-replica-tls")
+            .unwrap();
+        assert_eq!(mount.mount_path, "/etc/guepard-replica-tls");
+        assert_eq!(mount.read_only, Some(true));
+        assert!(db.env.iter().flatten().any(|variable| {
+            variable.name == "GFS_TLS_CERT_FILE"
+                && variable.value.as_deref() == Some("/etc/guepard-replica-tls/tls.crt")
+        }));
+        let init: Vec<_> = pod
+            .init_containers
+            .iter()
+            .flatten()
+            .map(|container| container.name.as_str())
+            .collect();
+        assert_eq!(init, ["gfs-seal-hba", "guepard-replica-tls-only-hba"]);
+        let step = pod.init_containers.as_ref().unwrap().last().unwrap();
+        assert_eq!(
+            step.command.as_deref().unwrap(),
+            ["sh", "-c", "echo sealed"]
+        );
+        assert_eq!(step.image.as_deref(), Some("gfs-postgres:17"));
+        let step_mounts: Vec<_> = step
+            .volume_mounts
+            .iter()
+            .flatten()
+            .map(|mount| (mount.name.as_str(), mount.mount_path.as_str()))
+            .collect();
+        assert_eq!(step_mounts, [("gfs-hba", "/gfs-hba")]);
+    }
+
+    #[test]
+    fn an_extension_init_step_mounts_scratch_volumes_only() {
+        let mut reaching_data = extension();
+        reaching_data.init_step.as_mut().unwrap().volumes = vec!["data".into()];
+        let definition = extended_definition(reaching_data);
+
+        let refused =
+            refuse_an_unservable_extension(&definition, &extended_statefulset(&definition));
+
+        assert!(refused.is_err());
+    }
+
+    #[test]
+    fn an_extension_cannot_mount_over_a_path_gfs_uses() {
+        let mut over_hba = extension();
+        over_hba.secret.mount_path = "/gfs-hba".into();
+        let definition = extended_definition(over_hba);
+
+        let refused =
+            refuse_an_unservable_extension(&definition, &extended_statefulset(&definition));
+
+        assert!(refused.is_err());
+    }
+
+    #[test]
+    fn a_valid_extension_is_servable() {
+        let definition = extended_definition(extension());
+
+        assert!(
+            refuse_an_unservable_extension(&definition, &extended_statefulset(&definition)).is_ok()
+        );
+    }
+
+    #[test]
+    fn a_chosen_instance_name_is_kept_and_an_invalid_one_refused() {
+        let mut definition = definition_with_image("gfs-postgres:17");
+        definition.profile.instance_name = Some("gfs-pg-chosen".into());
+        assert_eq!(
+            chosen_or_generated_instance_name(&definition).unwrap(),
+            "gfs-pg-chosen"
+        );
+
+        definition.profile.instance_name = Some("Not_A_Label".into());
+        assert!(chosen_or_generated_instance_name(&definition).is_err());
+
+        definition.profile.instance_name = None;
+        assert!(
+            chosen_or_generated_instance_name(&definition)
+                .unwrap()
+                .starts_with("gfs-pg-")
+        );
+    }
+
     #[test]
     fn the_tls_secret_reaches_only_the_server_not_the_hba_seal_init_container() {
         let pod = pod_spec_with_tls("guepard/gfs-postgres:17", Some("db-tls"));
@@ -3745,6 +4345,100 @@ mod tests {
         assert_eq!(run_as, Some(0));
     }
 
+    fn provider_pod(definition: ComputeDefinition) -> PodSpec {
+        KubernetesCompute::statefulset_manifest_in("gfs", "gfs-db-1", &definition, None)
+            .spec
+            .unwrap()
+            .template
+            .spec
+            .unwrap()
+    }
+
+    #[test]
+    fn a_database_pod_mounts_no_api_token_and_receives_no_service_links() {
+        let pod = provider_pod(definition_with_resources(None));
+
+        assert_eq!(pod.automount_service_account_token, Some(false));
+        assert_eq!(pod.enable_service_links, Some(false));
+    }
+
+    fn mirrored(mut definition: ComputeDefinition) -> ComputeDefinition {
+        definition.image = "registry.example.com/engines/search-engine:8.15.3".into();
+        definition
+    }
+
+    #[test]
+    fn the_elasticsearch_pod_runs_as_uid_1000_because_the_provider_declares_it_whatever_the_image()
+    {
+        use gfs_domain::ports::database_provider::ContainerProvider;
+        let definition = gfs_db_providers::elasticsearch::ElasticsearchProvider::new().definition();
+
+        let pod = provider_pod(mirrored(definition));
+
+        let context = pod.security_context.unwrap();
+        assert_eq!(context.run_as_user, Some(1000));
+        assert_eq!(context.fs_group, Some(1000));
+    }
+
+    #[test]
+    fn the_mongodb_pod_starts_as_root_because_its_provider_declares_no_user() {
+        use gfs_domain::ports::database_provider::ContainerProvider;
+        let definition = gfs_db_providers::mongodb::MongodbProvider::new().definition();
+
+        let pod = provider_pod(mirrored(definition));
+
+        assert_eq!(pod.security_context.unwrap().run_as_user, Some(0));
+    }
+
+    #[test]
+    fn an_image_named_elasticsearch_without_a_declaration_runs_as_root_like_any_other() {
+        let pod = pod_spec_with_tls("docker.elastic.co/elasticsearch/elasticsearch:8.15.3", None);
+
+        assert_eq!(pod.security_context.unwrap().run_as_user, Some(0));
+    }
+
+    #[test]
+    fn the_readiness_probe_runs_the_command_the_provider_declares() {
+        use gfs_domain::ports::database_provider::ContainerProvider;
+        let definition = gfs_db_providers::elasticsearch::ElasticsearchProvider::new().definition();
+        let declared = definition.profile.readiness_command.clone().unwrap();
+
+        let pod = provider_pod(mirrored(definition));
+
+        let probe = pod.containers[0].readiness_probe.clone().unwrap();
+        assert_eq!(
+            probe.exec.unwrap().command.unwrap(),
+            vec!["sh".to_string(), "-c".to_string(), declared]
+        );
+        assert!(probe.tcp_socket.is_none());
+    }
+
+    #[test]
+    fn the_mongodb_pod_is_ready_once_its_port_accepts_connections() {
+        use gfs_domain::ports::database_provider::ContainerProvider;
+        let definition = gfs_db_providers::mongodb::MongodbProvider::new().definition();
+
+        let pod = provider_pod(mirrored(definition));
+
+        let probe = pod.containers[0].readiness_probe.clone().unwrap();
+        assert!(probe.exec.is_none());
+        assert!(probe.tcp_socket.is_some());
+    }
+
+    #[test]
+    fn the_instance_name_takes_the_prefix_the_provider_declares() {
+        use gfs_domain::ports::database_provider::ContainerProvider;
+        let mongodb = gfs_db_providers::mongodb::MongodbProvider::new().definition();
+        let elasticsearch =
+            gfs_db_providers::elasticsearch::ElasticsearchProvider::new().definition();
+
+        assert!(instance_name_from_definition(&mirrored(mongodb)).starts_with("gfs-mongodb-"));
+        assert!(
+            instance_name_from_definition(&mirrored(elasticsearch))
+                .starts_with("gfs-elasticsearch-")
+        );
+    }
+
     #[test]
     fn without_a_tls_secret_the_pod_mounts_no_certificate() {
         let pod = pod_spec_with_tls("guepard/gfs-postgres:17", None);
@@ -3758,9 +4452,62 @@ mod tests {
     }
 
     #[test]
-    fn a_non_postgres_image_ignores_the_tls_secret() {
-        let pod = pod_spec_with_tls("mysql:8", Some("db-tls"));
+    fn mysql_serves_the_mounted_pair_through_a_copy_its_own_user_can_read() {
+        let pod = pod_spec_with_tls("mysql:8.0", Some("db-tls"));
+        let server = &pod.containers[0];
+
+        assert!(
+            tls_mount_of(server).is_none(),
+            "the server must not see the root-owned secret"
+        );
+        let args = server.args.clone().unwrap_or_default();
+        assert!(args.contains(&"--ssl-cert=/var/lib/gfs-tls/server.crt".to_string()));
+        assert!(args.contains(&"--ssl-key=/var/lib/gfs-tls/server.key".to_string()));
+        let copy = server
+            .volume_mounts
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .find(|m| m.mount_path == "/var/lib/gfs-tls")
+            .expect("copy mount");
+        assert_ne!(
+            copy.read_only,
+            Some(true),
+            "renewal writes the new pair here"
+        );
+
+        let inits = pod.init_containers.unwrap_or_default();
+        let init = inits
+            .iter()
+            .find(|c| c.name == "gfs-copy-tls")
+            .expect("copy init container");
+        assert_eq!(
+            tls_mount_of(init).map(|m| m.mount_path.as_str()),
+            Some("/etc/gfs-tls")
+        );
+        let script = init.command.clone().unwrap_or_default().join(" ");
+        assert!(script.contains("chown mysql:mysql"), "{script}");
+        assert!(
+            script.contains("/var/lib/gfs-tls/server.crt")
+                && script.contains("/var/lib/gfs-tls/server.key"),
+            "{script}"
+        );
+    }
+
+    #[test]
+    fn mysql_keeps_its_own_certificate_without_a_tls_secret() {
+        let pod = pod_spec_with_tls("mysql:8.0", None);
+
+        assert!(pod.init_containers.unwrap_or_default().is_empty());
+        let args = pod.containers[0].args.clone().unwrap_or_default();
+        assert!(!args.iter().any(|a| a.starts_with("--ssl-")), "{args:?}");
+    }
+
+    #[test]
+    fn an_engine_outside_postgres_and_mysql_ignores_the_tls_secret() {
+        let pod = pod_spec_with_tls("mongo:7", Some("db-tls"));
         assert!(tls_mount_of(&pod.containers[0]).is_none());
+        assert!(pod.init_containers.unwrap_or_default().is_empty());
     }
 
     fn container_of(def: &ComputeDefinition) -> Container {
@@ -4373,11 +5120,21 @@ mod runtime_exists_tests {
                 {
                     head.push(byte[0]);
                 }
-                let request_line = String::from_utf8_lossy(&head)
+                let head_text = String::from_utf8_lossy(&head).to_string();
+                // Drain the body (a DELETE carries one) before answering: closing a
+                // socket with unread input sends a reset, and Windows then discards
+                // the response the client has not read yet.
+                let body_len = head_text
                     .lines()
-                    .next()
-                    .unwrap_or("")
-                    .to_string();
+                    .find_map(|l| {
+                        l.to_ascii_lowercase()
+                            .strip_prefix("content-length:")
+                            .map(|v| v.trim().parse::<usize>().unwrap_or(0))
+                    })
+                    .unwrap_or(0);
+                let mut body_in = vec![0u8; body_len];
+                let _ = socket.read_exact(&mut body_in).await;
+                let request_line = head_text.lines().next().unwrap_or("").to_string();
                 let path = request_line.split(' ').nth(1).unwrap_or("").to_string();
                 seen.lock().unwrap().push(request_line);
                 let (code, body) = routes
@@ -4390,6 +5147,7 @@ mod runtime_exists_tests {
                     body.len()
                 );
                 let _ = socket.write_all(response.as_bytes()).await;
+                let _ = socket.shutdown().await;
             }
         });
         let config = kube::Config::new(format!("http://{address}").parse().unwrap());
@@ -4402,6 +5160,83 @@ mod runtime_exists_tests {
 
     fn instance() -> InstanceId {
         InstanceId("db-1".to_string())
+    }
+
+    /// The objects of `db-1` are already gone: a teardown has nothing left to
+    /// do, and that is success.
+    #[tokio::test]
+    async fn a_teardown_of_objects_already_gone_succeeds() {
+        let (compute, requests) = compute_answering(404, status(404, "NotFound")).await;
+
+        compute
+            .teardown_instance_keep_snapshots(&instance(), &[])
+            .await
+            .unwrap();
+        let requests = requests.lock().unwrap();
+        assert!(
+            requests.len() == 3 && requests.iter().all(|r| r.starts_with("DELETE ")),
+            "expected the statefulset, service and pvc deletes: {requests:?}"
+        );
+    }
+
+    /// A cluster that refuses the delete has removed nothing; calling that done
+    /// let a destroy drop the record of a database that was still running.
+    #[tokio::test]
+    async fn a_teardown_the_cluster_refuses_is_an_error() {
+        let (compute, requests) = compute_answering(403, status(403, "Forbidden")).await;
+
+        let err = compute
+            .teardown_instance_keep_snapshots(&instance(), &[])
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("statefulset 'db-1'"), "{err}");
+        assert_eq!(
+            requests.lock().unwrap().len(),
+            1,
+            "went on after a refused delete"
+        );
+    }
+
+    /// The Service delete is checked too: a refused one is not a removal.
+    #[tokio::test]
+    async fn a_teardown_whose_service_delete_is_refused_is_an_error() {
+        let ok = r#"{"kind":"Status","apiVersion":"v1","status":"Success"}"#.to_string();
+        let (compute, _) = compute_routing(vec![
+            (
+                "/api/v1/namespaces/gfs/services/",
+                403,
+                status(403, "Forbidden"),
+            ),
+            ("/", 200, ok),
+        ])
+        .await;
+
+        let err = compute
+            .teardown_instance_keep_snapshots(&instance(), &[])
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("service 'db-1"), "{err}");
+    }
+
+    /// The same for a cluster that cannot be reached at all.
+    #[tokio::test]
+    async fn a_teardown_against_an_unreachable_cluster_is_an_error() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = closed.local_addr().unwrap();
+        drop(closed);
+        let config = kube::Config::new(format!("http://{address}").parse().unwrap());
+        let compute = KubernetesCompute {
+            client: Client::try_from(config).unwrap(),
+            namespace: DEFAULT_NAMESPACE.to_string(),
+        };
+
+        assert!(
+            compute
+                .teardown_instance_keep_snapshots(&instance(), &[])
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]

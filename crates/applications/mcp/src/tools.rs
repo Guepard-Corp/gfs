@@ -15,7 +15,7 @@ use gfs_domain::ports::compute::{
 };
 use gfs_domain::ports::database_provider::{
     ConnectionParams, ContainerProvider, DatabaseProviderRegistry,
-    InMemoryDatabaseProviderRegistry, embedded_provider_name,
+    InMemoryDatabaseProviderRegistry, embedded_provider_name, run_with_stdin,
 };
 use gfs_domain::ports::repository::{LogOptions, Repository};
 use gfs_domain::repo_utils::repo_layout;
@@ -49,18 +49,9 @@ fn to_error_data(msg: impl Into<std::borrow::Cow<'static, str>>) -> McpError {
     McpError::internal_error(msg, None)
 }
 
-/// Build the compute backend for the active runtime. Mirrors the CLI:
-/// honors `GFS_RUNTIME_PROVIDER` (`kubernetes`/`k8s`/`k3s` → Kubernetes, else
-/// Docker) instead of hardcoding Docker, so the MCP tools operate on the k8s
-/// runtime rather than silently talking to — or spinning up — a Docker container.
-async fn runtime_compute() -> Result<Arc<dyn Compute>, McpError> {
-    let k8s = std::env::var("GFS_RUNTIME_PROVIDER")
-        .map(|v| {
-            let v = v.to_ascii_lowercase();
-            gfs_domain::model::config::is_kubernetes_provider(&v)
-        })
-        .unwrap_or(false);
-    if k8s {
+/// Build the compute backend for Kubernetes or Docker.
+async fn compute_for_runtime(kubernetes: bool) -> Result<Arc<dyn Compute>, McpError> {
+    if kubernetes {
         Ok(Arc::new(
             KubernetesCompute::new(None)
                 .await
@@ -71,6 +62,30 @@ async fn runtime_compute() -> Result<Arc<dyn Compute>, McpError> {
             DockerCompute::new().map_err(|e| to_error_data(e.to_string()))?,
         ))
     }
+}
+
+/// Build the compute backend for a repository `init` is about to create. It
+/// has no configuration yet, so, as for `gfs init`, `GFS_RUNTIME_PROVIDER`
+/// chooses (`kubernetes`/`k8s`/`k3s` → Kubernetes, else Docker).
+async fn runtime_compute() -> Result<Arc<dyn Compute>, McpError> {
+    let kubernetes = std::env::var("GFS_RUNTIME_PROVIDER")
+        .is_ok_and(|v| gfs_domain::model::config::is_kubernetes_provider(&v));
+    compute_for_runtime(kubernetes).await
+}
+
+/// Whether the repository at `repo_path` records its instance on Kubernetes,
+/// or `None` when it records no instance at all.
+///
+/// The repository's own configuration decides, as in the CLI: a Kubernetes
+/// repository opened from a shell without `GFS_RUNTIME_PROVIDER` used to be
+/// looked up in Docker, and a Docker one from a shell with it set, in the
+/// cluster.
+fn recorded_runtime_is_kubernetes(repo_path: &Path) -> Option<bool> {
+    GfsConfig::load(repo_path)
+        .ok()
+        .and_then(|config| config.runtime)
+        .filter(|runtime| !runtime.container_name.trim().is_empty())
+        .map(|runtime| gfs_domain::model::config::is_kubernetes_provider(&runtime.runtime_provider))
 }
 
 /// Build the compute backend for the repository at `repo_path`, or a stub if it
@@ -87,15 +102,9 @@ async fn runtime_compute() -> Result<Arc<dyn Compute>, McpError> {
 /// The stub is not a silent fallback: every compute call on it reports that the
 /// repository has no runtime, at the point a runtime is genuinely required.
 async fn runtime_compute_for_repo(repo_path: &Path) -> Result<Arc<dyn Compute>, McpError> {
-    let has_runtime = GfsConfig::load(repo_path)
-        .ok()
-        .and_then(|config| config.runtime)
-        .is_some_and(|runtime| !runtime.container_name.trim().is_empty());
-
-    if has_runtime {
-        runtime_compute().await
-    } else {
-        Ok(Arc::new(NoopCompute))
+    match recorded_runtime_is_kubernetes(repo_path) {
+        Some(kubernetes) => compute_for_runtime(kubernetes).await,
+        None => Ok(Arc::new(NoopCompute)),
     }
 }
 
@@ -1088,7 +1097,8 @@ async fn do_compute(args: &serde_json::Value) -> Result<CallToolResult, McpError
             })
         }
         "start" => {
-            let (_, status) = start_or_restart(&compute, &instance_id, &repo_path, false).await?;
+            let (id, status) = start_or_restart(&compute, &instance_id, &repo_path, false).await?;
+            wait_until_answering(&compute, &id, &repo_path).await?;
             json!({
                 "id": status.id.0,
                 "state": format_instance_state(&status.state),
@@ -1105,7 +1115,8 @@ async fn do_compute(args: &serde_json::Value) -> Result<CallToolResult, McpError
             })
         }
         "restart" => {
-            let (_, status) = start_or_restart(&compute, &instance_id, &repo_path, true).await?;
+            let (id, status) = start_or_restart(&compute, &instance_id, &repo_path, true).await?;
+            wait_until_answering(&compute, &id, &repo_path).await?;
             json!({
                 "id": status.id.0,
                 "state": format_instance_state(&status.state),
@@ -1200,6 +1211,25 @@ fn format_instance_state(s: &InstanceState) -> &'static str {
     }
 }
 
+/// Started is not ready: return only once the repository's database answers its
+/// provider's startup probes, so the agent's next call does not meet it starting up.
+async fn wait_until_answering(
+    compute: &Arc<dyn Compute>,
+    instance_id: &InstanceId,
+    repo_path: &Path,
+) -> Result<(), McpError> {
+    let registry = InMemoryDatabaseProviderRegistry::new();
+    containers::register_all(&registry).map_err(|e| to_error_data(e.to_string()))?;
+    gfs_domain::usecases::repository::startup_probes::wait_until_repo_database_answers(
+        compute.as_ref(),
+        instance_id,
+        repo_path,
+        &registry,
+    )
+    .await
+    .map_err(|e| to_error_data(e.to_string()))
+}
+
 async fn start_or_restart(
     compute: &Arc<dyn Compute>,
     instance_id: &InstanceId,
@@ -1247,20 +1277,14 @@ async fn start_or_restart(
             .remove_instance(instance_id)
             .await
             .map_err(|e| to_error_data(e.to_string()))?;
-        let mut definition = provider
-            .require_container()
-            .map_err(|e| to_error_data(e.to_string()))?
-            .definition_with_overrides(&config.compute_params());
-        if let Some(ref env) = config.environment
-            && !env.database_version.is_empty()
-        {
-            let base = definition
-                .image
-                .split(':')
-                .next()
-                .unwrap_or(&definition.image);
-            definition.image = format!("{}:{}", base, env.database_version);
-        }
+        let mut definition =
+            gfs_domain::usecases::repository::instance_definition::rebuilt_instance_definition(
+                provider
+                    .require_container()
+                    .map_err(|e| to_error_data(e.to_string()))?,
+                &config,
+                &gfs_domain::model::config::RepoCredentials::load(repo_path),
+            );
         data_dir::prepare_for_database_provider(provider.name(), std::path::Path::new(&active))
             .map_err(|e| to_error_data(format!("failed to prepare data dir '{active}': {e}")))?;
         definition.host_data_dir = Some(std::path::PathBuf::from(&active));
@@ -1750,6 +1774,7 @@ async fn do_query(args: &serde_json::Value) -> Result<CallToolResult, McpError> 
             "postgres" => "POSTGRES_DB",
             "mysql" => "MYSQL_DATABASE",
             "clickhouse" => "CLICKHOUSE_DB",
+            "mongodb" => "MONGO_INITDB_DATABASE",
             _ => "DATABASE", // fallback for future providers
         };
 
@@ -1806,7 +1831,7 @@ fn run_query_client(
     query: Option<&str>,
 ) -> Result<CallToolResult, McpError> {
     // If no query provided, return connection info for the client
-    if query.is_none() {
+    let Some(query) = query else {
         let connection_string = provider
             .connection_string(params)
             .map_err(|e| to_error_data(format!("failed to build connection string: {e}")))?;
@@ -1822,15 +1847,18 @@ fn run_query_client(
             "connection_info": info,
             "note": "No query provided. Use the connection info above to connect, or provide a query parameter to execute SQL."
         }));
-    }
+    };
 
     // Build the query command
     let mut cmd = provider
-        .query_client_command(params, query)
+        .query_client_command(params, Some(query))
         .map_err(|e| to_error_data(format!("failed to build query command: {e}")))?;
 
-    // Execute the command and capture output
-    let output = cmd.output().map_err(|e| {
+    // Execute the command with the SQL on its stdin and capture its output:
+    // this server's own stdout carries the MCP protocol.
+    cmd.stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let output = run_with_stdin(&mut cmd, query).map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
             let client_name = cmd.get_program().to_string_lossy();
             to_error_data(format!(
@@ -2022,6 +2050,44 @@ async fn do_diff_schema(args: &serde_json::Value) -> Result<CallToolResult, McpE
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_repository_config_decides_the_runtime_of_its_instance() {
+        let with_runtime = |provider: &str, container: &str| {
+            let dir = tempfile::tempdir().expect("tempdir");
+            std::fs::create_dir_all(dir.path().join(".gfs")).expect("mkdir .gfs");
+            GfsConfig {
+                mount_point: None,
+                version: String::new(),
+                description: String::new(),
+                user: None,
+                environment: None,
+                runtime: Some(RuntimeConfig {
+                    runtime_provider: provider.into(),
+                    runtime_version: "latest".into(),
+                    container_name: container.into(),
+                }),
+                storage: None,
+                compute: None,
+                deleted_branch_retention_days: None,
+            }
+            .save(dir.path())
+            .expect("save .gfs config");
+            recorded_runtime_is_kubernetes(dir.path())
+        };
+
+        for spelling in ["kubernetes", "K8s", "k3s"] {
+            assert_eq!(with_runtime(spelling, "gfs-pg-1"), Some(true), "{spelling}");
+        }
+        assert_eq!(with_runtime("docker", "gfs-pg-1"), Some(false));
+        assert_eq!(
+            with_runtime("kubernetes", "  "),
+            None,
+            "no instance recorded"
+        );
+        let empty = tempfile::tempdir().expect("tempdir");
+        assert_eq!(recorded_runtime_is_kubernetes(empty.path()), None);
+    }
 
     #[test]
     fn a_kubernetes_postgres_query_runs_inside_the_pod() {

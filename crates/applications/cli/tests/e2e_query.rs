@@ -12,9 +12,14 @@
 //! unavailable, matching the repo's "skip gracefully when prerequisites are
 //! missing" testing rule (e.g. CI without the locally-built image).
 //!
-//! macOS-only: init uses the APFS storage backend. Docker or Podman must be running.
+//! It also guards that the client gets the SQL and the password off its command
+//! line, where any local user can read them, through a stand-in `psql` that
+//! records what it was given.
+//!
+//! macOS and Linux: init picks the storage backend the host has. Docker or
+//! Podman must be running.
 
-#![cfg(target_os = "macos")]
+#![cfg(any(target_os = "macos", target_os = "linux"))]
 
 mod common;
 
@@ -93,6 +98,59 @@ fn gfs_query_code(repo_path: &Path, sql: &str) -> Option<i32> {
         .code()
 }
 
+/// Runs `gfs query` with a stand-in `psql` first on PATH, which records what it
+/// was given and then runs the real one. Returns the output of `gfs query`, the
+/// password the client found in its environment, and its arguments.
+fn gfs_query_through_recording_psql(
+    repo_path: &Path,
+    sql: &str,
+) -> (std::process::Output, String, Vec<String>) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let real = Command::new("sh")
+        .args(["-c", "command -v psql"])
+        .output()
+        .expect("sh");
+    let real = String::from_utf8(real.stdout).expect("utf-8 path");
+    let dir = tempfile::tempdir().expect("stand-in dir");
+    let log = dir.path().join("psql.log");
+    let stand_in = dir.path().join("psql");
+    std::fs::write(
+        &stand_in,
+        format!(
+            "#!/bin/sh\n{{ printf 'ENV %s\\n' \"$PGPASSWORD\"; for a in \"$@\"; do printf 'ARG %s\\n' \"$a\"; done; }} >> '{}'\nexec '{}' \"$@\"\n",
+            log.display(),
+            real.trim()
+        ),
+    )
+    .expect("write the stand-in psql");
+    std::fs::set_permissions(&stand_in, std::fs::Permissions::from_mode(0o755))
+        .expect("make the stand-in executable");
+    let path = format!(
+        "{}:{}",
+        dir.path().display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+
+    let output = Command::new(env!("CARGO_BIN_EXE_gfs"))
+        .args(["query", "--path", repo_path.to_str().unwrap(), sql])
+        .env("PATH", path)
+        .output()
+        .expect("spawn gfs query");
+    let recorded = std::fs::read_to_string(&log).expect("the stand-in psql ran");
+    let password = recorded
+        .lines()
+        .find_map(|line| line.strip_prefix("ENV "))
+        .unwrap_or_default()
+        .to_string();
+    let args = recorded
+        .lines()
+        .filter_map(|line| line.strip_prefix("ARG "))
+        .map(str::to_string)
+        .collect();
+    (output, password, args)
+}
+
 #[test]
 fn query_exit_code_reflects_sql_success_and_failure() {
     if !image_present() {
@@ -136,5 +194,32 @@ fn query_exit_code_reflects_sql_success_and_failure() {
     assert!(
         matches!(code, Some(c) if c != 0),
         "query on a missing table must exit non-zero; got {code:?}"
+    );
+
+    // The client gets the password in its environment and the SQL on its
+    // stdin, and a script stops at its first failing statement.
+    let (output, password, args) = gfs_query_through_recording_psql(
+        repo_path,
+        "select 'sql-on-argv'; select 1/0; select 'after-the-error'",
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        matches!(output.status.code(), Some(c) if c != 0),
+        "a script with a failing statement must exit non-zero; got {:?}",
+        output.status
+    );
+    assert!(stdout.contains("sql-on-argv"), "the script ran: {stdout}");
+    assert!(
+        !stdout.contains("after-the-error"),
+        "the script went on after its error: {stdout}"
+    );
+    assert!(
+        !password.is_empty(),
+        "psql got no PGPASSWORD; args: {args:?}"
+    );
+    assert!(
+        args.iter()
+            .all(|a| !a.contains(&password) && !a.contains("sql-on-argv")),
+        "the password or the SQL is on psql's command line: {args:?}"
     );
 }
