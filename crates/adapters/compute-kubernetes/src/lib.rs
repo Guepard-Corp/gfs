@@ -41,10 +41,46 @@ use serde_json::json;
 
 const DEFAULT_NAMESPACE: &str = "gfs";
 
+/// Why an instance's pod cannot mount its data volume, as its mount failures tell.
+#[derive(Debug, Clone, PartialEq)]
+enum MountBlocker {
+    /// The volume is gone for good.
+    VolumeLost,
+    /// The ZFS pool holding the volume is not imported on the node: the data may
+    /// still be there, and the mount succeeds once the pool is back.
+    PoolNotImported(String),
+}
+
+/// The pool in zfs's "cannot open '<pool>/<dataset>': dataset does not exist".
+fn zfs_pool_of_missing_dataset(message: &str) -> Option<&str> {
+    if !message.contains("dataset does not exist") {
+        return None;
+    }
+    let (_, named) = message.rsplit_once("cannot open '")?;
+    named
+        .split(['/', '\''])
+        .next()
+        .filter(|pool| !pool.is_empty())
+}
+
 // CSI NodePublishVolume answers NotFound when the volume no longer exists on the
-// driver; any other mount failure may still clear on its own.
-fn names_a_missing_volume(message: &str) -> bool {
-    message.contains("code = NotFound")
+// driver. When the driver still has the volume but its ZFS dataset is gone, the
+// OpenEBS ZFS driver answers Internal with zfs's own "dataset does not exist": it
+// marks a volume ready only once the dataset exists, so a healthy volume never
+// says that. zfs says the same for every dataset of a pool that is not imported,
+// so that answer counts as lost only when the driver reports the pool imported on
+// the node (`imported_pools`); with no report it is no verdict. Any other mount
+// failure may still clear on its own.
+fn mount_blocker(message: &str, imported_pools: Option<&[String]>) -> Option<MountBlocker> {
+    if message.contains("code = NotFound") {
+        return Some(MountBlocker::VolumeLost);
+    }
+    let pool = zfs_pool_of_missing_dataset(message)?;
+    if imported_pools?.iter().any(|imported| imported == pool) {
+        Some(MountBlocker::VolumeLost)
+    } else {
+        Some(MountBlocker::PoolNotImported(pool.to_string()))
+    }
 }
 const DEFAULT_PVC_SIZE_GI: &str = "1";
 /// How long a destroy waits for the OpenEBS ZFS driver to let go of a
@@ -1801,7 +1837,34 @@ impl KubernetesCompute {
             )))
         };
 
-        match tokio::time::timeout(Duration::from_secs(120), find_ready).await {
+        // A pod that cannot mount its data volume is never Ready: say so now, not at
+        // the deadline. Mount failures are events, not pod changes, so this polls.
+        let mount_blocked = async {
+            let id = InstanceId(instance.to_string());
+            loop {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                if let Ok(Some(blocker)) = self.mount_blocker_of(&id).await {
+                    return blocker;
+                }
+            }
+        };
+        let ready_or_lost = async {
+            tokio::select! {
+                ready = find_ready => ready,
+                blocker = mount_blocked => Err(ComputeError::NotAvailable(match blocker {
+                    MountBlocker::VolumeLost => format!(
+                        "the data volume of instance '{instance}' no longer exists"
+                    ),
+                    MountBlocker::PoolNotImported(pool) => format!(
+                        "the ZFS pool '{pool}' holding the data volume of instance \
+                         '{instance}' is not imported on its node; start it again once \
+                         the pool is back"
+                    ),
+                })),
+            }
+        };
+
+        match tokio::time::timeout(Duration::from_secs(120), ready_or_lost).await {
             Ok(result) => result,
             Err(_) => Err(ComputeError::NotAvailable(format!(
                 "instance '{instance}' did not become ready within 120s{}",
@@ -2177,6 +2240,11 @@ impl KubernetesCompute {
     }
 
     pub async fn data_volume_lost(&self, id: &InstanceId) -> Result<bool> {
+        Ok(self.mount_blocker_of(id).await? == Some(MountBlocker::VolumeLost))
+    }
+
+    /// What the current pod's mount failures say about its data volume.
+    async fn mount_blocker_of(&self, id: &InstanceId) -> Result<Option<MountBlocker>> {
         let pod_name = format!("{}-0", id.0);
         let Some(pod) = self
             .api_pods()
@@ -2184,10 +2252,10 @@ impl KubernetesCompute {
             .await
             .map_err(|e| ComputeError::Internal(format!("k8s pod get failed: {e}")))?
         else {
-            return Ok(false);
+            return Ok(None);
         };
         let Some(pod_created) = pod.metadata.creation_timestamp else {
-            return Ok(false);
+            return Ok(None);
         };
         let failed_mounts = Api::<Event>::namespaced(self.client.clone(), &self.namespace)
             .list(&ListParams::default().fields(&format!(
@@ -2195,13 +2263,63 @@ impl KubernetesCompute {
             )))
             .await
             .map_err(|e| ComputeError::Internal(format!("k8s event list failed: {e}")))?;
-        Ok(failed_mounts.items.iter().any(|event| {
-            event
-                .last_timestamp
-                .as_ref()
-                .is_some_and(|seen| *seen >= pod_created)
-                && event.message.as_deref().is_some_and(names_a_missing_volume)
-        }))
+        let messages: Vec<&str> = failed_mounts
+            .items
+            .iter()
+            .filter(|event| {
+                event
+                    .last_timestamp
+                    .as_ref()
+                    .is_some_and(|seen| *seen >= pod_created)
+            })
+            .filter_map(|event| event.message.as_deref())
+            .collect();
+        let node = pod.spec.as_ref().and_then(|spec| spec.node_name.as_deref());
+        let imported_pools = match node {
+            Some(node)
+                if messages
+                    .iter()
+                    .any(|m| zfs_pool_of_missing_dataset(m).is_some()) =>
+            {
+                self.zfs_pools_on(node).await
+            }
+            _ => None,
+        };
+        let blockers: Vec<MountBlocker> = messages
+            .iter()
+            .filter_map(|m| mount_blocker(m, imported_pools.as_deref()))
+            .collect();
+        Ok(if blockers.contains(&MountBlocker::VolumeLost) {
+            Some(MountBlocker::VolumeLost)
+        } else {
+            blockers.into_iter().next()
+        })
+    }
+
+    /// The pools the OpenEBS ZFS node agent reports imported on `node`, from its
+    /// `ZFSNode` record, or `None` when there is no record to read. The agent
+    /// rewrites that record when its pools change, checking every 60 s, so a pool
+    /// that went away in the last minute may still be listed.
+    async fn zfs_pools_on(&self, node: &str) -> Option<Vec<String>> {
+        use kube::api::DynamicObject;
+        use kube::core::{ApiResource, GroupVersionKind};
+        let resource =
+            ApiResource::from_gvk(&GroupVersionKind::gvk("zfs.openebs.io", "v1", "ZFSNode"));
+        // The driver's namespace is chosen per install, so find the record by name.
+        let record = Api::<DynamicObject>::all_with(self.client.clone(), &resource)
+            .list(&ListParams::default().fields(&format!("metadata.name={node}")))
+            .await
+            .ok()?
+            .items
+            .into_iter()
+            .next()?;
+        let pools = record.data.get("pools")?.as_array()?;
+        Some(
+            pools
+                .iter()
+                .filter_map(|pool| pool.get("name")?.as_str().map(str::to_string))
+                .collect(),
+        )
     }
 
     /// PVC names for an instance: the stable `{id}-data` plus any de-duplicated
@@ -3375,17 +3493,62 @@ mod tests {
         assert_eq!(schedule_node_selector(None, None), None);
     }
 
+    const MISSING_DATASET: &str = "MountVolume.SetUp failed for volume \"pvc-1\" : rpc error: \
+        code = Internal desc = zfs get mountpoint on \"zfspv-pool/pvc-1\": cannot open \
+        'zfspv-pool/pvc-1': dataset does not exist";
+
     #[test]
     fn only_a_mount_the_csi_driver_answers_not_found_names_a_missing_volume() {
-        assert!(names_a_missing_volume(
-            "MountVolume.SetUp failed for volume \"pvc-1\" : rpc error: code = NotFound \
-             desc = volume id 3957f385 does not exist in the volumes list"
-        ));
-        assert!(!names_a_missing_volume(
-            "MountVolume.SetUp failed for volume \"pvc-1\" : rpc error: code = DeadlineExceeded \
-             desc = context deadline exceeded"
-        ));
+        assert_eq!(
+            mount_blocker(
+                "MountVolume.SetUp failed for volume \"pvc-1\" : rpc error: code = NotFound \
+                 desc = volume id 3957f385 does not exist in the volumes list",
+                None,
+            ),
+            Some(MountBlocker::VolumeLost)
+        );
+        assert_eq!(
+            mount_blocker(
+                "MountVolume.SetUp failed for volume \"pvc-1\" : rpc error: code = DeadlineExceeded \
+                 desc = context deadline exceeded",
+                Some(&["zfspv-pool".to_string()]),
+            ),
+            None
+        );
     }
+
+    // The text the OpenEBS ZFS driver 2.11.2 gave both for a dataset destroyed and
+    // for one renamed away while its ZFSVolume record stayed.
+    #[test]
+    fn a_missing_zfs_dataset_in_an_imported_pool_names_a_missing_volume() {
+        assert_eq!(
+            mount_blocker(MISSING_DATASET, Some(&["zfspv-pool".to_string()])),
+            Some(MountBlocker::VolumeLost)
+        );
+        assert_eq!(
+            mount_blocker(
+                "MountVolume.SetUp failed for volume \"pvc-1\" : rpc error: code = Internal \
+                 desc = zfs get mountpoint on \"zfspv-pool/pvc-1\": exit status 1",
+                Some(&["zfspv-pool".to_string()]),
+            ),
+            None
+        );
+    }
+
+    // zfs gives the same text for every dataset of a pool that is not imported.
+    #[test]
+    fn a_missing_zfs_dataset_in_a_pool_not_imported_is_not_a_lost_volume() {
+        assert_eq!(
+            mount_blocker(MISSING_DATASET, Some(&["other-pool".to_string()])),
+            Some(MountBlocker::PoolNotImported("zfspv-pool".to_string()))
+        );
+        assert_eq!(
+            mount_blocker(MISSING_DATASET, Some(&[])),
+            Some(MountBlocker::PoolNotImported("zfspv-pool".to_string()))
+        );
+        assert_eq!(mount_blocker(MISSING_DATASET, None), None);
+    }
+
     use gfs_domain::ports::compute::EnvVar;
 
     use k8s_openapi::ByteString;
