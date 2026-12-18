@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::path::{Component, Path};
+use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
@@ -58,12 +58,21 @@ fn is_dns_subdomain(value: &str) -> bool {
     value.len() <= 253 && value.split('.').all(is_dns_label)
 }
 
-fn is_plain_absolute(path: &Path) -> bool {
-    path.is_absolute()
-        && path.components().count() > 1
-        && path
-            .components()
-            .all(|component| matches!(component, Component::RootDir | Component::Normal(_)))
+/// The components of a path inside the Linux container, by POSIX rules on every host: Windows'
+/// `Path` calls `/etc/x` relative and joins with `\`. Empty and `.` parts drop out, as `Path`
+/// drops them.
+fn container_path(path: &str) -> Vec<&str> {
+    let root = path.starts_with('/').then_some("/");
+    root.into_iter()
+        .chain(
+            path.split('/')
+                .filter(|part| !part.is_empty() && *part != "."),
+        )
+        .collect()
+}
+
+fn is_plain_absolute(path: &[&str]) -> bool {
+    path.first() == Some(&"/") && path.len() > 1 && !path.contains(&"..")
 }
 
 fn is_file_name(value: &str) -> bool {
@@ -94,10 +103,12 @@ impl SecretMount {
         if !is_dns_subdomain(&self.secret_name) {
             return Err(invalid(format!("secret name '{}'", self.secret_name)));
         }
-        let mount_path = Path::new(&self.mount_path);
-        if !is_plain_absolute(mount_path)
-            || mount_path.starts_with(data_dir)
-            || data_dir.starts_with(mount_path)
+        let mount_path = container_path(&self.mount_path);
+        let data_dir = data_dir.to_string_lossy();
+        let data_dir = container_path(&data_dir);
+        if !is_plain_absolute(&mount_path)
+            || mount_path.starts_with(&data_dir)
+            || data_dir.starts_with(&mount_path)
         {
             return Err(invalid(format!("mount path '{}'", self.mount_path)));
         }
@@ -110,10 +121,9 @@ impl SecretMount {
             }
         }
         for (name, value) in &self.env {
-            let is_mounted_file = self
-                .files
-                .iter()
-                .any(|file| Path::new(value) == mount_path.join(&file.key));
+            let is_mounted_file = self.files.iter().any(|file| {
+                container_path(value) == [&mount_path[..], &[file.key.as_str()]].concat()
+            });
             if !name.starts_with(ENV_PREFIX) || !is_mounted_file {
                 return Err(invalid(format!("environment variable '{name}'")));
             }
@@ -176,6 +186,15 @@ mod tests {
         let mut extension = extension();
         change(&mut extension);
         extension.validate(Path::new(DATA_DIR)).is_err()
+    }
+
+    #[test]
+    fn a_container_path_reads_the_same_on_every_host() {
+        assert_eq!(
+            container_path("/etc//guepard/./tls.crt"),
+            ["/", "etc", "guepard", "tls.crt"]
+        );
+        assert!(!is_plain_absolute(&container_path(r"C:\etc\tls")));
     }
 
     #[test]
