@@ -672,9 +672,7 @@ impl Repository for GfsRepository {
                     .join(SNAPSHOTS_DIR)
                     .join(prefix)
                     .join(rest);
-                if !restore_is_not_filesystem_based(&repo)
-                    && !(snapshot_dir.exists() && snapshot_dir.is_dir())
-                {
+                if !restore_is_not_filesystem_based(&repo) && !snapshot_dir.is_dir() {
                     return Err(RepositoryError::Internal(format!(
                         "commit {} refers to snapshot {} but '{}' does not exist. Its data \
                          cannot be restored, so this checkout would silently hand you an \
