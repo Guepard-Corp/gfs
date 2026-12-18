@@ -8,7 +8,7 @@ use gfs_domain::model::db_user::{
     RolePreset, RoleSpec, is_scram_verifier,
 };
 use gfs_domain::ports::compute::{
-    ComputeDefinition, EnvVar, InstanceProfile, PortMapping, PublishedImage,
+    ComputeDefinition, ComputeResources, EnvVar, InstanceProfile, PortMapping, PublishedImage,
 };
 use gfs_domain::ports::database_provider::{
     CloneSpec, ConnectionParams, ContainerProvider, DataFormat, DatabaseProvider,
@@ -137,6 +137,8 @@ impl PostgresqlProvider {
         }
     }
 
+    // No max_connections here: the engine default (100) applies, and a
+    // database that needs another ceiling sets it through `[compute.params]`.
     fn default_args_impl() -> Vec<DatabaseProviderArg> {
         vec![
             DatabaseProviderArg {
@@ -183,10 +185,6 @@ impl PostgresqlProvider {
             DatabaseProviderArg {
                 name: "-c".into(),
                 value: "synchronous_commit=on".into(),
-            },
-            DatabaseProviderArg {
-                name: "-c".into(),
-                value: "max_connections=10".into(),
             },
             DatabaseProviderArg {
                 name: "-c".into(),
@@ -986,6 +984,34 @@ impl ContainerProvider for PostgresqlProvider {
             .collect()
     }
 
+    /// One connection per 32 MiB of the class. Measured on a 1 GiB cap: 50
+    /// sessions sorting at once OOM-killed the server; 32 each holding a 15 MB
+    /// in-memory sort (with work_mem at 16MB) peaked at 799 MiB. The floor
+    /// keeps a tiny declaration bootable (superuser_reserved_connections is 3).
+    ///
+    /// work_mem is the same in every class because each connection's share of
+    /// memory is. It bounds each sort or hash node, and a hash may use twice
+    /// that (hash_mem_multiplier 2), so one join can hold several multiples.
+    /// Measured on 512 MiB to 4 GiB caps, with every slot running the same
+    /// query: at 16MB a three-table hash join was OOM-killed short of the slot
+    /// count (9 of 16 at 512 MiB, 19 of 32 at 1 GiB), as was a hash aggregate
+    /// at 32MB in every class. At 4MB sort, hash aggregate and window survived
+    /// every slot, and so did the join at 512 MiB and 1 GiB. Below 4MB a sort
+    /// goes external and uses more memory, not less (25 vs 13.5 MiB), and a
+    /// lazy clone's join on locally copied plus foreign tables still hashes at
+    /// 4MB.
+    fn params_for_resources(
+        &self,
+        resources: &ComputeResources,
+    ) -> std::collections::BTreeMap<String, String> {
+        let max_connections = (resources.memory_mb / 32).max(10);
+        [
+            ("max_connections".to_string(), max_connections.to_string()),
+            ("work_mem".to_string(), "4MB".to_string()),
+        ]
+        .into()
+    }
+
     fn default_signal(&self) -> u32 {
         SIGTERM
     }
@@ -1054,9 +1080,13 @@ impl ContainerProvider for PostgresqlProvider {
     ) -> std::result::Result<ImportSpec, ProviderError> {
         let (user, password, db) = conn_creds(params)?;
 
+        // One transaction, stopping at the first error: a failed or cut import
+        // applies nothing and exits non-zero naming the statement. Without
+        // this, psql reports every statement's error and exits 0, and
+        // pg_restore carries on past errors, keeping whatever succeeded.
         let command = match format {
             "sql" => format!(
-                "psql -h {host} -p {port} -U {user} -d {db} -f /data/{file}",
+                "psql -v ON_ERROR_STOP=1 --single-transaction -h {host} -p {port} -U {user} -d {db} -f /data/{file}",
                 host = params.host,
                 port = params.port,
                 user = user,
@@ -1064,7 +1094,7 @@ impl ContainerProvider for PostgresqlProvider {
                 file = input_filename,
             ),
             "custom" => format!(
-                "pg_restore -h {host} -p {port} -U {user} -d {db} /data/{file}",
+                "pg_restore --exit-on-error --single-transaction -h {host} -p {port} -U {user} -d {db} /data/{file}",
                 host = params.host,
                 port = params.port,
                 user = user,
@@ -1072,7 +1102,7 @@ impl ContainerProvider for PostgresqlProvider {
                 file = input_filename,
             ),
             "csv" => format!(
-                "printf 'CREATE TABLE IF NOT EXISTS csv_import (id text, name text);\\n\\\\copy csv_import FROM ''/data/{}'' WITH (FORMAT csv, HEADER true);\\n' > /tmp/import.sql && psql -h {host} -p {port} -U {user} -d {db} -f /tmp/import.sql",
+                "printf 'CREATE TABLE IF NOT EXISTS csv_import (id text, name text);\\n\\\\copy csv_import FROM ''/data/{}'' WITH (FORMAT csv, HEADER true);\\n' > /tmp/import.sql && psql -v ON_ERROR_STOP=1 --single-transaction -h {host} -p {port} -U {user} -d {db} -f /tmp/import.sql",
                 input_filename,
                 host = params.host,
                 port = params.port,
@@ -1086,6 +1116,7 @@ impl ContainerProvider for PostgresqlProvider {
             definition: sidecar_definition(self.definition().image, password, SIDECAR_DATA_DIR),
             command,
             input_filename: input_filename.to_string(),
+            atomic: true,
         })
     }
 
@@ -2035,6 +2066,8 @@ mod tests {
         };
         let spec = provider.import_spec(&params, "sql", "import.sql").unwrap();
         assert!(spec.command.contains("psql"));
+        assert!(spec.command.contains("-v ON_ERROR_STOP=1"));
+        assert!(spec.command.contains("--single-transaction"));
         assert!(spec.command.contains("-f /data/import.sql"));
         assert!(spec.command.contains("-h 172.17.0.2"));
         assert!(spec.command.contains("-U myuser"));
@@ -2053,6 +2086,8 @@ mod tests {
             .import_spec(&params, "custom", "import.dump")
             .unwrap();
         assert!(spec.command.contains("pg_restore"));
+        assert!(spec.command.contains("--exit-on-error"));
+        assert!(spec.command.contains("--single-transaction"));
         assert!(spec.command.contains("/data/import.dump"));
         assert_eq!(spec.input_filename, "import.dump");
     }
@@ -3197,7 +3232,10 @@ mod tests {
         assert!(spec.command.contains("/data/import.csv"));
         assert!(spec.command.contains("FORMAT csv"));
         assert!(spec.command.contains("HEADER true"));
-        assert!(spec.command.contains("psql"));
+        assert!(
+            spec.command
+                .contains("psql -v ON_ERROR_STOP=1 --single-transaction")
+        );
         assert_eq!(spec.input_filename, "import.csv");
     }
 
@@ -3424,19 +3462,42 @@ mod tests {
         // Override is appended after the default args (last `-c` wins in PostgreSQL).
         assert_eq!(def.args.len(), base.args.len() + 2);
         assert_eq!(def.args.last(), Some(&"max_connections=200".to_string()));
-        let last_default = base
-            .args
-            .iter()
-            .rposition(|a| a == "max_connections=10")
-            .expect("default max_connections present");
-        let override_pos = def
-            .args
-            .iter()
-            .rposition(|a| a == "max_connections=200")
-            .expect("override present");
+    }
+
+    #[test]
+    fn max_connections_follows_the_class_memory() {
+        let p = PostgresqlProvider::new();
+        let at = |mb| {
+            p.params_for_resources(&ComputeResources::try_new(250, mb).unwrap())
+                .get("max_connections")
+                .cloned()
+        };
+        assert_eq!(at(1024).as_deref(), Some("32"), "small-1gb");
+        assert_eq!(at(2048).as_deref(), Some("64"), "medium-2gb");
+        assert_eq!(at(4096).as_deref(), Some("128"), "large-4gb");
+        assert_eq!(at(128).as_deref(), Some("10"), "floor");
+    }
+
+    #[test]
+    fn work_mem_is_the_same_in_every_class() {
+        let p = PostgresqlProvider::new();
+        for mb in [128, 512, 1024, 2048, 4096, 8192] {
+            let params = p.params_for_resources(&ComputeResources::try_new(250, mb).unwrap());
+            assert_eq!(
+                params.get("work_mem").map(String::as_str),
+                Some("4MB"),
+                "{mb} MiB"
+            );
+        }
+    }
+
+    #[test]
+    fn default_args_leave_max_connections_to_the_engine() {
+        let def = PostgresqlProvider::new().definition();
         assert!(
-            override_pos > last_default,
-            "override must come after default"
+            !def.args.iter().any(|a| a.starts_with("max_connections=")),
+            "a pinned ceiling applies to every class and overrides postgresql.conf: {:?}",
+            def.args
         );
     }
 

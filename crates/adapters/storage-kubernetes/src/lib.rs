@@ -26,7 +26,9 @@ use gfs_domain::model::fsck::SnapshotFacts;
 use std::time::SystemTime;
 
 mod openebs_zfs;
+mod snapshot_delete;
 pub use openebs_zfs::{ReclaimReport, Verdict, VolumeAssessment};
+pub use snapshot_delete::SettleReport;
 
 const DEFAULT_NAMESPACE: &str = "gfs";
 const DEFAULT_PVC_SIZE_GI: &str = "1";
@@ -340,46 +342,6 @@ impl KubernetesStorage {
         Ok(out)
     }
 
-    pub async fn delete_snapshots_for_pvc(
-        &self,
-        pvc_name: &str,
-    ) -> std::result::Result<usize, StorageError> {
-        let pvc_name = pvc_name.trim();
-        if pvc_name.is_empty() {
-            return Ok(0);
-        }
-        let api = self.api_volume_snapshots();
-        let list = api
-            .list(&ListParams::default())
-            .await
-            .map_err(|e| StorageError::Internal(format!("list volumesnapshots failed: {e}")))?;
-        let mut deleted = 0usize;
-        for item in list {
-            let src = item
-                .data
-                .get("spec")
-                .and_then(|s| s.get("source"))
-                .and_then(|s| s.get("persistentVolumeClaimName"))
-                .and_then(|v| v.as_str());
-            if src != Some(pvc_name) {
-                continue;
-            }
-            let Some(name) = item.metadata.name.as_deref() else {
-                continue;
-            };
-            match api.delete(name, &DeleteParams::default()).await {
-                Ok(_) => deleted += 1,
-                Err(kube::Error::Api(err)) if err.code == 404 => {}
-                Err(e) => {
-                    return Err(StorageError::Internal(format!(
-                        "delete volumesnapshot '{name}' failed: {e}"
-                    )));
-                }
-            }
-        }
-        Ok(deleted)
-    }
-
     /// Wait until PVC phase is Bound (after restore from VolumeSnapshot).
     pub async fn wait_pvc_bound(&self, name: &str) -> std::result::Result<(), StorageError> {
         let pvcs = self.api_pvcs();
@@ -509,18 +471,10 @@ impl StoragePort for KubernetesStorage {
     }
 
     async fn discard_snapshot(&self, snapshot_hash: &str) -> Result<()> {
-        let name = volumesnapshot_name_for_hash(snapshot_hash);
-        match self
-            .api_volume_snapshots()
-            .delete(&name, &DeleteParams::default())
+        // The commit returns as soon as the snapshot is cut, before it is
+        // ready; deleting it then wedges it (see `snapshot_delete`).
+        self.delete_snapshot_when_ready(&volumesnapshot_name_for_hash(snapshot_hash))
             .await
-        {
-            Ok(_) => Ok(()),
-            Err(kube::Error::Api(err)) if err.code == 404 => Ok(()),
-            Err(e) => Err(StorageError::Internal(format!(
-                "delete volumesnapshot '{name}' failed: {e}"
-            ))),
-        }
     }
 
     async fn snapshot(&self, id: &VolumeId, options: SnapshotOptions) -> Result<Snapshot> {

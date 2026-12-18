@@ -343,6 +343,7 @@ fn checkout_definition(
     // it used to drop the tuning parameters.
     def.resources = cfg.compute_resources();
     def.profile.extension = cfg.compute_extension();
+    container.fit_to_resources(&mut def);
     // Same reasoning for the discovery labels. `gfs.role` and `gfs.remote` are
     // known only to whoever created the repository, so unlike the provider and
     // version they cannot be recomputed here -- the repository's record is the

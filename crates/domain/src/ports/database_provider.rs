@@ -10,7 +10,7 @@ use std::path::Path;
 use std::sync::{Arc, RwLock};
 
 use crate::model::db_user::{DeployEnvSpec, GrantSpec, RevokeSpec, RolePreset, RoleSpec};
-use crate::ports::compute::ComputeDefinition;
+use crate::ports::compute::{ComputeDefinition, ComputeResources};
 
 // ---------------------------------------------------------------------------
 // Errors
@@ -148,6 +148,10 @@ pub struct ImportSpec {
     pub command: String,
     /// Expected name of the input file inside `definition.data_dir`.
     pub input_filename: String,
+    /// Whether `command` loads the file as one transaction, so that a failure
+    /// leaves the database as it was. Decides what a failed import reports
+    /// about the statements that ran before the failure.
+    pub atomic: bool,
 }
 
 /// Sidecar spec for extracting schema metadata from a database.
@@ -747,6 +751,15 @@ pub trait ContainerProvider: Send + Sync {
         Vec::new()
     }
 
+    /// Engine settings derived from the resources a database is provisioned
+    /// with (its performance class). Explicit `[compute.params]` override them.
+    ///
+    /// Default: nothing (the engine's own defaults apply).
+    fn params_for_resources(&self, resources: &ComputeResources) -> BTreeMap<String, String> {
+        let _ = resources;
+        BTreeMap::new()
+    }
+
     /// [`definition`](Self::definition) with `params` rendered and appended to
     /// `args`. Provisioning sites use this so container tuning from
     /// `[compute.params]` is (re-)applied on every init/checkout/restart.
@@ -776,6 +789,23 @@ pub trait ContainerProvider: Send + Sync {
     /// Returns a list of commands to run before taking the snapshot (e.g. `psql -U user -c "CHECKPOINT;"`).
     /// The compute runtime runs these commands in the container before taking the snapshot.
     fn prepare_for_snapshot(&self, params: &ConnectionParams) -> Result<Vec<String>>;
+
+    /// Adjust `definition` to the resources it declares, once
+    /// `definition.resources` is set: settings the engine cannot derive from
+    /// its cgroup itself, such as a fixed JVM heap. Called wherever a
+    /// definition is (re)built, so a rebuild re-derives them from the record.
+    ///
+    /// Default: nothing.
+    fn fit_to_resources(&self, _definition: &mut ComputeDefinition) {}
+
+    /// Least memory, in MiB, this engine can run with under a memory limit.
+    /// Init refuses a declaration below it rather than provision a database
+    /// that cannot boot.
+    ///
+    /// Default: `None` (no floor).
+    fn minimum_memory_mb(&self) -> Option<u32> {
+        None
+    }
 
     /// Return the user/group that should own files under the provider's `definition().data_dir`
     /// inside the container (for example `"postgres:postgres"`).
