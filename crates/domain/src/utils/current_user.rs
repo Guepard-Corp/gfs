@@ -41,6 +41,11 @@ pub fn is_root() -> bool {
     unsafe { libc::geteuid() == 0 }
 }
 
+#[cfg(not(unix))]
+pub fn is_root() -> bool {
+    false
+}
+
 /// Why gfs does not use ZFS datasets when it is not root.
 pub const ZFS_NEEDS_ROOT: &str = "only root can mount a ZFS dataset on Linux (`zfs allow` cannot \
      delegate mount), so gfs creates no datasets and each commit is a full copy; run gfs as \
