@@ -13,6 +13,7 @@ use gfs_domain::ports::database_provider::{
     DatabaseProviderRegistry, InMemoryDatabaseProviderRegistry,
 };
 use gfs_domain::repo_utils::repo_layout;
+use gfs_domain::usecases::repository::startup_probes;
 #[cfg(unix)]
 use gfs_domain::utils::current_user;
 use gfs_domain::utils::data_dir;
@@ -147,6 +148,20 @@ fn handle_config(path: Option<PathBuf>, key: &str, value: &str, json_output: boo
 // Dispatch
 // ---------------------------------------------------------------------------
 
+/// Started is not ready: return only once the repository's database answers its
+/// provider's startup probes, so a command that follows does not meet it starting up.
+async fn wait_until_answering(
+    compute: &dyn Compute,
+    instance_id: &InstanceId,
+    repo_path: &std::path::Path,
+) -> Result<()> {
+    let registry = InMemoryDatabaseProviderRegistry::new();
+    containers::register_all(&registry).context("register providers")?;
+    startup_probes::wait_until_repo_database_answers(compute, instance_id, repo_path, &registry)
+        .await?;
+    Ok(())
+}
+
 async fn dispatch_dyn(
     compute: &dyn Compute,
     id: &str,
@@ -172,8 +187,9 @@ async fn dispatch_dyn(
         }
 
         ComputeAction::Start { .. } => {
-            let _repo_path = path.clone().unwrap_or_else(get_repo_dir);
+            let repo_path = path.clone().unwrap_or_else(get_repo_dir);
             let status = compute.start(&instance_id, Default::default()).await?;
+            wait_until_answering(compute, &instance_id, &repo_path).await?;
             let data_dir: Option<&str> = None;
             if json_output {
                 print_status_json(&status, data_dir, path.as_ref(), Some("start"))?;
@@ -198,6 +214,8 @@ async fn dispatch_dyn(
 
         ComputeAction::Restart { .. } => {
             let status = compute.restart(&instance_id).await?;
+            let repo_path = path.clone().unwrap_or_else(get_repo_dir);
+            wait_until_answering(compute, &instance_id, &repo_path).await?;
             let data_dir: Option<&str> = None;
             if json_output {
                 print_status_json(&status, data_dir, path.as_ref(), Some("restart"))?;

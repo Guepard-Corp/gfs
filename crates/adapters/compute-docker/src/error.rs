@@ -12,6 +12,9 @@ fn is_connection_error(err: &bollard::errors::Error) -> bool {
             return true;
         }
     }
+    if let bollard::errors::Error::DockerResponseServerError { .. } = err {
+        return false;
+    }
     err.to_string().to_ascii_lowercase().contains("connect")
 }
 
@@ -39,6 +42,13 @@ pub(crate) fn classify_with_mount_path(
             message,
         } => {
             let msg = message.to_ascii_lowercase();
+
+            if msg.contains("port is already allocated") || msg.contains("address already in use") {
+                return ComputeError::Internal(format!(
+                    "the host port is already in use: pick another with --port, or stop \
+                     what listens on it ({message})"
+                ));
+            }
 
             // Check for mount-related errors
             if msg.contains("invalid mount config")
@@ -411,5 +421,33 @@ mod tests {
             ComputeError::DockerMountFailed { .. } => {}
             _ => panic!("Expected DockerMountFailed, got {:?}", err),
         }
+    }
+
+    #[test]
+    fn a_taken_host_port_is_reported_as_a_port_conflict_not_as_an_unreachable_daemon() {
+        let err = classify(
+            "gfs-postgres-1",
+            docker_err(
+                500,
+                "driver failed programming external connectivity on endpoint gfs-postgres-1 \
+                 (6f0c): Bind for 0.0.0.0:5432 failed: port is already allocated",
+            ),
+        );
+
+        let ComputeError::Internal(message) = err else {
+            panic!("a port conflict is not a connection failure: {err:?}");
+        };
+        assert!(message.contains("port is already in use"), "{message}");
+        assert!(message.contains("--port"), "{message}");
+    }
+
+    #[test]
+    fn a_daemon_reply_that_mentions_connections_is_not_an_unreachable_daemon() {
+        let err = classify(
+            "c",
+            docker_err(500, "cannot connect the container to network gfs"),
+        );
+
+        assert!(matches!(err, ComputeError::Internal(_)), "{err:?}");
     }
 }

@@ -94,6 +94,7 @@ impl MongodbProvider {
                 run_as: None,
                 readiness_command: None,
                 host_user_group: None,
+                ..InstanceProfile::default()
             },
         }
     }

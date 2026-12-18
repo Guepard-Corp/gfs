@@ -1,0 +1,4 @@
+# Check text files out with LF on every platform. Files are embedded with
+# include_str! (clone_bootstrap.sql among them) and sent to Linux instances,
+# so a CRLF checkout on Windows changes the bytes the binary ships.
+* text=auto eol=lf
