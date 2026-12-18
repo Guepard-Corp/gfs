@@ -397,6 +397,14 @@ mod stand_in_tests {
                 {
                     head.push(byte[0]);
                 }
+                let content_length = String::from_utf8_lossy(&head)
+                    .lines()
+                    .filter_map(|line| line.split_once(':'))
+                    .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+                    .and_then(|(_, value)| value.trim().parse().ok())
+                    .unwrap_or(0);
+                // Windows resets a connection closed with unread input.
+                let _ = socket.read_exact(&mut vec![0u8; content_length]).await;
                 let line = String::from_utf8_lossy(&head)
                     .lines()
                     .next()
