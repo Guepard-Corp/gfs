@@ -1180,6 +1180,20 @@ fn overlay_env(env: &mut Vec<(String, String)>, overrides: Vec<(String, String)>
 
 pub mod checkout;
 
+/// A delete succeeded or found nothing to delete. Any other answer, including
+/// a cluster that cannot be reached, is an error: treating it as done let
+/// `gfs destroy` report the instance removed and drop the only record of a
+/// database that was still running.
+fn deleted<T>(kind: &str, name: &str, result: std::result::Result<T, kube::Error>) -> Result<()> {
+    match result {
+        Ok(_) => Ok(()),
+        Err(kube::Error::Api(err)) if err.code == 404 => Ok(()),
+        Err(e) => Err(ComputeError::Internal(format!(
+            "k8s {kind} '{name}' delete failed: {e}"
+        ))),
+    }
+}
+
 #[derive(Clone)]
 pub struct KubernetesCompute {
     client: Client,
@@ -2152,11 +2166,12 @@ impl KubernetesCompute {
         extra_pvcs: &[String],
     ) -> Result<()> {
         self.teardown_instance_for_restore(id, extra_pvcs).await?;
-        let _ = self
+        let svc = Self::svc_name(&id.0);
+        let result = self
             .api_services()
-            .delete(&Self::svc_name(&id.0), &DeleteParams::default())
+            .delete(&svc, &DeleteParams::default())
             .await;
-        Ok(())
+        deleted("service", &svc, result)
     }
 
     /// Keeps the Service so the cluster cannot hand its NodePort to another
@@ -2169,11 +2184,11 @@ impl KubernetesCompute {
     ) -> Result<()> {
         let stss = self.api_statefulsets();
         let pvcs = self.api_pvcs();
+        let params = DeleteParams::default();
 
-        let _ = stss.delete(&id.0, &DeleteParams::default()).await;
-
+        deleted("statefulset", &id.0, stss.delete(&id.0, &params).await)?;
         for name in Self::pvc_names(id, extra_pvcs) {
-            let _ = pvcs.delete(name.as_str(), &DeleteParams::default()).await;
+            deleted("pvc", &name, pvcs.delete(name.as_str(), &params).await)?;
         }
         Ok(())
     }
@@ -4896,11 +4911,21 @@ mod runtime_exists_tests {
                 {
                     head.push(byte[0]);
                 }
-                let request_line = String::from_utf8_lossy(&head)
+                let head_text = String::from_utf8_lossy(&head).to_string();
+                // Drain the body (a DELETE carries one) before answering: closing a
+                // socket with unread input sends a reset, and Windows then discards
+                // the response the client has not read yet.
+                let body_len = head_text
                     .lines()
-                    .next()
-                    .unwrap_or("")
-                    .to_string();
+                    .find_map(|l| {
+                        l.to_ascii_lowercase()
+                            .strip_prefix("content-length:")
+                            .map(|v| v.trim().parse::<usize>().unwrap_or(0))
+                    })
+                    .unwrap_or(0);
+                let mut body_in = vec![0u8; body_len];
+                let _ = socket.read_exact(&mut body_in).await;
+                let request_line = head_text.lines().next().unwrap_or("").to_string();
                 let path = request_line.split(' ').nth(1).unwrap_or("").to_string();
                 seen.lock().unwrap().push(request_line);
                 let (code, body) = routes
@@ -4913,6 +4938,7 @@ mod runtime_exists_tests {
                     body.len()
                 );
                 let _ = socket.write_all(response.as_bytes()).await;
+                let _ = socket.shutdown().await;
             }
         });
         let config = kube::Config::new(format!("http://{address}").parse().unwrap());
@@ -4925,6 +4951,83 @@ mod runtime_exists_tests {
 
     fn instance() -> InstanceId {
         InstanceId("db-1".to_string())
+    }
+
+    /// The objects of `db-1` are already gone: a teardown has nothing left to
+    /// do, and that is success.
+    #[tokio::test]
+    async fn a_teardown_of_objects_already_gone_succeeds() {
+        let (compute, requests) = compute_answering(404, status(404, "NotFound")).await;
+
+        compute
+            .teardown_instance_keep_snapshots(&instance(), &[])
+            .await
+            .unwrap();
+        let requests = requests.lock().unwrap();
+        assert!(
+            requests.len() == 3 && requests.iter().all(|r| r.starts_with("DELETE ")),
+            "expected the statefulset, service and pvc deletes: {requests:?}"
+        );
+    }
+
+    /// A cluster that refuses the delete has removed nothing; calling that done
+    /// let a destroy drop the record of a database that was still running.
+    #[tokio::test]
+    async fn a_teardown_the_cluster_refuses_is_an_error() {
+        let (compute, requests) = compute_answering(403, status(403, "Forbidden")).await;
+
+        let err = compute
+            .teardown_instance_keep_snapshots(&instance(), &[])
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("statefulset 'db-1'"), "{err}");
+        assert_eq!(
+            requests.lock().unwrap().len(),
+            1,
+            "went on after a refused delete"
+        );
+    }
+
+    /// The Service delete is checked too: a refused one is not a removal.
+    #[tokio::test]
+    async fn a_teardown_whose_service_delete_is_refused_is_an_error() {
+        let ok = r#"{"kind":"Status","apiVersion":"v1","status":"Success"}"#.to_string();
+        let (compute, _) = compute_routing(vec![
+            (
+                "/api/v1/namespaces/gfs/services/",
+                403,
+                status(403, "Forbidden"),
+            ),
+            ("/", 200, ok),
+        ])
+        .await;
+
+        let err = compute
+            .teardown_instance_keep_snapshots(&instance(), &[])
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("service 'db-1"), "{err}");
+    }
+
+    /// The same for a cluster that cannot be reached at all.
+    #[tokio::test]
+    async fn a_teardown_against_an_unreachable_cluster_is_an_error() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = closed.local_addr().unwrap();
+        drop(closed);
+        let config = kube::Config::new(format!("http://{address}").parse().unwrap());
+        let compute = KubernetesCompute {
+            client: Client::try_from(config).unwrap(),
+            namespace: DEFAULT_NAMESPACE.to_string(),
+        };
+
+        assert!(
+            compute
+                .teardown_instance_keep_snapshots(&instance(), &[])
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]
