@@ -221,6 +221,30 @@ jobs:
           subject-digest: ${{ steps.merge.outputs.digest }}
           push-to-registry: true
 
+  anonymous-pull:
+    needs: [plan, merge]
+    runs-on: ${{ fromJSON(vars.RUNNER_AMD64 || '"ubuntu-24.04"') }}
+    permissions: {}
+    env:
+      IMAGE: ${{ needs.plan.outputs.image }}
+      VERSION: ${{ needs.plan.outputs.version }}
+      PG_MAJORS: ${{ needs.plan.outputs.pg_majors }}
+    steps:
+      - name: Check that a user with no credentials can pull every image
+        run: |
+          # gfs pulls these images on a host that has not built them; a private package breaks every first init.
+          status=0
+          for pg in $(jq -r '.[]' <<< "$PG_MAJORS"); do
+            reference="$IMAGE:$pg-$VERSION"
+            if docker manifest inspect "$reference" > /dev/null; then
+              echo "- \`$reference\` pulls without credentials" >> "$GITHUB_STEP_SUMMARY"
+            else
+              echo "::error::$reference cannot be pulled without credentials: make the ghcr.io package public"
+              status=1
+            fi
+          done
+          exit "$status"
+
   mirror-gcp:
     needs: [plan, merge]
     if: vars.GCP_RELEASE_MIRROR == 'true'

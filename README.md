@@ -82,7 +82,7 @@ GFS makes agent-driven database work safe by default:
 
 ## Supported Databases
 
-- **PostgreSQL** (versions 13-18)
+- **PostgreSQL** (versions 14-18)
 - **MySQL** (versions 8.0-8.1)
 - **SQLite** (version 3) — embedded, so no container runtime is required
 
@@ -134,6 +134,9 @@ gfs init --database-provider postgres --database-version 17
 ```
 
 This creates a `.gfs` directory and starts a PostgreSQL database in a Docker container.
+The first run pulls the `ghcr.io/guepard-corp/gfs-postgres:<version>-<gfs version>` image, which ships the gfs
+extension; a `gfs-postgres:<version>` image you built yourself is used instead when it exists. If init fails, it
+removes what it created, so you can run it again.
 
 ### 4. Check status
 
