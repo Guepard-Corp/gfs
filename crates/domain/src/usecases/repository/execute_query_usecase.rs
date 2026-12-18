@@ -385,6 +385,7 @@ mod tests {
     impl ContainerProvider for MockQueryProvider {
         fn definition(&self) -> ComputeDefinition {
             ComputeDefinition {
+                profile: Default::default(),
                 resources: None,
                 labels: Default::default(),
                 image: "mock:latest".into(),

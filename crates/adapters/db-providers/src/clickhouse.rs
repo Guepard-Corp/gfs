@@ -40,6 +40,7 @@ impl ClickhouseProvider {
 
     fn definition_impl() -> ComputeDefinition {
         ComputeDefinition {
+            profile: Default::default(),
             resources: None,
             labels: Default::default(),
             image: DEFAULT_IMAGE.to_string(),
@@ -212,18 +213,16 @@ impl DatabaseProvider for ClickhouseProvider {
     fn query_client_command(
         &self,
         params: &ConnectionParams,
-        query: Option<&str>,
+        _query: Option<&str>,
     ) -> std::result::Result<std::process::Command, ProviderError> {
+        // Without `--query`, clickhouse-client runs the script on its stdin and
+        // stops at the first failing statement, so `query` needs no flag.
         let mut cmd = std::process::Command::new("clickhouse-client");
+        cmd.env("CLICKHOUSE_PASSWORD", Self::password(params));
         cmd.arg("--host").arg(&params.host);
         cmd.arg("--port").arg(params.port.to_string());
         cmd.arg("--user").arg(Self::user(params));
-        cmd.arg("--password").arg(Self::password(params));
         cmd.arg("--database").arg(Self::database(params));
-
-        if let Some(q) = query {
-            cmd.arg("--query").arg(q);
-        }
 
         Ok(cmd)
     }
@@ -336,7 +335,10 @@ impl ContainerProvider for ClickhouseProvider {
     }
 
     fn container_startup_probes(&self) -> &'static [&'static str] {
-        &["clickhouse-client --host 127.0.0.1 --query \"SELECT 1\" >/dev/null"]
+        // Not 127.0.0.1: with CLICKHOUSE_DB set, the image's entrypoint first runs
+        // a temporary server listening on loopback only, then stops it and starts
+        // the real one. Loopback can answer before clients from outside can.
+        &["clickhouse-client --host \"$(hostname)\" --query \"SELECT 1\" >/dev/null"]
     }
 
     fn export_spec(
@@ -394,6 +396,7 @@ done"#,
 
         Ok(ExportSpec {
             definition: ComputeDefinition {
+                profile: Default::default(),
                 resources: None,
                 labels: Default::default(),
                 image: self.definition().image,
@@ -539,6 +542,7 @@ fi"#,
 
         Ok(ImportSpec {
             definition: ComputeDefinition {
+                profile: Default::default(),
                 resources: None,
                 labels: Default::default(),
                 image: self.definition().image,
@@ -565,6 +569,26 @@ fi"#,
         Ok(format!(
             r#"clickhouse-client --host 127.0.0.1 --user "${{CLICKHOUSE_USER:-default}}" --password "${{CLICKHOUSE_PASSWORD:-clickhouse}}" --database {db} --query "{body}""#
         ))
+    }
+
+    fn query_in_instance_stdin_command(
+        &self,
+        sql: &str,
+        database: Option<&str>,
+    ) -> std::result::Result<StdinCommand, ProviderError> {
+        if sql.trim().is_empty() {
+            return Err(ProviderError::InvalidParams("empty SQL".into()));
+        }
+        let db = match database.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(name) => gfs_domain::utils::shell::shell_single_quote(name),
+            None => r#""${CLICKHOUSE_DB:-default}""#.to_string(),
+        };
+        Ok(StdinCommand {
+            command: format!(
+                r#"CLICKHOUSE_USER="${{CLICKHOUSE_USER:-default}}" CLICKHOUSE_PASSWORD="${{CLICKHOUSE_PASSWORD:-clickhouse}}" clickhouse-client --host 127.0.0.1 --database={db} --multiquery"#
+            ),
+            stdin: sql.to_string(),
+        })
     }
 
     /// The administrative command with the user's own login in place of the
@@ -678,6 +702,7 @@ COLUMNS_EOF
 
         Ok(Some(SchemaExtractionSpec {
             definition: ComputeDefinition {
+                profile: Default::default(),
                 resources: None,
                 labels: Default::default(),
                 image: self.definition().image,
@@ -793,6 +818,63 @@ mod tests {
             .query_in_instance_stdin_command_as("select 1", None, &login)
             .expect_err("an empty role is refused");
         assert!(matches!(error, ProviderError::InvalidParams(_)), "{error}");
+    }
+
+    #[test]
+    fn a_query_is_passed_on_stdin_never_in_the_command() {
+        let provider = ClickhouseProvider::new();
+        let sql = "SELECT 'secret-value' AS probe;";
+        let command = provider
+            .query_in_instance_stdin_command(sql, Some("events"))
+            .expect("stdin command");
+        assert_eq!(command.stdin, sql);
+        assert!(command.command.contains("--database='events' --multiquery"));
+        assert!(!command.command.contains("secret-value"));
+    }
+
+    #[test]
+    fn a_query_without_database_reads_the_default_database() {
+        let provider = ClickhouseProvider::new();
+        let command = provider
+            .query_in_instance_stdin_command("SELECT 1", None)
+            .expect("stdin command");
+        assert!(command.command.contains(r#""${CLICKHOUSE_DB:-default}""#));
+    }
+
+    #[test]
+    fn an_empty_query_is_refused() {
+        let provider = ClickhouseProvider::new();
+        assert!(
+            provider
+                .query_in_instance_stdin_command("  ", None)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn a_database_name_starting_with_a_dash_stays_the_database_value() {
+        let provider = ClickhouseProvider::new();
+        let command = provider
+            .query_in_instance_stdin_command("SELECT 1", Some("--host=elsewhere"))
+            .expect("stdin command");
+        assert!(
+            command
+                .command
+                .contains("--database='--host=elsewhere' --multiquery")
+        );
+    }
+
+    #[test]
+    fn a_query_passes_the_credentials_in_the_environment_not_as_arguments() {
+        let provider = ClickhouseProvider::new();
+        let command = provider
+            .query_in_instance_stdin_command("SELECT 1", None)
+            .expect("stdin command");
+        assert!(!command.command.contains("--password"));
+        assert!(!command.command.contains("--user"));
+        assert!(command.command.contains(
+            r#"CLICKHOUSE_PASSWORD="${CLICKHOUSE_PASSWORD:-clickhouse}" clickhouse-client"#
+        ));
     }
 
     #[test]
@@ -967,25 +1049,35 @@ mod tests {
     }
 
     #[test]
-    fn query_client_command_uses_clickhouse_client() {
-        let provider = ClickhouseProvider::new();
+    fn query_client_command_keeps_the_password_and_sql_off_the_command_line() {
         let params = ConnectionParams {
-            host: "localhost".to_string(),
+            host: "127.0.0.1".to_string(),
             port: 9000,
-            env: vec![],
+            env: vec![
+                (ENV_USER.to_string(), "analytics".to_string()),
+                (ENV_PASSWORD.to_string(), "pw-on-argv".to_string()),
+            ],
         };
-
-        let cmd = provider
-            .query_client_command(&params, Some("SELECT 1"))
-            .unwrap();
-        let args: Vec<_> = cmd
-            .get_args()
-            .map(|arg| arg.to_string_lossy().into_owned())
-            .collect();
-
-        assert_eq!(cmd.get_program().to_string_lossy(), "clickhouse-client");
-        assert!(args.contains(&"--query".to_string()));
-        assert!(args.contains(&"SELECT 1".to_string()));
+        for query in [Some("SELECT 'sql-on-argv'"), None] {
+            let cmd = ClickhouseProvider::new()
+                .query_client_command(&params, query)
+                .unwrap();
+            let args: Vec<_> = cmd.get_args().map(|a| a.to_string_lossy()).collect();
+            assert_eq!(cmd.get_program(), "clickhouse-client");
+            assert!(!args.iter().any(|a| a.contains("pw-on-argv")), "{args:?}");
+            assert!(!args.iter().any(|a| a.contains("sql-on-argv")), "{args:?}");
+            assert!(
+                !args.iter().any(|a| a == "--query" || a == "--password"),
+                "{args:?}"
+            );
+            assert_eq!(
+                cmd.get_envs()
+                    .find(|(k, _)| *k == "CLICKHOUSE_PASSWORD")
+                    .and_then(|(_, v)| v)
+                    .map(|v| v.to_string_lossy().into_owned()),
+                Some("pw-on-argv".to_string())
+            );
+        }
     }
 
     #[test]

@@ -472,6 +472,10 @@ impl Repository for GfsRepository {
         Ok(())
     }
 
+    async fn discard(&self, path: &Path) -> Result<()> {
+        std::fs::remove_dir_all(path.join(GFS_DIR)).map_err(RepositoryError::Io)
+    }
+
     async fn get_workspace_data_dir_for_head(&self, repo: &Path) -> Result<PathBuf> {
         repo_layout::get_workspace_data_dir_for_head(repo).map_err(map_err)
     }
@@ -770,6 +774,12 @@ impl Repository for GfsRepository {
                 "(empty branch name)".to_string(),
             ));
         }
+        // Every door that creates a branch ends here -- the CLI, the MCP checkout
+        // tool, and the data plane, which calls this directly -- so the name rules
+        // live here too. Checked only in the CLI, `detached` and `x.lock` were
+        // created through every other door.
+        crate::repo_utils::branch_name::validate_branch_name(name)
+            .map_err(|e| RepositoryError::InvalidBranchName(e.to_string()))?;
         let ref_path = repo_layout::branch_ref_path(repo, name).map_err(map_err)?;
         if let Some(parent) = ref_path.parent() {
             fs::create_dir_all(parent).map_err(RepositoryError::Io)?;
@@ -1695,5 +1705,52 @@ description = "test"
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .collect();
         assert_eq!(names, vec!["feat".to_string()]);
+    }
+
+    /// The data plane calls `create_branch` directly (Kubernetes checkout and its
+    /// `repo.branch` command), so the name rules must hold here, not only in the
+    /// CLI. A refused name leaves nothing under refs/heads.
+    #[tokio::test]
+    async fn create_branch_refuses_the_names_gfs_branch_refuses() {
+        let temp = setup_repo();
+        let repo = temp.path();
+        let repository = GfsRepository::new();
+        let heads = repo.join(GFS_DIR).join(REFS_DIR).join(HEADS_DIR);
+        let before: Vec<_> = fs::read_dir(&heads)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name())
+            .collect();
+        let tip = "a".repeat(64);
+
+        for name in [
+            "detached",
+            "Detached",
+            "detached/x",
+            "x.lock",
+            "-x",
+            ".hidden",
+            "a b",
+            "a//b",
+        ] {
+            let result = repository.create_branch(repo, name, &tip).await;
+            assert!(
+                matches!(result, Err(RepositoryError::InvalidBranchName(_))),
+                "{name:?} should be refused, got {result:?}"
+            );
+        }
+        let after: Vec<_> = fs::read_dir(&heads)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name())
+            .collect();
+        assert_eq!(before, after, "a refused name must not leave a ref behind");
+
+        for name in ["team/feat", "v1.2", "feature"] {
+            repository
+                .create_branch(repo, name, &tip)
+                .await
+                .unwrap_or_else(|e| panic!("{name:?} should be accepted: {e}"));
+        }
     }
 }
