@@ -100,10 +100,11 @@ trait RestoreSteps {
     /// deleted. Must change nothing.
     async fn wait_snapshot_ready(&self, vs_name: &str) -> Result<(), String>;
 
-    /// Deletes the StatefulSet and Service and ISSUES the delete of the data
-    /// PVC and of `legacy_pvcs`. Destructive: the live volume is gone once the
-    /// delete it issues completes, and the StorageClass reclaims on Delete.
-    async fn teardown_instance_keep_snapshots(
+    /// Deletes the StatefulSet, keeps the Service and its NodePort, and ISSUES
+    /// the delete of the data PVC and of `legacy_pvcs`. Destructive: the live
+    /// volume is gone once the delete it issues completes, and the
+    /// StorageClass reclaims on Delete.
+    async fn teardown_instance_for_restore(
         &self,
         id: &InstanceId,
         legacy_pvcs: &[String],
@@ -127,13 +128,13 @@ impl RestoreSteps for ClusterSteps<'_> {
             .map_err(|e| e.to_string())
     }
 
-    async fn teardown_instance_keep_snapshots(
+    async fn teardown_instance_for_restore(
         &self,
         id: &InstanceId,
         legacy_pvcs: &[String],
     ) -> Result<(), String> {
         self.compute
-            .teardown_instance_keep_snapshots(id, legacy_pvcs)
+            .teardown_instance_for_restore(id, legacy_pvcs)
             .await
             .map_err(|e| e.to_string())
     }
@@ -170,7 +171,7 @@ async fn verify_snapshot_then_destroy_instance<S: RestoreSteps>(
     // below and then clone it back FROM `vs_name`. Using the destroy teardown
     // (`remove_instance_with_pvcs`) here would reclaim that snapshot (SEV1 data loss).
     steps
-        .teardown_instance_keep_snapshots(instance_id, legacy_pvcs)
+        .teardown_instance_for_restore(instance_id, legacy_pvcs)
         .await
         .map_err(K8sCheckoutReprovisionError::Compute)?;
 
@@ -456,7 +457,7 @@ async fn reprovision_on_pvc<R: DatabaseProviderRegistry>(
     let def = with_exposure(checkout_definition(container, &cfg, &creds), is_published);
 
     let instance_id = InstanceId(stable_instance.clone());
-    // SS/svc already torn down in restore_database_volume_from_snapshot; keep cloned PVC.
+    // SS already torn down in restore_database_volume_from_snapshot; keep cloned PVC and svc.
 
     if let Some(password) = management_password {
         compute
@@ -896,12 +897,12 @@ mod tests {
             }
         }
 
-        async fn teardown_instance_keep_snapshots(
+        async fn teardown_instance_for_restore(
             &self,
             id: &InstanceId,
             _legacy_pvcs: &[String],
         ) -> Result<(), String> {
-            self.record(format!("teardown_instance_keep_snapshots({})", id.0));
+            self.record(format!("teardown_instance_for_restore({})", id.0));
             Ok(())
         }
 
@@ -945,7 +946,7 @@ mod tests {
         let calls = steps.calls();
 
         let wait = position(&calls, "wait_snapshot_ready").expect("the snapshot was never checked");
-        let teardown = position(&calls, "teardown_instance_keep_snapshots")
+        let teardown = position(&calls, "teardown_instance_for_restore")
             .expect("the instance was never torn down");
         let first_delete = position(&calls, "delete_pvc").expect("no PVC was deleted");
         assert!(
@@ -960,7 +961,7 @@ mod tests {
             calls,
             [
                 format!("wait_snapshot_ready({VS})"),
-                "teardown_instance_keep_snapshots(gfs-pg-1)".to_string(),
+                "teardown_instance_for_restore(gfs-pg-1)".to_string(),
                 "delete_pvc(gfs-pg-1-data)".to_string(),
                 "delete_pvc(gfs-pg-legacy)".to_string(),
             ]
@@ -980,7 +981,7 @@ mod tests {
         let calls = steps.calls();
 
         assert!(
-            position(&calls, "teardown_instance_keep_snapshots").is_none(),
+            position(&calls, "teardown_instance_for_restore").is_none(),
             "the instance was torn down although the snapshot was unusable; calls were {calls:?}"
         );
         assert!(
