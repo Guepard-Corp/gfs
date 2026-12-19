@@ -237,6 +237,8 @@ pub enum ComputeAction {
         /// Value to set
         value: String,
     },
+    /// Bring back a database whose container was lost, on its existing data
+    Reprovision,
 }
 
 // ---------------------------------------------------------------------------
