@@ -61,6 +61,21 @@ pub fn openebs_volume_of_snapshot(driver: Option<&str>, handle: Option<&str>) ->
     Some(volume.to_string())
 }
 
+fn may_need_a_node(driver: Option<&str>) -> bool {
+    driver.is_none_or(|d| d == OPENEBS_ZFS_DRIVER)
+}
+
+/// The node an OpenEBS ZFS record (`ZFSVolume` or `ZFSSnapshot`) lives on.
+fn owner_node(record: &DynamicObject) -> Option<String> {
+    record
+        .data
+        .get("spec")?
+        .get("ownerNodeID")?
+        .as_str()
+        .filter(|n| !n.is_empty())
+        .map(str::to_string)
+}
+
 /// What is known about one volume when deciding whether to finish its delete.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VolumeState {
@@ -132,6 +147,73 @@ fn not_found(e: &kube::Error) -> bool {
 }
 
 impl KubernetesStorage {
+    async fn snapshot_content(&self, volume_snapshot: &str) -> Option<DynamicObject> {
+        let vs = self
+            .api_volume_snapshots()
+            .get(volume_snapshot)
+            .await
+            .ok()?;
+        let content_name = vs
+            .data
+            .get("status")?
+            .get("boundVolumeSnapshotContentName")?
+            .as_str()?
+            .to_string();
+        self.api_volume_snapshot_contents()
+            .get(&content_name)
+            .await
+            .ok()
+    }
+
+    pub async fn restore_node(
+        &self,
+        pvc_name: &str,
+        volume_snapshot: &str,
+    ) -> std::result::Result<Option<String>, StorageError> {
+        let content = self.snapshot_content(volume_snapshot).await;
+        let driver = content
+            .as_ref()
+            .and_then(|c| c.data.get("spec")?.get("driver")?.as_str());
+        if !may_need_a_node(driver) {
+            return Ok(None);
+        }
+        let node = match self.volume_node(pvc_name).await {
+            Some(node) => Some(node),
+            None => self.snapshot_node(volume_snapshot).await,
+        };
+        if node.is_none() && driver == Some(OPENEBS_ZFS_DRIVER) {
+            return Err(StorageError::Internal(format!(
+                "cannot tell which node holds volume '{pvc_name}' or snapshot \
+                 '{volume_snapshot}' (no volume.kubernetes.io/selected-node annotation, no \
+                 PersistentVolume pinned to one node, and no driver record naming \
+                 the snapshot's node), so the snapshot cannot be restored there; \
+                 nothing was changed"
+            )));
+        }
+        Ok(node)
+    }
+
+    /// The node holding the volume a VolumeSnapshot was taken from, read from
+    /// the driver's own record, so it is known even once that volume's PVC and
+    /// PV are gone: OpenEBS keeps the `ZFSVolume` while a snapshot of it
+    /// remains. `None` for another driver or when any hop cannot be read.
+    pub async fn snapshot_node(&self, volume_snapshot: &str) -> Option<String> {
+        let content = self.snapshot_content(volume_snapshot).await?;
+        let volume = openebs_volume_of_snapshot(
+            content.data.get("spec")?.get("driver")?.as_str(),
+            content.data.get("status")?.get("snapshotHandle")?.as_str(),
+        )?;
+        let zv_all: Api<DynamicObject> = Api::all_with(self.client.clone(), &zfs_volume_resource());
+        let record = zv_all
+            .list(&ListParams::default().fields(&format!("metadata.name={volume}")))
+            .await
+            .ok()?
+            .items
+            .into_iter()
+            .next()?;
+        owner_node(&record)
+    }
+
     /// Every OpenEBS ZFS volume that holds, or held, data for `pvc_name`: the
     /// volume bound to the PVC now, plus the volume behind every snapshot of
     /// it. A checkout recreates the PVC under the same name from a snapshot,
@@ -407,7 +489,9 @@ impl KubernetesStorage {
             out.push(VolumeAssessment {
                 volume: volume.clone(),
                 verdict: verdict(&state),
-                used_bytes: crate::zfs_dataset_usage(volume).await.map(|(_, used)| used),
+                used_bytes: crate::zfs_dataset_usage(volume)
+                    .await
+                    .map(|usage| usage.used),
             });
         }
         Ok(out)
@@ -500,6 +584,24 @@ mod tests {
     }
 
     #[test]
+    fn a_record_names_its_node_only_when_it_has_one() {
+        let record = |spec: serde_json::Value| {
+            let mut z = DynamicObject::new("pvc-1", &zfs_volume_resource());
+            z.data = serde_json::json!({ "spec": spec });
+            z
+        };
+        assert_eq!(
+            owner_node(&record(serde_json::json!({ "ownerNodeID": "dp-1" }))),
+            Some("dp-1".to_string())
+        );
+        assert_eq!(
+            owner_node(&record(serde_json::json!({ "ownerNodeID": "" }))),
+            None
+        );
+        assert_eq!(owner_node(&record(serde_json::json!({}))), None);
+    }
+
+    #[test]
     fn only_openebs_zfs_snapshot_handles_name_a_volume() {
         assert_eq!(
             openebs_volume_of_snapshot(
@@ -550,5 +652,89 @@ mod tests {
         assert!(!is_marked(&zfs_volume(&[(MARKED_FOR_DELETION, "false")])));
         assert!(!is_marked(&zfs_volume(&[("openebs.io/other", "true")])));
         assert!(!is_marked(&zfs_volume(&[])));
+    }
+
+    async fn restore_node_with(
+        driver: Option<&'static str>,
+        selected_node: Option<&'static str>,
+        record_node: Option<&'static str>,
+    ) -> std::result::Result<Option<String>, StorageError> {
+        use crate::snapshot_delete::stand_in_tests::storage_answering;
+        use serde_json::json;
+
+        let missing = || {
+            let body = json!({"kind": "Status", "apiVersion": "v1", "status": "Failure",
+                "reason": "NotFound", "message": "not found", "code": 404});
+            (404, body.to_string())
+        };
+        let (storage, _) = storage_answering(std::sync::Arc::new(move |_, path| {
+            let body = if path.ends_with("/volumesnapshots/snap") {
+                json!({"apiVersion": "snapshot.storage.k8s.io/v1", "kind": "VolumeSnapshot",
+                    "metadata": {"name": "snap", "namespace": "gfs"},
+                    "status": {"boundVolumeSnapshotContentName": "content"}})
+            } else if path.ends_with("/volumesnapshotcontents/content") {
+                let Some(driver) = driver else {
+                    return missing();
+                };
+                json!({"apiVersion": "snapshot.storage.k8s.io/v1",
+                    "kind": "VolumeSnapshotContent", "metadata": {"name": "content"},
+                    "spec": {"driver": driver}, "status": {"snapshotHandle": "pvc-1@snap-1"}})
+            } else if path.ends_with("/persistentvolumeclaims/db-data") {
+                let Some(node) = selected_node else {
+                    return missing();
+                };
+                json!({"apiVersion": "v1", "kind": "PersistentVolumeClaim",
+                    "metadata": {"name": "db-data", "namespace": "gfs",
+                        "annotations": {"volume.kubernetes.io/selected-node": node}}})
+            } else if path.ends_with("/zfsvolumes") {
+                let records: Vec<_> = record_node
+                    .iter()
+                    .map(|node| {
+                        json!({"apiVersion": "zfs.openebs.io/v1", "kind": "ZFSVolume",
+                            "metadata": {"name": "pvc-1", "namespace": "openebs"},
+                            "spec": {"ownerNodeID": node}})
+                    })
+                    .collect();
+                json!({"apiVersion": "zfs.openebs.io/v1", "kind": "ZFSVolumeList",
+                    "metadata": {}, "items": records})
+            } else {
+                return missing();
+            };
+            (200, body.to_string())
+        }))
+        .await;
+        storage.restore_node("db-data", "snap").await
+    }
+
+    #[tokio::test]
+    async fn a_zfs_snapshot_is_restored_on_the_node_that_holds_it() {
+        let zfs = Some(OPENEBS_ZFS_DRIVER);
+        let from_claim = restore_node_with(zfs, Some("dp-1"), Some("dp-2")).await;
+        assert_eq!(from_claim.unwrap().as_deref(), Some("dp-1"));
+        let from_record = restore_node_with(zfs, None, Some("dp-2")).await;
+        assert_eq!(from_record.unwrap().as_deref(), Some("dp-2"));
+    }
+
+    #[tokio::test]
+    async fn a_zfs_snapshot_with_no_known_node_is_refused() {
+        let err = restore_node_with(Some(OPENEBS_ZFS_DRIVER), None, None)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("nothing was changed"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn network_storage_is_restored_without_a_node() {
+        let ebs = Some("ebs.csi.aws.com");
+        assert_eq!(restore_node_with(ebs, None, None).await.unwrap(), None);
+        let replaced_node = restore_node_with(ebs, Some("gone-node"), None).await;
+        assert_eq!(replaced_node.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_driver_uses_the_node_when_known_and_never_refuses() {
+        let known = restore_node_with(None, Some("dp-1"), None).await;
+        assert_eq!(known.unwrap().as_deref(), Some("dp-1"));
+        assert_eq!(restore_node_with(None, None, None).await.unwrap(), None);
     }
 }

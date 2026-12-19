@@ -370,6 +370,11 @@ enum TopLevel {
         #[arg(long)]
         database_name: Option<String>,
 
+        /// Size of the database's data volume on the Kubernetes runtime (e.g.
+        /// 20Gi). Default: GFS_K8S_PVC_SIZE_GI. It can be raised later with
+        /// `gfs storage set-quota`.
+        #[arg(long, value_parser = parse_quota_size)]
+        size: Option<u64>,
         /// Engine setting in effect from first boot, as NAME=VALUE (repeatable),
         /// e.g. --param max_connections=200. Recorded in [compute.params], so
         /// every later rebuild re-applies it.
@@ -801,6 +806,14 @@ enum StorageAction {
         #[arg(long = "volume")]
         volumes: Vec<String>,
     },
+    /// Set or raise a volume's disk limit (on Kubernetes the PVC size; it can only grow)
+    SetQuota {
+        #[arg(long)]
+        id: String,
+        /// New limit: 2Gi = 2 GiB, 2G = 2,000,000,000 bytes, or plain bytes
+        #[arg(long, value_parser = parse_quota_size)]
+        size: u64,
+    },
     /// Move the repository's active workspace onto its own ZFS dataset, so
     /// its commits become ZFS snapshots instead of full copies. Stop the
     /// database first; the old directory is kept as `data.pre-zfs`.
@@ -808,6 +821,14 @@ enum StorageAction {
         #[arg(long)]
         path: Option<PathBuf>,
     },
+}
+
+/// Validate `--size` at the CLI boundary: a whole, non-zero byte count.
+fn parse_quota_size(s: &str) -> std::result::Result<u64, String> {
+    match gfs_storage_kubernetes::parse_quantity_bytes(s)? {
+        0 => Err("a quota of 0 bytes would leave the database no room to write".into()),
+        n => Ok(n),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -919,6 +940,7 @@ where
                 database_user,
                 database_password,
                 database_name,
+                size,
                 params,
             } => {
                 let credentials =
@@ -937,6 +959,7 @@ where
                     None,
                     None,
                     Default::default(),
+                    size,
                     params.into_iter().collect(),
                 )
                 .await
@@ -1325,6 +1348,16 @@ async fn run_storage(action: StorageAction, json_output: bool) -> Result<()> {
         return commands::cmd_storage_zfs_workspace::run(path).await;
     }
 
+    // In a Kubernetes repository a volume is a PVC, whatever OS gfs runs on.
+    if gfs_domain::model::config::GfsConfig::load(&cli_utils::get_repo_dir())
+        .ok()
+        .and_then(|c| c.runtime)
+        .is_some_and(|r| r.runtime_provider.trim().eq_ignore_ascii_case("kubernetes"))
+    {
+        let storage = gfs_storage_kubernetes::KubernetesStorage::new(None).await?;
+        return dispatch_storage(&storage, action, json_output).await;
+    }
+
     #[cfg(target_os = "macos")]
     {
         use gfs_storage_apfs::ApfsStorage;
@@ -1362,7 +1395,8 @@ fn storage_action_path(action: &StorageAction) -> &std::path::Path {
         | StorageAction::Unmount { id }
         | StorageAction::Snapshot { id, .. }
         | StorageAction::Status { id }
-        | StorageAction::Quota { id } => std::path::Path::new(id),
+        | StorageAction::Quota { id }
+        | StorageAction::SetQuota { id, .. } => std::path::Path::new(id),
         StorageAction::Clone { source, .. } => std::path::Path::new(source),
         StorageAction::Reclaim { .. } | StorageAction::ZfsWorkspace { .. } => {
             std::path::Path::new(".")
@@ -1456,24 +1490,14 @@ async fn dispatch_storage(
                 .quota(&VolumeId(id))
                 .await
                 .map_err(anyhow::Error::from)?;
-            if json_output {
-                println_safe!(
-                    "{}",
-                    serde_json::to_string_pretty(&json!({
-                        "quota": {
-                            "volume_id": quota.volume_id.to_string(),
-                            "limit_bytes": quota.limit_bytes,
-                            "used_bytes": quota.used_bytes,
-                            "free_bytes": quota.free_bytes,
-                        }
-                    }))?
-                )?;
-            } else {
-                println_safe!("volume      : {}", quota.volume_id)?;
-                println_safe!("limit_bytes : {}", quota.limit_bytes)?;
-                println_safe!("used_bytes  : {}", quota.used_bytes)?;
-                println_safe!("free_bytes  : {}", quota.free_bytes)?;
-            }
+            print_quota(&quota, json_output)?;
+        }
+        StorageAction::SetQuota { id, size } => {
+            let quota = storage
+                .set_quota(&VolumeId(id), size)
+                .await
+                .map_err(anyhow::Error::from)?;
+            print_quota(&quota, json_output)?;
         }
         StorageAction::Reclaim { .. } | StorageAction::ZfsWorkspace { .. } => {
             anyhow::bail!("this `storage` action is handled before the storage adapter is chosen")
@@ -1488,6 +1512,28 @@ async fn run_compute(
     json_output: bool,
 ) -> Result<()> {
     commands::cmd_compute::run(path, action, json_output).await
+}
+
+fn print_quota(quota: &gfs_domain::ports::storage::Quota, json_output: bool) -> Result<()> {
+    if json_output {
+        println_safe!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "quota": {
+                    "volume_id": quota.volume_id.to_string(),
+                    "limit_bytes": quota.limit_bytes,
+                    "used_bytes": quota.used_bytes,
+                    "free_bytes": quota.free_bytes,
+                }
+            }))?
+        )?;
+    } else {
+        println_safe!("volume      : {}", quota.volume_id)?;
+        println_safe!("limit_bytes : {}", quota.limit_bytes)?;
+        println_safe!("used_bytes  : {}", quota.used_bytes)?;
+        println_safe!("free_bytes  : {}", quota.free_bytes)?;
+    }
+    Ok(())
 }
 
 fn print_volume_status(
@@ -1526,6 +1572,14 @@ fn print_volume_status(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn quota_size_is_validated_at_the_cli() {
+        assert_eq!(super::parse_quota_size("2Gi"), Ok(2 << 30));
+        assert!(super::parse_quota_size("0").is_err());
+        assert!(super::parse_quota_size("0Gi").is_err());
+        assert!(super::parse_quota_size("2 GiB").is_err());
+    }
     use super::*;
 
     #[test]
