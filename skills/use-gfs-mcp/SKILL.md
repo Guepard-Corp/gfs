@@ -231,9 +231,13 @@ Returns: Query results or connection information if no query provided. For
 SQLite the connection information is a `sqlite:` URL to the file in the active
 workspace, with no host or port.
 
-This tool runs the database's own client on the host — `psql`, `mysql`,
-`sqlite3` — so that binary must be installed. Nothing else in this list needs
-it: GFS reads SQLite through a linked engine.
+The query runs inside the database's own container or pod, with the client its
+image ships: nothing has to be installed on the host, and client commands in the
+query (`\!`, `system`, mongosh JavaScript) cannot reach it. SQLite has no
+container: its query runs through the host's `sqlite3` (3.37 or later) in safe
+mode, which refuses `ATTACH`, `VACUUM`, `readfile` and every dot-command except
+`.databases`, `.dump`, `.headers`, `.indexes`, `.mode`, `.nullvalue`,
+`.schema`, `.separator`, `.tables` and `.width`.
 
 ### 9. Schema Operations
 

@@ -531,6 +531,17 @@ pub trait DatabaseProvider: Send + Sync {
         query: Option<&str>,
     ) -> std::result::Result<std::process::Command, ProviderError>;
 
+    fn confined_query_client_command(
+        &self,
+        params: &ConnectionParams,
+        query: &str,
+    ) -> std::result::Result<std::process::Command, ProviderError> {
+        let _ = (params, query);
+        Err(ProviderError::UnsupportedFormat(
+            "a query through a client on this host".into(),
+        ))
+    }
+
     // -----------------------------------------------------------------------
     // User / role management (`gfs user`)
     // -----------------------------------------------------------------------

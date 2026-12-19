@@ -35,6 +35,7 @@ pub enum ExecuteQueryError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExecuteQueryOutput {
     pub stdout: String,
+    pub stderr: String,
 }
 
 pub struct ExecuteQueryUseCase<R: DatabaseProviderRegistry> {
@@ -176,6 +177,7 @@ fn map_exec_output(output: ExecOutput) -> Result<ExecuteQueryOutput, ExecuteQuer
     }
     Ok(ExecuteQueryOutput {
         stdout: output.stdout,
+        stderr: output.stderr,
     })
 }
 
@@ -504,6 +506,7 @@ mod tests {
 
         let compute = Arc::new(QueryMockCompute {
             stdout: " ?column? \n----------\n        1\n(1 row)\n".into(),
+            stderr: "NOTICE: hello".into(),
             exit_code: 0,
             ..Default::default()
         });
@@ -511,6 +514,7 @@ mod tests {
         let uc = ExecuteQueryUseCase::new(compute.clone(), registry);
         let out = uc.run(&repo_path, "SELECT 1", None).await.unwrap();
         assert!(out.stdout.contains("(1 row)"));
+        assert_eq!(out.stderr, "NOTICE: hello");
 
         let cmd = compute.last_command.lock().unwrap().clone().unwrap();
         assert_eq!(cmd, "mock-exec-query");

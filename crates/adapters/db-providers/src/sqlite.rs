@@ -495,6 +495,19 @@ fn is_sqlite_database(path: &Path) -> bool {
     f.read_exact(&mut header).is_ok() && &header == b"SQLite format 3\0"
 }
 
+const CONFINED_DOT_COMMANDS: &[&str] = &[
+    ".databases",
+    ".dump",
+    ".headers",
+    ".indexes",
+    ".mode",
+    ".nullvalue",
+    ".schema",
+    ".separator",
+    ".tables",
+    ".width",
+];
+
 /// SQLite database provider. Implements [`DatabaseProvider`] without requiring
 /// a compute instance.
 #[derive(Debug, Clone)]
@@ -677,6 +690,29 @@ impl DatabaseProvider for SqliteProvider {
             cmd.arg("-bail");
         }
         cmd.arg(Self::db_path(params)?);
+        Ok(cmd)
+    }
+
+    fn confined_query_client_command(
+        &self,
+        params: &ConnectionParams,
+        query: &str,
+    ) -> std::result::Result<std::process::Command, ProviderError> {
+        // `-safe` alone is not enough: `.trace FILE` still writes the file.
+        if let Some(command) = query
+            .lines()
+            .filter(|line| line.starts_with('.'))
+            .filter_map(|line| line.split_whitespace().next())
+            .find(|command| !CONFINED_DOT_COMMANDS.contains(command))
+        {
+            return Err(ProviderError::InvalidParams(format!(
+                "the sqlite3 command '{command}' is not available here; a line may start with \
+                 SQL or one of {}",
+                CONFINED_DOT_COMMANDS.join(", ")
+            )));
+        }
+        let mut cmd = std::process::Command::new("sqlite3");
+        cmd.args(["-safe", "-bail"]).arg(Self::db_path(params)?);
         Ok(cmd)
     }
 
@@ -1385,6 +1421,32 @@ mod tests {
         let with_query = p.query_client_command(&params, Some("SELECT 1;")).unwrap();
         let args: Vec<_> = with_query.get_args().collect();
         assert_eq!(args, ["-bail", "/srv/db.sqlite"]);
+    }
+
+    #[test]
+    fn a_confined_query_cannot_run_commands_or_touch_other_files_on_the_host() {
+        let p = SqliteProvider::new();
+        let params = params_with_path("/srv/db.sqlite");
+
+        let cmd = p
+            .confined_query_client_command(&params, "SELECT 1;\n.tables\n.mode csv\n")
+            .unwrap();
+        let args: Vec<_> = cmd.get_args().collect();
+        assert_eq!(args, ["-safe", "-bail", "/srv/db.sqlite"]);
+
+        for escape in [
+            ".shell id",
+            ".system id",
+            ".trace /tmp/x",
+            ".tr /tmp/x",
+            "SELECT 1;\n.output /tmp/x\nSELECT 2;",
+        ] {
+            let refused = p.confined_query_client_command(&params, escape);
+            assert!(
+                matches!(refused, Err(ProviderError::InvalidParams(_))),
+                "{escape}"
+            );
+        }
     }
 
     /// The guard excludes other writers, and LEAVES THE LOG ALONE.

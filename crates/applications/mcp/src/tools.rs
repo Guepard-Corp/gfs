@@ -14,8 +14,8 @@ use gfs_domain::ports::compute::{
     Compute, InstanceId, InstanceState, InstanceStatus, LogsOptions, NoopCompute, RuntimeDescriptor,
 };
 use gfs_domain::ports::database_provider::{
-    ConnectionParams, ContainerProvider, DatabaseProviderRegistry,
-    InMemoryDatabaseProviderRegistry, embedded_provider_name, run_with_stdin,
+    ConnectionParams, DatabaseProviderRegistry, InMemoryDatabaseProviderRegistry,
+    embedded_provider_name, run_with_stdin,
 };
 use gfs_domain::ports::repository::{LogOptions, Repository};
 use gfs_domain::repo_utils::repo_layout;
@@ -1733,14 +1733,8 @@ async fn do_query(args: &serde_json::Value) -> Result<CallToolResult, McpError> 
         .require_container()
         .map_err(|e| to_error_data(e.to_string()))?;
 
-    if let Some(sql) = query.as_deref()
-        && query_runs_in_instance(
-            &runtime.runtime_provider,
-            container,
-            sql,
-            database.as_deref(),
-        )
-    {
+    // A client on this host would run psql's \! or a mongosh script here, as this server's user.
+    if let Some(sql) = query.as_deref() {
         return match ExecuteQueryUseCase::new(compute, registry.clone())
             .run(&repo_path, sql, database.as_deref())
             .await
@@ -1748,12 +1742,16 @@ async fn do_query(args: &serde_json::Value) -> Result<CallToolResult, McpError> 
             Ok(out) => json_ok(json!({
                 "success": true,
                 "stdout": out.stdout,
+                "stderr": out.stderr,
                 "exit_code": 0,
             })),
             Err(ExecuteQueryError::QueryFailed { exit_code, message }) => json_err(
                 &format!("Query failed with exit code {exit_code}: {message}"),
                 Some("QUERY_FAILED"),
             ),
+            Err(e @ ExecuteQueryError::Compute(_)) => Err(to_error_data(format!(
+                "failed to execute query (is the database running?): {e}"
+            ))),
             Err(e) => Err(to_error_data(e.to_string())),
         };
     }
@@ -1803,27 +1801,9 @@ async fn do_query(args: &serde_json::Value) -> Result<CallToolResult, McpError> 
     )
 }
 
-/// Whether `query` runs inside the database instance instead of through a host
-/// client on its published port.
-///
-/// On Kubernetes, the Postgres pod's sealed pg_hba admits loopback and the pod
-/// network only, so a host client reaching it through the NodePort is refused.
-/// Inside the pod the client connects over loopback, as `gfs query` does there.
-/// A provider that cannot build the in-instance command keeps the host client.
-fn query_runs_in_instance(
-    runtime_provider: &str,
-    container: &dyn ContainerProvider,
-    sql: &str,
-    database: Option<&str>,
-) -> bool {
-    gfs_domain::model::config::is_kubernetes_provider(runtime_provider)
-        && container
-            .query_in_instance_stdin_command(sql, database)
-            .is_ok()
-}
-
-/// Run `query` with the provider's own client and capture the result, or
-/// describe the connection when there is no query.
+/// Run `query` on an embedded database with its own client, confined to that
+/// database, and capture the result, or describe the connection when there is
+/// no query.
 ///
 /// `endpoint` is the host and port for a provider that has one. An embedded
 /// provider does not: its `ConnectionParams` carry a data directory rather than
@@ -1856,7 +1836,7 @@ fn run_query_client(
 
     // Build the query command
     let mut cmd = provider
-        .query_client_command(params, Some(query))
+        .confined_query_client_command(params, query)
         .map_err(|e| to_error_data(format!("failed to build query command: {e}")))?;
 
     // Execute the command with the SQL on its stdin and capture its output:
@@ -2095,28 +2075,35 @@ mod tests {
     }
 
     #[test]
-    fn a_kubernetes_postgres_query_runs_inside_the_pod() {
+    fn no_server_provider_runs_a_query_through_a_client_on_this_host() {
         let registry = InMemoryDatabaseProviderRegistry::new();
         containers::register_all(&registry).expect("register providers");
-        let postgres = registry.get("postgres").expect("postgres provider");
-        let container = postgres.require_container().expect("postgres container");
-
-        assert!(query_runs_in_instance(
-            "kubernetes",
-            container,
-            "SELECT 1",
-            None
-        ));
-        assert!(query_runs_in_instance(
-            "k3s",
-            container,
-            "SELECT 1",
-            Some("app")
-        ));
-        assert!(
-            !query_runs_in_instance("docker", container, "SELECT 1", None),
-            "Docker keeps the host client on the published port"
-        );
+        let params = ConnectionParams {
+            host: "127.0.0.1".into(),
+            port: 1,
+            env: vec![],
+        };
+        for name in registry.list() {
+            let provider = registry.get(&name).expect("provider");
+            let query = "GET /_cat/indices";
+            let Some(container) = provider.container() else {
+                continue;
+            };
+            assert!(
+                run_query_client(
+                    &*provider,
+                    &name,
+                    &params,
+                    Some(("127.0.0.1", 1)),
+                    Some(query)
+                )
+                .is_err(),
+                "{name} reached a host client"
+            );
+            container
+                .query_in_instance_stdin_command(query, None)
+                .unwrap_or_else(|e| panic!("{name} cannot run a query in its instance: {e}"));
+        }
     }
 
     #[test]
