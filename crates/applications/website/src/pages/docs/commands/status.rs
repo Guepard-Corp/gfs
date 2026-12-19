@@ -16,7 +16,7 @@ pub fn CommandStatus() -> impl IntoView {
             <ul>
                 <li>"Current branch"</li>
                 <li>"Database connection information"</li>
-                <li>"Docker container status"</li>
+                <li>"Database container status"</li>
                 <li>"Storage backend information"</li>
                 <li>"Compute resource status"</li>
                 <li>"On a lazy clone: a "<strong>"Source"</strong>" section — tracked tables, how many are behind the source, how many diverged (changed both locally and upstream), and when that verdict was last checked"</li>

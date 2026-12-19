@@ -335,12 +335,10 @@ print_message() {
 
 check_version() {
     if command -v gfs >/dev/null 2>&1; then
-        gfs_path=$(which gfs)
-
         ## Check the installed version
         installed_version=$(gfs --version 2>/dev/null | head -1 || echo "")
         # Extract just the version number if output is "gfs X.Y.Z" format
-        installed_version=$(echo "$installed_version" | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1 || echo "$installed_version")
+        installed_version=$(echo "$installed_version" | grep -oE '[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?' | head -1 || echo "$installed_version")
 
         if [[ "$installed_version" == "$specific_version" ]]; then
             print_message info "${MUTED}Version ${NC}$specific_version${MUTED} already installed"

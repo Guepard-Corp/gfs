@@ -4,24 +4,29 @@ use leptos_router::*;
 mod ai_agents;
 mod coming_soon;
 mod commands;
+mod configuration;
 mod getting_started;
 mod installation;
 mod mcp;
 mod quick_start;
 mod telemetry;
+mod troubleshooting;
 
 use ai_agents::{AiAgentsSkills, AiAgentsSubagents};
 use coming_soon::ComingSoon;
 use commands::{
-    CommandCheckout, CommandClone, CommandCommit, CommandCompute, CommandConfig, CommandExport,
-    CommandFetch, CommandImport, CommandInit, CommandLog, CommandProviders, CommandPull,
-    CommandQuery, CommandSchema, CommandStatus,
+    CommandBranch, CommandCheckout, CommandClone, CommandCommit, CommandCompute, CommandConfig,
+    CommandDestroy, CommandExport, CommandFetch, CommandFsck, CommandImport, CommandInit,
+    CommandLog, CommandProviders, CommandPull, CommandQuery, CommandSchema, CommandStatus,
+    CommandUser,
 };
+use configuration::Configuration;
 use getting_started::GettingStarted;
 use installation::Installation;
 use mcp::{McpClaudeCode, McpClaudeDesktop, McpCursor, McpHttpMode, McpOverview};
 use quick_start::QuickStart;
 use telemetry::Telemetry;
+use troubleshooting::Troubleshooting;
 
 #[component]
 pub fn Docs() -> impl IntoView {
@@ -59,6 +64,7 @@ pub fn Docs() -> impl IntoView {
                                     <li><A href="/docs/commands/commit" class="nav-item">"gfs commit"</A></li>
                                     <li><A href="/docs/commands/log" class="nav-item">"gfs log"</A></li>
                                     <li><A href="/docs/commands/checkout" class="nav-item">"gfs checkout"</A></li>
+                                    <li><A href="/docs/commands/branch" class="nav-item">"gfs branch"</A></li>
                                     <li><A href="/docs/commands/providers" class="nav-item">"gfs providers"</A></li>
                                     <li><A href="/docs/commands/query" class="nav-item">"gfs query"</A></li>
                                     <li><A href="/docs/commands/schema" class="nav-item">"gfs schema"</A></li>
@@ -66,6 +72,9 @@ pub fn Docs() -> impl IntoView {
                                     <li><A href="/docs/commands/import" class="nav-item">"gfs import"</A></li>
                                     <li><A href="/docs/commands/config" class="nav-item">"gfs config"</A></li>
                                     <li><A href="/docs/commands/compute" class="nav-item">"gfs compute"</A></li>
+                                    <li><A href="/docs/commands/user" class="nav-item">"gfs user"</A></li>
+                                    <li><A href="/docs/commands/fsck" class="nav-item">"gfs fsck"</A></li>
+                                    <li><A href="/docs/commands/destroy" class="nav-item">"gfs destroy"</A></li>
                                 </ul>
                             </div>
                             <div class="nav-section">
@@ -90,7 +99,7 @@ pub fn Docs() -> impl IntoView {
                                 <ul>
                                     <li><A href="/docs/configuration" class="nav-item">"Configuration"</A></li>
                                     <li><A href="/docs/troubleshooting" class="nav-item">"Troubleshooting"</A></li>
-                                    <li><A href="/docs/development" class="nav-item">"Development"</A></li>
+                                    <li><a href="https://github.com/Guepard-Corp/gfs#development" target="_blank" class="nav-item">"Development"</a></li>
                                     <li><A href="/docs/telemetry" class="nav-item">"Telemetry"</A></li>
                                 </ul>
                             </div>
@@ -116,6 +125,12 @@ pub fn Docs() -> impl IntoView {
                             "commands/import" => view! { <CommandImport/> }.into_view(),
                             "commands/config" => view! { <CommandConfig/> }.into_view(),
                             "commands/compute" => view! { <CommandCompute/> }.into_view(),
+                            "commands/branch" => view! { <CommandBranch/> }.into_view(),
+                            "commands/user" => view! { <CommandUser/> }.into_view(),
+                            "commands/fsck" => view! { <CommandFsck/> }.into_view(),
+                            "commands/destroy" => view! { <CommandDestroy/> }.into_view(),
+                            "configuration" => view! { <Configuration/> }.into_view(),
+                            "troubleshooting" => view! { <Troubleshooting/> }.into_view(),
                             "ai-agents/skills" => view! { <AiAgentsSkills/> }.into_view(),
                             "ai-agents/subagents" => view! { <AiAgentsSubagents/> }.into_view(),
                             "mcp/overview" => view! { <McpOverview/> }.into_view(),

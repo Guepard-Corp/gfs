@@ -41,7 +41,7 @@ pub fn CommandCommit() -> impl IntoView {
             <h2>"How It Works"</h2>
             <ol>
                 <li>"GFS captures a complete snapshot of your database"</li>
-                <li>"The snapshot is stored efficiently using deduplication"</li>
+                <li>"On a filesystem with copy-on-write (btrfs, XFS with reflink, APFS, ZFS), the snapshot shares unchanged data with the database. On others, such as ext4, every commit is a full copy"</li>
                 <li>"A commit hash is generated"</li>
                 <li>"The commit is added to the current branch's history"</li>
             </ol>

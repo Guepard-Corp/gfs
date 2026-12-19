@@ -37,7 +37,7 @@ The site is deployed to https://gfs.guepard.run/ using Cloudflare Pages.
 2. Configure build settings:
    - Build command: `cd crates/applications/website && ./build.sh`
    - Build output directory: `crates/applications/website/dist`
-3. Cloudflare will automatically build and deploy on every push to main
+3. Once the repository is connected, Cloudflare builds and deploys on every push to main
 
 ### Manual Deployment:
 

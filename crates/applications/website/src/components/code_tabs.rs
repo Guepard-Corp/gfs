@@ -18,12 +18,6 @@ pub fn CodeTabs() -> impl IntoView {
                             "curl"
                         </button>
                         <button
-                            class=move || if active_tab.get() == "brew" { "tab active" } else { "tab" }
-                            on:click=move |_| set_active_tab.set("brew")
-                        >
-                            "Homebrew"
-                        </button>
-                        <button
                             class=move || if active_tab.get() == "cargo" { "tab active" } else { "tab" }
                             on:click=move |_| set_active_tab.set("cargo")
                         >
@@ -34,9 +28,6 @@ pub fn CodeTabs() -> impl IntoView {
                         {move || match active_tab.get() {
                             "curl" => view! {
                                 <CodeBlock code="curl -fsSL https://gfs.guepard.run/install | bash".to_string()/>
-                            }.into_view(),
-                            "brew" => view! {
-                                <CodeBlock code="brew install guepard-corp/tap/gfs".to_string()/>
                             }.into_view(),
                             "cargo" => view! {
                                 <CodeBlock code="# Build from source\ngit clone https://github.com/Guepard-Corp/gfs.git\ncd gfs\ncargo build --release".to_string()/>

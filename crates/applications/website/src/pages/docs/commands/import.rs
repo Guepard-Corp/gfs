@@ -25,6 +25,15 @@ pub fn CommandImport() -> impl IntoView {
                 <li><strong>"csv"</strong>" - CSV file (.csv extension)"</li>
             </ul>
 
+            <h2>"Other Databases"</h2>
+            <ul>
+                <li><strong>"MySQL"</strong>" and "<strong>"SQLite"</strong>" - "<code>"sql"</code></li>
+                <li><strong>"ClickHouse"</strong>" - "<code>"sql"</code>" and "<code>"csv"</code></li>
+                <li><strong>"MongoDB"</strong>" - "<code>"archive"</code>" (mongodump archive)"</li>
+                <li><strong>"Elasticsearch"</strong>" - "<code>"ndjson"</code></li>
+            </ul>
+            <p>"Import only dumps you trust: a PostgreSQL dump runs as superuser inside the database container."</p>
+
             <h2>"Format Inference"</h2>
             <p>"When "<code>"--format"</code>" is omitted, format is inferred from the file extension."</p>
 

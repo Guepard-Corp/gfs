@@ -10,6 +10,10 @@ pub fn Installation() -> impl IntoView {
             <h2>"Quick Install"</h2>
             <p>"The easiest way to install GFS is using our installation script:"</p>
             <CodeBlock code="curl -fsSL https://gfs.guepard.run/install | bash"/>
+            <p>"Releases have binaries for Linux on x86_64 and arm64. On macOS and Windows, build from source."</p>
+
+            <h3>"Install a Specific Version"</h3>
+            <CodeBlock code="curl -fsSL https://gfs.guepard.run/install | bash -s -- --version 0.8.1"/>
 
             <h2>"Build from Source"</h2>
             <p>"If you prefer to build from source:"</p>
@@ -23,7 +27,7 @@ cargo build --release"/>
             <CodeBlock code="gfs --version"/>
 
             <h2>"Docker Setup"</h2>
-            <p>"GFS requires Docker to be installed and running. Make sure Docker is available before using GFS:"</p>
+            <p>"GFS runs databases in containers, so Docker or Podman must be running. SQLite is the exception: it needs no container."</p>
             <ul>
                 <li>"macOS/Windows: Install "<a href="https://www.docker.com/products/docker-desktop/" target="_blank">"Docker Desktop"</a></li>
                 <li>"Linux: Install Docker Engine using your distribution's package manager"</li>
