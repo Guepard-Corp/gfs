@@ -368,6 +368,21 @@ pub fn stored_snapshot_path(repo_path: &Path, hash: &str) -> Result<PathBuf, Rep
         .join(rest))
 }
 
+pub fn restorable_snapshot_path(repo_path: &Path, hash: &str) -> Result<PathBuf, RepoError> {
+    let snapshot = stored_snapshot_path(repo_path, hash)?;
+    let snapshots = repo_path.join(GFS_DIR).join(SNAPSHOTS_DIR);
+    if let (Ok(root), Ok(target)) = (fs::canonicalize(&snapshots), fs::canonicalize(&snapshot))
+        && !target.starts_with(&root)
+    {
+        return Err(RepoError::InvalidLayout(format!(
+            "snapshot '{}' is a link to '{}', outside the repository; refusing to restore it",
+            snapshot.display(),
+            target.display()
+        )));
+    }
+    Ok(snapshot)
+}
+
 /// Returns the canonical path for the `.needs-repair` marker file associated
 /// with the workspace whose data directory is at `workspace_data_dir`.
 ///

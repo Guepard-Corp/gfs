@@ -123,6 +123,8 @@ impl<R: DatabaseProviderRegistry> CloneFromSnapshotUseCase<R> {
         }
         let commit = repo_layout::get_commit_from_hash(source, &commit_hash)
             .map_err(|_| CloneFromSnapshotError::SnapshotNotFound(revision.clone()))?;
+        let snapshot_dir = repo_layout::restorable_snapshot_path(source, &commit.snapshot_hash)
+            .map_err(|e| RepositoryError::Internal(e.to_string()))?;
         // Where the data comes from. On Kubernetes the snapshot is a volume
         // snapshot of the source instance, not a directory, and the new
         // instance's volume is created from it; elsewhere it is a directory under
@@ -133,14 +135,13 @@ impl<R: DatabaseProviderRegistry> CloneFromSnapshotUseCase<R> {
                 snapshot_hash: commit.snapshot_hash.clone(),
             }),
             None => {
-                let dir = repo_layout::snapshot_path(source, &commit.snapshot_hash);
-                if !dir.is_dir() {
+                if !snapshot_dir.is_dir() {
                     return Err(CloneFromSnapshotError::SnapshotDataMissing {
                         snapshot: short(&commit_hash),
-                        path: display(&dir),
+                        path: display(&snapshot_dir),
                     });
                 }
-                DataSeed::Workspace(dir)
+                DataSeed::Workspace(snapshot_dir)
             }
         };
 

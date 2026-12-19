@@ -254,6 +254,26 @@ fn every_refusal_leaves_no_target_behind() {
         "missing snapshot data: no target left behind"
     );
 
+    let outside = tmp.path().join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("key"), "secret").unwrap();
+    let full = full_hash(&src, &s1);
+    let object = src.join(".gfs/objects").join(&full[..2]).join(&full[2..]);
+    let original = std::fs::read(&object).unwrap();
+    for crafted in [format!("aa{}", outside.display()), "a".to_string()] {
+        let mut commit = commit.clone();
+        commit["snapshot_hash"] = Value::from(crafted.clone());
+        std::fs::write(&object, serde_json::to_vec(&commit).unwrap()).unwrap();
+        let target = tmp.path().join("target-crafted");
+        let (ok, _, err) = gfs(&["clone", s, target.to_str().unwrap(), "--snapshot", &s1]);
+        assert!(
+            !ok && err.contains("is not an object hash"),
+            "{crafted}: {err}"
+        );
+        assert!(!target.exists(), "{crafted}: no target left behind");
+    }
+    std::fs::write(&object, original).unwrap();
+
     // --snapshot and --branch together is a usage error.
     let target = tmp.path().join("target-both");
     let (ok, _, err) = gfs(&[

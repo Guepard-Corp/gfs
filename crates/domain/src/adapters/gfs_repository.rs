@@ -15,7 +15,7 @@ use async_trait::async_trait;
 use crate::model::commit::{Commit, CommitWithRefs, FileEntry, NewCommit, file_entry_diff_stats};
 use crate::model::config::{EnvironmentConfig, GfsConfig, RuntimeConfig, UserConfig};
 use crate::model::errors::RepoError;
-use crate::model::layout::{GFS_DIR, OBJECTS_DIR, SNAPSHOTS_DIR, WORKSPACES_DIR};
+use crate::model::layout::{GFS_DIR, OBJECTS_DIR, WORKSPACES_DIR};
 use crate::ports::repository::{LogOptions, RemoteOptions, Repository, RepositoryError, Result};
 use crate::repo_utils::{durable_write, repo_layout, workspace_tree};
 use crate::utils::hash::hash_commit;
@@ -795,34 +795,13 @@ fn clear_read_only(path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-fn refuse_a_snapshot_linked_elsewhere(snapshots: &Path, snapshot_dir: &Path) -> Result<()> {
-    let (Ok(root), Ok(target)) = (fs::canonicalize(snapshots), fs::canonicalize(snapshot_dir))
-    else {
-        return Ok(());
-    };
-    if target.starts_with(&root) {
-        Ok(())
-    } else {
-        Err(RepositoryError::Internal(format!(
-            "snapshot '{}' is a link to '{}', outside the repository; refusing to restore it",
-            snapshot_dir.display(),
-            target.display()
-        )))
-    }
-}
-
 fn restore_workspace(repo: &Path, commit_hash: &str, workspace_path: &Path) -> Result<()> {
     let commit = repo_layout::get_commit_from_hash(repo, commit_hash).map_err(map_err)?;
     let snapshot_hash = commit.snapshot_hash;
-    let snapshot_dir = match repo_layout::split_stored_hash("snapshot_hash", &snapshot_hash) {
-        Ok((prefix, rest)) => repo
-            .join(GFS_DIR)
-            .join(SNAPSHOTS_DIR)
-            .join(prefix)
-            .join(rest),
-        // Only an empty hash, a commit that records no snapshot, gets here:
-        // any other bad value was refused above, before the removal.
-        Err(_) => PathBuf::new(),
+    let snapshot_dir = if snapshot_hash.is_empty() {
+        PathBuf::new()
+    } else {
+        repo_layout::restorable_snapshot_path(repo, &snapshot_hash).map_err(map_err)?
     };
 
     tracing::info!(
@@ -1131,11 +1110,8 @@ impl Repository for GfsRepository {
             if !snapshot_hash.is_empty() {
                 // On every runtime: the Kubernetes one skips the directory check
                 // below, but the restore still splits this hash after the removal.
-                let (prefix, rest) = repo_layout::split_stored_hash("snapshot_hash", snapshot_hash)
-                    .map_err(map_err)?;
-                let snapshots = repo.join(GFS_DIR).join(SNAPSHOTS_DIR);
-                let snapshot_dir = snapshots.join(prefix).join(rest);
-                refuse_a_snapshot_linked_elsewhere(&snapshots, &snapshot_dir)?;
+                let snapshot_dir =
+                    repo_layout::restorable_snapshot_path(&repo, snapshot_hash).map_err(map_err)?;
                 if !restore_is_not_filesystem_based(&repo) && !snapshot_dir.is_dir() {
                     return Err(RepositoryError::Internal(format!(
                         "commit {} refers to snapshot {} but '{}' does not exist. Its data \
@@ -1330,6 +1306,7 @@ impl Repository for GfsRepository {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::layout::SNAPSHOTS_DIR;
 
     /// A workspace restored from a read-only snapshot is writable again, files
     /// and folders at any depth.
