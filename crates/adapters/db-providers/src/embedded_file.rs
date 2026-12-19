@@ -1,7 +1,7 @@
 //! Where an embedded engine's database file is inside a workspace.
 //!
 //! Shared by every provider whose database is a file the user's own process
-//! writes (SQLite, DuckDB). The checks here are the ones a snapshot depends on:
+//! writes (SQLite). The checks here are the ones a snapshot depends on:
 //! the file must be inside the directory the storage layer copies, must not be
 //! a symlink (`cp` would copy the link), and must be unambiguous. One copy, so
 //! a guard fixed for one engine cannot stay broken in another.

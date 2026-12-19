@@ -212,7 +212,7 @@ pub struct InitRequest {
     #[schemars(description = "repo root path")]
     pub path: Option<String>,
     #[schemars(
-        description = "database provider e.g. postgres, mysql, clickhouse, sqlite, duckdb, duckdb-server"
+        description = "database provider e.g. postgres, mysql, clickhouse, sqlite, duckdb-server"
     )]
     pub database_provider: Option<String>,
     #[schemars(
@@ -363,7 +363,7 @@ impl GfsMcpHandler {
     }
 
     #[tool(
-        description = "List supported database providers (e.g. postgres, mysql, clickhouse, sqlite, duckdb, duckdb-server) and their versions and features. Use when choosing or checking which databases this GFS server can run. Equivalent to gfs providers."
+        description = "List supported database providers (e.g. postgres, mysql, clickhouse, sqlite, duckdb-server) and their versions and features. Use when choosing or checking which databases this GFS server can run. Equivalent to gfs providers."
     )]
     async fn list_providers(
         &self,
@@ -482,7 +482,7 @@ impl GfsMcpHandler {
     }
 
     #[tool(
-        description = "Initialize a new GFS repository backed by a database. Optional: path. If database_provider is set (e.g. postgres, mysql, clickhouse, sqlite, duckdb, duckdb-server), database_version is required (e.g. 17 for postgres, 3 for sqlite, 1.5 or 2.0 for duckdb, 2.0 for duckdb-server, 24.8.14.39 for clickhouse). Creates repo metadata and, for a container-backed provider, can start the database container; sqlite and duckdb are files and start nothing. Equivalent to gfs init."
+        description = "Initialize a new GFS repository backed by a database. Optional: path. If database_provider is set (e.g. postgres, mysql, clickhouse, sqlite, duckdb-server), database_version is required (e.g. 17 for postgres, 3 for sqlite, 1.5 or 2.0 for duckdb, 2.0 for duckdb-server, 24.8.14.39 for clickhouse). Creates repo metadata and, for a container-backed provider, can start the database container; sqlite and duckdb are files and start nothing. Equivalent to gfs init."
     )]
     async fn init(
         &self,

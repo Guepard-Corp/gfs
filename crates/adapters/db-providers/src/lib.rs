@@ -5,12 +5,11 @@
 //! engines that run as a server — how to provision and drive an instance of it.
 //!
 //! Providers are deliberately independent of any compute runtime. The same
-//! catalogue serves the Docker and Kubernetes adapters, and the SQLite and DuckDB
-//! providers serve no runtime at all: each is an embedded engine linked into
-//! this binary, with no container to provision.
+//! catalogue serves the Docker and Kubernetes adapters, and the SQLite provider
+//! serves no runtime at all: it is an embedded engine linked into this binary,
+//! with no container to provision.
 
 pub mod clickhouse;
-pub mod duckdb;
 mod duckdb_schema;
 pub mod duckdb_server;
 pub mod elasticsearch;
@@ -48,7 +47,6 @@ pub fn register_all(registry: &impl DatabaseProviderRegistry) -> Result<()> {
     mongodb::register(registry)?;
     elasticsearch::register(registry)?;
     sqlite::register(registry)?;
-    duckdb::register(registry)?;
     duckdb_server::register(registry)?;
     Ok(())
 }

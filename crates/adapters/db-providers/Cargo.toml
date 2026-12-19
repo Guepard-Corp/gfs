@@ -8,7 +8,6 @@ repository.workspace   = true
 rust-version.workspace = true
 
 [dependencies]
-duckdb     = { workspace = true }
 postgres-protocol = "0.6"
 gfs-domain = { workspace = true }
 rusqlite   = { workspace = true }

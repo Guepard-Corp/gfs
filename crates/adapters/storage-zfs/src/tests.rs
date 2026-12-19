@@ -171,7 +171,7 @@ fn from_repo_resolves_recordsize_per_provider_and_override() {
     }
 
     let duck = tempfile::tempdir().unwrap();
-    write_repo(duck.path(), "duckdb", None);
+    write_repo(duck.path(), "duckdb-server", None);
     assert_eq!(ZfsStorage::from_repo(duck.path()).recordsize, "128K");
 
     let pg = tempfile::tempdir().unwrap();
@@ -179,7 +179,7 @@ fn from_repo_resolves_recordsize_per_provider_and_override() {
     assert_eq!(ZfsStorage::from_repo(pg.path()).recordsize, "16K");
 
     let over = tempfile::tempdir().unwrap();
-    write_repo(over.path(), "duckdb", Some("16K"));
+    write_repo(over.path(), "duckdb-server", Some("16K"));
     assert_eq!(ZfsStorage::from_repo(over.path()).recordsize, "16K");
 
     // No repo/config at all -> the hardcoded fallback default.
