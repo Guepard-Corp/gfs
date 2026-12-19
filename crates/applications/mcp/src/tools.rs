@@ -14,14 +14,15 @@ use gfs_domain::ports::compute::{
     Compute, InstanceId, InstanceState, InstanceStatus, LogsOptions, NoopCompute, RuntimeDescriptor,
 };
 use gfs_domain::ports::database_provider::{
-    ConnectionParams, DatabaseProviderRegistry, InMemoryDatabaseProviderRegistry,
-    embedded_provider_name, run_with_stdin,
+    ConnectionParams, ContainerProvider, DatabaseProviderRegistry,
+    InMemoryDatabaseProviderRegistry, embedded_provider_name, run_with_stdin,
 };
 use gfs_domain::ports::repository::{LogOptions, Repository};
 use gfs_domain::repo_utils::repo_layout;
 use gfs_domain::usecases::repository::{
     checkout_repo_usecase::CheckoutRepoUseCase,
     commit_repo_usecase::CommitRepoUseCase,
+    execute_query_usecase::{ExecuteQueryError, ExecuteQueryUseCase},
     export_repo_usecase::ExportRepoUseCase,
     extract_schema_usecase::ExtractSchemaUseCase,
     import_repo_usecase::ImportRepoUseCase,
@@ -48,18 +49,9 @@ fn to_error_data(msg: impl Into<std::borrow::Cow<'static, str>>) -> McpError {
     McpError::internal_error(msg, None)
 }
 
-/// Build the compute backend for the active runtime. Mirrors the CLI:
-/// honors `GFS_RUNTIME_PROVIDER` (`kubernetes`/`k8s`/`k3s` → Kubernetes, else
-/// Docker) instead of hardcoding Docker, so the MCP tools operate on the k8s
-/// runtime rather than silently talking to — or spinning up — a Docker container.
-async fn runtime_compute() -> Result<Arc<dyn Compute>, McpError> {
-    let k8s = std::env::var("GFS_RUNTIME_PROVIDER")
-        .map(|v| {
-            let v = v.to_ascii_lowercase();
-            gfs_domain::model::config::is_kubernetes_provider(&v)
-        })
-        .unwrap_or(false);
-    if k8s {
+/// Build the compute backend for Kubernetes or Docker.
+async fn compute_for_runtime(kubernetes: bool) -> Result<Arc<dyn Compute>, McpError> {
+    if kubernetes {
         Ok(Arc::new(
             KubernetesCompute::new(None)
                 .await
@@ -70,6 +62,30 @@ async fn runtime_compute() -> Result<Arc<dyn Compute>, McpError> {
             DockerCompute::new().map_err(|e| to_error_data(e.to_string()))?,
         ))
     }
+}
+
+/// Build the compute backend for a repository `init` is about to create. It
+/// has no configuration yet, so, as for `gfs init`, `GFS_RUNTIME_PROVIDER`
+/// chooses (`kubernetes`/`k8s`/`k3s` → Kubernetes, else Docker).
+async fn runtime_compute() -> Result<Arc<dyn Compute>, McpError> {
+    let kubernetes = std::env::var("GFS_RUNTIME_PROVIDER")
+        .is_ok_and(|v| gfs_domain::model::config::is_kubernetes_provider(&v));
+    compute_for_runtime(kubernetes).await
+}
+
+/// Whether the repository at `repo_path` records its instance on Kubernetes,
+/// or `None` when it records no instance at all.
+///
+/// The repository's own configuration decides, as in the CLI: a Kubernetes
+/// repository opened from a shell without `GFS_RUNTIME_PROVIDER` used to be
+/// looked up in Docker, and a Docker one from a shell with it set, in the
+/// cluster.
+fn recorded_runtime_is_kubernetes(repo_path: &Path) -> Option<bool> {
+    GfsConfig::load(repo_path)
+        .ok()
+        .and_then(|config| config.runtime)
+        .filter(|runtime| !runtime.container_name.trim().is_empty())
+        .map(|runtime| gfs_domain::model::config::is_kubernetes_provider(&runtime.runtime_provider))
 }
 
 /// Build the compute backend for the repository at `repo_path`, or a stub if it
@@ -86,15 +102,9 @@ async fn runtime_compute() -> Result<Arc<dyn Compute>, McpError> {
 /// The stub is not a silent fallback: every compute call on it reports that the
 /// repository has no runtime, at the point a runtime is genuinely required.
 async fn runtime_compute_for_repo(repo_path: &Path) -> Result<Arc<dyn Compute>, McpError> {
-    let has_runtime = GfsConfig::load(repo_path)
-        .ok()
-        .and_then(|config| config.runtime)
-        .is_some_and(|runtime| !runtime.container_name.trim().is_empty());
-
-    if has_runtime {
-        runtime_compute().await
-    } else {
-        Ok(Arc::new(NoopCompute))
+    match recorded_runtime_is_kubernetes(repo_path) {
+        Some(kubernetes) => compute_for_runtime(kubernetes).await,
+        None => Ok(Arc::new(NoopCompute)),
     }
 }
 
@@ -807,12 +817,15 @@ async fn do_commit(args: &serde_json::Value) -> Result<CallToolResult, McpError>
         use gfs_domain::model::layout::GFS_DIR;
         use gfs_domain::ports::storage::StoragePort;
 
-        let storage: Arc<dyn StoragePort> = if gfs_storage_btrfs::is_btrfs(&repo_path.join(GFS_DIR))
-        {
-            Arc::new(gfs_storage_btrfs::BtrfsStorage::from_repo(&repo_path))
-        } else {
-            Arc::new(gfs_storage_file::FileStorage::new())
-        };
+        let gfs_dir = repo_path.join(GFS_DIR);
+        let storage: Arc<dyn StoragePort> =
+            if let Some(zfs) = gfs_storage_zfs::ZfsStorage::for_repo(&repo_path).await {
+                Arc::new(zfs)
+            } else if gfs_storage_btrfs::is_btrfs(&gfs_dir) {
+                Arc::new(gfs_storage_btrfs::BtrfsStorage::from_repo(&repo_path))
+            } else {
+                Arc::new(gfs_storage_file::FileStorage::new())
+            };
         let repository: Arc<dyn Repository> = Arc::new(GfsRepository::new());
         let compute: Arc<dyn Compute> = runtime_compute_for_repo(&repo_path).await?;
         let registry = Arc::new(InMemoryDatabaseProviderRegistry::new());
@@ -1714,12 +1727,38 @@ async fn do_query(args: &serde_json::Value) -> Result<CallToolResult, McpError> 
     // Set up compute
     let compute = runtime_compute_for_repo(&repo_path).await?;
 
+    let container = provider
+        .require_container()
+        .map_err(|e| to_error_data(e.to_string()))?;
+
+    if let Some(sql) = query.as_deref()
+        && query_runs_in_instance(
+            &runtime.runtime_provider,
+            container,
+            sql,
+            database.as_deref(),
+        )
+    {
+        return match ExecuteQueryUseCase::new(compute, registry.clone())
+            .run(&repo_path, sql, database.as_deref())
+            .await
+        {
+            Ok(out) => json_ok(json!({
+                "success": true,
+                "stdout": out.stdout,
+                "exit_code": 0,
+            })),
+            Err(ExecuteQueryError::QueryFailed { exit_code, message }) => json_err(
+                &format!("Query failed with exit code {exit_code}: {message}"),
+                Some("QUERY_FAILED"),
+            ),
+            Err(e) => Err(to_error_data(e.to_string())),
+        };
+    }
+
     // Get connection info from the running container
     let instance_id = InstanceId(container_name.clone());
-    let default_port = provider
-        .require_container()
-        .map_err(|e| to_error_data(e.to_string()))?
-        .default_port();
+    let default_port = container.default_port();
 
     let conn_info = compute
         .get_connection_info(&instance_id, default_port)
@@ -1760,6 +1799,25 @@ async fn do_query(args: &serde_json::Value) -> Result<CallToolResult, McpError> 
         Some((conn_info.host.as_str(), conn_info.port)),
         query.as_deref(),
     )
+}
+
+/// Whether `query` runs inside the database instance instead of through a host
+/// client on its published port.
+///
+/// On Kubernetes, the Postgres pod's sealed pg_hba admits loopback and the pod
+/// network only, so a host client reaching it through the NodePort is refused.
+/// Inside the pod the client connects over loopback, as `gfs query` does there.
+/// A provider that cannot build the in-instance command keeps the host client.
+fn query_runs_in_instance(
+    runtime_provider: &str,
+    container: &dyn ContainerProvider,
+    sql: &str,
+    database: Option<&str>,
+) -> bool {
+    gfs_domain::model::config::is_kubernetes_provider(runtime_provider)
+        && container
+            .query_in_instance_stdin_command(sql, database)
+            .is_ok()
 }
 
 /// Run `query` with the provider's own client and capture the result, or
@@ -1995,6 +2053,69 @@ async fn do_diff_schema(args: &serde_json::Value) -> Result<CallToolResult, McpE
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_repository_config_decides_the_runtime_of_its_instance() {
+        let with_runtime = |provider: &str, container: &str| {
+            let dir = tempfile::tempdir().expect("tempdir");
+            std::fs::create_dir_all(dir.path().join(".gfs")).expect("mkdir .gfs");
+            GfsConfig {
+                mount_point: None,
+                version: String::new(),
+                description: String::new(),
+                user: None,
+                environment: None,
+                runtime: Some(RuntimeConfig {
+                    runtime_provider: provider.into(),
+                    runtime_version: "latest".into(),
+                    container_name: container.into(),
+                }),
+                storage: None,
+                compute: None,
+                deleted_branch_retention_days: None,
+            }
+            .save(dir.path())
+            .expect("save .gfs config");
+            recorded_runtime_is_kubernetes(dir.path())
+        };
+
+        for spelling in ["kubernetes", "K8s", "k3s"] {
+            assert_eq!(with_runtime(spelling, "gfs-pg-1"), Some(true), "{spelling}");
+        }
+        assert_eq!(with_runtime("docker", "gfs-pg-1"), Some(false));
+        assert_eq!(
+            with_runtime("kubernetes", "  "),
+            None,
+            "no instance recorded"
+        );
+        let empty = tempfile::tempdir().expect("tempdir");
+        assert_eq!(recorded_runtime_is_kubernetes(empty.path()), None);
+    }
+
+    #[test]
+    fn a_kubernetes_postgres_query_runs_inside_the_pod() {
+        let registry = InMemoryDatabaseProviderRegistry::new();
+        containers::register_all(&registry).expect("register providers");
+        let postgres = registry.get("postgres").expect("postgres provider");
+        let container = postgres.require_container().expect("postgres container");
+
+        assert!(query_runs_in_instance(
+            "kubernetes",
+            container,
+            "SELECT 1",
+            None
+        ));
+        assert!(query_runs_in_instance(
+            "k3s",
+            container,
+            "SELECT 1",
+            Some("app")
+        ));
+        assert!(
+            !query_runs_in_instance("docker", container, "SELECT 1", None),
+            "Docker keeps the host client on the published port"
+        );
+    }
 
     #[test]
     fn handler_get_info_returns_expected_server_name() {

@@ -234,6 +234,33 @@ impl<R: DatabaseProviderRegistry> ImportRepoUseCase<R> {
 
         let instance_id = InstanceId(container_name);
 
+        // A runtime that cannot hand the file to a task container (Kubernetes)
+        // streams it into the database's own container instead.
+        if self.compute.supports_exec_streaming()
+            && let Some(in_instance) = container
+                .import_in_instance(&resolved_format, input_filename_of(&input_file))
+                .map_err(|e| ImportRepoError::UnsupportedFormat(e.to_string()))?
+        {
+            let output = self
+                .compute
+                .exec_streaming(&instance_id, &in_instance.command, Some(&input_file), None)
+                .await?;
+            if output.exit_code != 0 {
+                return Err(task_failed(
+                    output.exit_code,
+                    &output.stdout,
+                    &output.stderr,
+                    in_instance.atomic,
+                ));
+            }
+            return Ok(ImportOutput {
+                imported_from: input_file,
+                format: resolved_format,
+                stdout: output.stdout,
+                stderr: output.stderr,
+            });
+        }
+
         // 3. Get internal connection info for the sidecar.
         let conn_info = self
             .compute
@@ -246,10 +273,7 @@ impl<R: DatabaseProviderRegistry> ImportRepoUseCase<R> {
             env: conn_info.env,
         };
 
-        let input_filename = input_file
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("import.sql");
+        let input_filename = input_filename_of(&input_file);
 
         // 4. Build the import spec.
         let mut spec = container
@@ -273,6 +297,7 @@ impl<R: DatabaseProviderRegistry> ImportRepoUseCase<R> {
         }
 
         spec.definition.host_data_dir = Some(staging_dir.clone());
+        let atomic = spec.atomic;
         // Channel the sidecar image to the database's configured version rather
         // than the provider's hardcoded default tag.
         spec.definition.image = crate::usecases::repository::task_image::task_image_for_version(
@@ -292,10 +317,12 @@ impl<R: DatabaseProviderRegistry> ImportRepoUseCase<R> {
 
         // 7. Check exit code.
         if output.exit_code != 0 {
-            return Err(ImportRepoError::TaskFailed {
-                exit_code: output.exit_code,
-                stderr: output.stderr,
-            });
+            return Err(task_failed(
+                output.exit_code,
+                &output.stdout,
+                &output.stderr,
+                atomic,
+            ));
         }
 
         Ok(ImportOutput {
@@ -304,6 +331,38 @@ impl<R: DatabaseProviderRegistry> ImportRepoUseCase<R> {
             stdout: output.stdout,
             stderr: output.stderr,
         })
+    }
+}
+
+/// The basename a provider sees, as the sidecar path passes it.
+fn input_filename_of(input_file: &Path) -> &str {
+    input_file
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("import.sql")
+}
+
+/// A failed import's error: the tool's own message, and what the failure did
+/// to the database, which that message never says. A Kubernetes task returns
+/// its pod log as stdout, so stdout stands in when stderr is empty.
+fn task_failed(exit_code: i32, stdout: &str, stderr: &str, atomic: bool) -> ImportRepoError {
+    // A Kubernetes task's pod log arrives as stdout, with stderr empty.
+    let said = if stderr.trim().is_empty() {
+        stdout
+    } else {
+        stderr
+    };
+    // Say what the failure did to the database: the tool's own error
+    // names the statement, never what else was loaded.
+    let applied = if atomic {
+        "The import runs as one transaction, so none of the file was applied."
+    } else {
+        "What the import loaded before it stopped was applied and remains: this \
+         database cannot load a file as one transaction."
+    };
+    ImportRepoError::TaskFailed {
+        exit_code,
+        stderr: format!("{}\n{applied}", said.trim_end()),
     }
 }
 
@@ -327,8 +386,8 @@ mod tests {
     };
     use crate::ports::database_provider::{
         ConnectionParams, ContainerProvider, DatabaseProvider, DatabaseProviderArg,
-        DatabaseProviderRegistry, ImportSpec, ProviderError, Result as RegistryResult, SIGTERM,
-        SupportedFeature,
+        DatabaseProviderRegistry, ImportSpec, InInstanceImport, ProviderError,
+        Result as RegistryResult, SIGTERM, SupportedFeature,
     };
 
     #[test]
@@ -412,12 +471,48 @@ mod tests {
         assert_eq!(format_from_path(Path::new("data.csv.gz"), "postgres"), None);
     }
 
+    #[derive(Default)]
     struct MockCompute {
         exit_code: i32,
+        /// Streams the way the Kubernetes runtime does.
+        streaming: bool,
+        /// What a streamed command writes to stdout.
+        stream_stdout: Vec<u8>,
+        stream_stderr: String,
+        /// Each streamed command, with the file it was given as stdin.
+        streamed: std::sync::Mutex<Vec<(String, Option<PathBuf>)>>,
+        ran_task: std::sync::atomic::AtomicBool,
     }
 
     #[async_trait]
     impl Compute for MockCompute {
+        fn supports_exec_streaming(&self) -> bool {
+            self.streaming
+        }
+        async fn exec_streaming(
+            &self,
+            _: &InstanceId,
+            command: &str,
+            stdin_from: Option<&Path>,
+            stdout_to: Option<&Path>,
+        ) -> crate::ports::compute::Result<crate::ports::compute::ExecOutput> {
+            self.streamed
+                .lock()
+                .unwrap()
+                .push((command.to_string(), stdin_from.map(Path::to_path_buf)));
+            let stdout = match stdout_to {
+                Some(dest) => {
+                    std::fs::write(dest, &self.stream_stdout).unwrap();
+                    String::new()
+                }
+                None => String::from_utf8_lossy(&self.stream_stdout).into_owned(),
+            };
+            Ok(crate::ports::compute::ExecOutput {
+                exit_code: self.exit_code,
+                stdout,
+                stderr: self.stream_stderr.clone(),
+            })
+        }
         async fn provision(
             &self,
             _: &ComputeDefinition,
@@ -534,6 +629,8 @@ mod tests {
             _: &str,
             _: Option<&InstanceId>,
         ) -> crate::ports::compute::Result<crate::ports::compute::ExecOutput> {
+            self.ran_task
+                .store(true, std::sync::atomic::Ordering::SeqCst);
             Ok(crate::ports::compute::ExecOutput {
                 exit_code: self.exit_code,
                 stdout: String::new(),
@@ -542,7 +639,9 @@ mod tests {
         }
     }
 
-    struct MockProvider;
+    struct MockProvider {
+        atomic: bool,
+    }
 
     impl DatabaseProvider for MockProvider {
         fn name(&self) -> &str {
@@ -602,6 +701,16 @@ mod tests {
         fn prepare_for_snapshot(&self, _: &ConnectionParams) -> RegistryResult<Vec<String>> {
             Ok(vec![])
         }
+        fn import_in_instance(
+            &self,
+            _: &str,
+            _: &str,
+        ) -> std::result::Result<Option<InInstanceImport>, ProviderError> {
+            Ok(Some(InInstanceImport {
+                command: "load-from-stdin".into(),
+                atomic: self.atomic,
+            }))
+        }
         fn import_spec(
             &self,
             _: &ConnectionParams,
@@ -626,6 +735,7 @@ mod tests {
                     },
                     command: "psql".into(),
                     input_filename: input_filename.to_string(),
+                    atomic: self.atomic,
                 })
             } else {
                 Err(ProviderError::UnsupportedFormat(format.to_string()))
@@ -641,10 +751,28 @@ mod tests {
         }
         fn get(&self, name: &str) -> Option<Arc<dyn DatabaseProvider>> {
             if name.eq_ignore_ascii_case("postgres") {
-                Some(Arc::new(MockProvider))
+                Some(Arc::new(MockProvider { atomic: true }))
             } else {
                 None
             }
+        }
+        fn list(&self) -> Vec<String> {
+            vec!["postgres".into()]
+        }
+        fn unregister(&self, _: &str) -> Option<Arc<dyn DatabaseProvider>> {
+            None
+        }
+    }
+
+    /// Hands out a provider whose import cannot run as one transaction.
+    struct NonAtomicRegistry;
+
+    impl DatabaseProviderRegistry for NonAtomicRegistry {
+        fn register(&self, _: Arc<dyn DatabaseProvider>) -> RegistryResult<()> {
+            Ok(())
+        }
+        fn get(&self, _: &str) -> Option<Arc<dyn DatabaseProvider>> {
+            Some(Arc::new(MockProvider { atomic: false }))
         }
         fn list(&self) -> Vec<String> {
             vec!["postgres".into()]
@@ -695,7 +823,10 @@ mod tests {
         std::fs::write(&input_file, "SELECT 1;").unwrap();
 
         let usecase = ImportRepoUseCase::new(
-            Arc::new(MockCompute { exit_code: 0 }),
+            Arc::new(MockCompute {
+                exit_code: 0,
+                ..Default::default()
+            }),
             Arc::new(MockRegistry),
         );
         let result = usecase.run(dir.path(), input_file.clone(), "sql").await;
@@ -703,6 +834,145 @@ mod tests {
         let output = result.unwrap();
         assert_eq!(output.format, "sql");
         assert_eq!(output.imported_from, input_file);
+    }
+
+    fn repo_with_postgres(dir: &Path) {
+        let env = EnvironmentConfig {
+            database_provider: "postgres".into(),
+            database_version: "17".into(),
+            database_port: None,
+            display_name: None,
+        };
+        let runtime = RuntimeConfig {
+            runtime_provider: "kubernetes".into(),
+            runtime_version: "1".into(),
+            container_name: "container-1".into(),
+        };
+        create_repo_with_config(dir, &env, &runtime);
+    }
+
+    /// A runtime that streams gets the file on the database's own stdin, and
+    /// no sidecar runs.
+    #[tokio::test]
+    async fn a_streaming_runtime_imports_inside_the_instance() {
+        let dir = tempfile::tempdir().unwrap();
+        repo_with_postgres(dir.path());
+        let input_file = dir.path().join("data.sql");
+        std::fs::write(&input_file, "SELECT 1;").unwrap();
+        let compute = Arc::new(MockCompute {
+            streaming: true,
+            ..Default::default()
+        });
+        let usecase = ImportRepoUseCase::new(compute.clone(), Arc::new(MockRegistry));
+        usecase
+            .run(dir.path(), input_file.clone(), "sql")
+            .await
+            .unwrap_or_else(|e| panic!("streamed import failed: {e}"));
+        assert_eq!(
+            *compute.streamed.lock().unwrap(),
+            vec![("load-from-stdin".to_string(), Some(input_file))]
+        );
+        assert!(!compute.ran_task.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    /// A runtime that does not stream keeps the sidecar.
+    #[tokio::test]
+    async fn a_runtime_that_does_not_stream_runs_the_sidecar() {
+        let dir = tempfile::tempdir().unwrap();
+        repo_with_postgres(dir.path());
+        let input_file = dir.path().join("data.sql");
+        std::fs::write(&input_file, "SELECT 1;").unwrap();
+        let compute = Arc::new(MockCompute::default());
+        let usecase = ImportRepoUseCase::new(compute.clone(), Arc::new(MockRegistry));
+        assert!(usecase.run(dir.path(), input_file, "sql").await.is_ok());
+        assert!(compute.ran_task.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(compute.streamed.lock().unwrap().is_empty());
+    }
+
+    /// The reason a failed task gave is shown even when it arrives on stdout,
+    /// which is where a Kubernetes task's pod log lands.
+    #[tokio::test]
+    async fn a_failed_import_shows_the_reason_from_stdout_when_stderr_is_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        repo_with_postgres(dir.path());
+        let input_file = dir.path().join("data.sql");
+        std::fs::write(&input_file, "SELECT 1;").unwrap();
+        let compute = Arc::new(MockCompute {
+            exit_code: 3,
+            streaming: true,
+            stream_stdout: b"psql:<stdin>:3: ERROR:  relation \"x\" does not exist".to_vec(),
+            ..Default::default()
+        });
+        let usecase = ImportRepoUseCase::new(compute, Arc::new(MockRegistry));
+        let message = match usecase.run(dir.path(), input_file, "sql").await {
+            Err(e) => e.to_string(),
+            Ok(_) => panic!("exit 3 must fail the import"),
+        };
+        assert!(
+            message.contains("relation \"x\" does not exist"),
+            "{message}"
+        );
+    }
+
+    /// A failed import says what it left in the database, which the tool's
+    /// own error never does.
+    async fn failed_import_message<R: DatabaseProviderRegistry>(
+        registry: Arc<R>,
+        streaming: bool,
+    ) -> String {
+        let dir = tempfile::tempdir().unwrap();
+        let env = EnvironmentConfig {
+            database_provider: "postgres".into(),
+            database_version: "17".into(),
+            database_port: None,
+            display_name: None,
+        };
+        let runtime = RuntimeConfig {
+            runtime_provider: "docker".into(),
+            runtime_version: "24".into(),
+            container_name: "container-1".into(),
+        };
+        create_repo_with_config(dir.path(), &env, &runtime);
+        let input_file = dir.path().join("data.sql");
+        std::fs::write(&input_file, "SELECT 1;").unwrap();
+        let usecase = ImportRepoUseCase::new(
+            Arc::new(MockCompute {
+                exit_code: 3,
+                streaming,
+                ..Default::default()
+            }),
+            registry,
+        );
+        match usecase.run(dir.path(), input_file, "sql").await {
+            Err(e @ ImportRepoError::TaskFailed { .. }) => e.to_string(),
+            Err(e) => panic!("expected the task's failure, got: {e}"),
+            Ok(_) => panic!("a non-zero exit must fail the import"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_atomic_import_says_nothing_was_applied() {
+        for streaming in [false, true] {
+            let message = failed_import_message(Arc::new(MockRegistry), streaming).await;
+            assert!(
+                message.contains("none of the file was applied"),
+                "{message}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_non_atomic_import_says_what_it_loaded_remains() {
+        for streaming in [false, true] {
+            let message = failed_import_message(Arc::new(NonAtomicRegistry), streaming).await;
+            // Not "before the failure": an Elasticsearch bulk request applies the
+            // documents after a rejected one too.
+            assert!(
+                message.contains("loaded before it stopped was applied and remains"),
+                "{message}"
+            );
+            assert!(!message.contains("none of the file"), "{message}");
+        }
     }
 
     #[tokio::test]
@@ -725,7 +995,10 @@ mod tests {
         std::fs::write(&input_file, "SELECT 1;").unwrap();
 
         let usecase = ImportRepoUseCase::new(
-            Arc::new(MockCompute { exit_code: 0 }),
+            Arc::new(MockCompute {
+                exit_code: 0,
+                ..Default::default()
+            }),
             Arc::new(MockRegistry),
         );
         let result = usecase.run(dir.path(), input_file, "").await;
@@ -750,7 +1023,10 @@ mod tests {
         create_repo_with_config(dir.path(), &env, &runtime);
 
         let usecase = ImportRepoUseCase::new(
-            Arc::new(MockCompute { exit_code: 0 }),
+            Arc::new(MockCompute {
+                exit_code: 0,
+                ..Default::default()
+            }),
             Arc::new(MockRegistry),
         );
         let result = usecase
@@ -779,7 +1055,10 @@ mod tests {
         std::fs::write(&input_file, "data").unwrap();
 
         let usecase = ImportRepoUseCase::new(
-            Arc::new(MockCompute { exit_code: 0 }),
+            Arc::new(MockCompute {
+                exit_code: 0,
+                ..Default::default()
+            }),
             Arc::new(MockRegistry),
         );
         let result = usecase.run(dir.path(), input_file, "").await;

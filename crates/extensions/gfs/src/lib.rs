@@ -52,6 +52,7 @@ mod model;
 mod predicate;
 mod pushdown;
 mod route;
+mod snapshot;
 mod worker;
 
 // ===========================================================================
@@ -59,12 +60,14 @@ mod worker;
 // ===========================================================================
 static mut PREV_PLANNER: pg_sys::planner_hook_type = None;
 static mut GFS_IN_HOOK: bool = false;
+static mut USER_PLAN_DEPTH: u32 = 0;
 
 #[pg_guard]
 pub extern "C-unwind" fn _PG_init() {
     unsafe {
         PREV_PLANNER = pg_sys::planner_hook;
         pg_sys::planner_hook = Some(gfs_planner);
+        snapshot::install();
     }
 }
 
@@ -82,6 +85,27 @@ pub(crate) unsafe fn base_plan(
     } else {
         pg_sys::standard_planner(parse, qs, cursor, params)
     }
+}
+
+pub(crate) unsafe fn plan_user_query(
+    parse: *mut pg_sys::Query,
+    qs: *const c_char,
+    cursor: c_int,
+    params: pg_sys::ParamListInfo,
+) -> *mut pg_sys::PlannedStmt {
+    let in_hook = GFS_IN_HOOK;
+    GFS_IN_HOOK = false;
+    USER_PLAN_DEPTH += 1;
+    PgTryBuilder::new(|| unsafe { base_plan(parse, qs, cursor, params) })
+        .finally(|| unsafe {
+            USER_PLAN_DEPTH -= 1;
+            GFS_IN_HOOK = in_hook;
+        })
+        .execute()
+}
+
+pub(crate) unsafe fn planning_nested() -> bool {
+    USER_PLAN_DEPTH > 0
 }
 
 #[pg_guard]

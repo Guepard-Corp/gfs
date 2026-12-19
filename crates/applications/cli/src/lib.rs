@@ -375,6 +375,11 @@ enum TopLevel {
         /// `gfs storage set-quota`.
         #[arg(long, value_parser = parse_quota_size)]
         size: Option<u64>,
+        /// Engine setting in effect from first boot, as NAME=VALUE (repeatable),
+        /// e.g. --param max_connections=200. Recorded in [compute.params], so
+        /// every later rebuild re-applies it.
+        #[arg(long = "param", value_name = "NAME=VALUE", value_parser = parse_param)]
+        params: Vec<(String, String)>,
     },
 
     /// Lazily clone a read-only remote database (copy-on-read; data fetched on first read)
@@ -809,6 +814,13 @@ enum StorageAction {
         #[arg(long, value_parser = parse_quota_size)]
         size: u64,
     },
+    /// Move the repository's active workspace onto its own ZFS dataset, so
+    /// its commits become ZFS snapshots instead of full copies. Stop the
+    /// database first; the old directory is kept as `data.pre-zfs`.
+    ZfsWorkspace {
+        #[arg(long)]
+        path: Option<PathBuf>,
+    },
 }
 
 /// Validate `--size` at the CLI boundary: a whole, non-zero byte count.
@@ -827,6 +839,16 @@ fn parse_quota_size(s: &str) -> std::result::Result<u64, String> {
 ///
 /// Precedence: explicit `--output` wins; otherwise falls back to global `--json`;
 /// otherwise defaults to `"table"`.
+/// Parse an `--param NAME=VALUE` engine setting.
+fn parse_param(s: &str) -> std::result::Result<(String, String), String> {
+    match s.split_once('=') {
+        Some((name, value)) if !name.is_empty() && !value.is_empty() => {
+            Ok((name.to_string(), value.to_string()))
+        }
+        _ => Err(format!("expected NAME=VALUE, got '{s}'")),
+    }
+}
+
 fn resolve_output_format(cmd_output: Option<String>, json_output: bool) -> String {
     match cmd_output {
         Some(fmt) => fmt,
@@ -919,6 +941,7 @@ where
                 database_password,
                 database_name,
                 size,
+                params,
             } => {
                 let credentials =
                     gfs_domain::usecases::repository::init_repo_usecase::DatabaseCredentials {
@@ -937,6 +960,7 @@ where
                     None,
                     Default::default(),
                     size,
+                    params.into_iter().collect(),
                 )
                 .await
                 .map_err(|e| anyhow::anyhow!("{}", e))?;
@@ -1320,6 +1344,9 @@ async fn run_storage(action: StorageAction, json_output: bool) -> Result<()> {
     {
         return commands::cmd_storage_reclaim::run(yes, wait_secs, volumes, json_output).await;
     }
+    if let StorageAction::ZfsWorkspace { path } = action {
+        return commands::cmd_storage_zfs_workspace::run(path).await;
+    }
 
     // In a Kubernetes repository a volume is a PVC, whatever OS gfs runs on.
     if gfs_domain::model::config::GfsConfig::load(&cli_utils::get_repo_dir())
@@ -1340,7 +1367,10 @@ async fn run_storage(action: StorageAction, json_output: bool) -> Result<()> {
 
     #[cfg(target_os = "linux")]
     {
-        if gfs_storage_btrfs::is_btrfs(storage_action_path(&action)) {
+        let action_path = storage_action_path(&action);
+        if let Some(storage) = gfs_storage_zfs::ZfsStorage::for_path(action_path).await {
+            dispatch_storage(&storage, action, json_output).await
+        } else if gfs_storage_btrfs::is_btrfs(action_path) {
             let storage = gfs_storage_btrfs::BtrfsStorage::new();
             dispatch_storage(&storage, action, json_output).await
         } else {
@@ -1368,7 +1398,9 @@ fn storage_action_path(action: &StorageAction) -> &std::path::Path {
         | StorageAction::Quota { id }
         | StorageAction::SetQuota { id, .. } => std::path::Path::new(id),
         StorageAction::Clone { source, .. } => std::path::Path::new(source),
-        StorageAction::Reclaim { .. } => std::path::Path::new("."),
+        StorageAction::Reclaim { .. } | StorageAction::ZfsWorkspace { .. } => {
+            std::path::Path::new(".")
+        }
     }
 }
 
@@ -1467,8 +1499,8 @@ async fn dispatch_storage(
                 .map_err(anyhow::Error::from)?;
             print_quota(&quota, json_output)?;
         }
-        StorageAction::Reclaim { .. } => {
-            anyhow::bail!("`storage reclaim` is handled before the storage adapter is chosen")
+        StorageAction::Reclaim { .. } | StorageAction::ZfsWorkspace { .. } => {
+            anyhow::bail!("this `storage` action is handled before the storage adapter is chosen")
         }
     }
     Ok(())
@@ -1549,6 +1581,21 @@ mod tests {
         assert!(super::parse_quota_size("2 GiB").is_err());
     }
     use super::*;
+
+    #[test]
+    fn parse_param_splits_on_the_first_equals_and_refuses_a_bare_name() {
+        assert_eq!(
+            parse_param("max_connections=200"),
+            Ok(("max_connections".into(), "200".into()))
+        );
+        assert_eq!(
+            parse_param("search_path=a=b"),
+            Ok(("search_path".into(), "a=b".into()))
+        );
+        assert!(parse_param("max_connections").is_err());
+        assert!(parse_param("=200").is_err());
+        assert!(parse_param("max_connections=").is_err());
+    }
 
     #[tokio::test]
     async fn run_version_succeeds() {

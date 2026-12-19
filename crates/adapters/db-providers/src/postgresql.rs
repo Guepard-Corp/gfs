@@ -7,14 +7,21 @@ use gfs_domain::model::db_user::{
     DeployEnvSpec, GrantSpec, GrantableObject, PRESET_GROUP_ROLES, Privilege, RevokeSpec,
     RolePreset, RoleSpec, is_scram_verifier,
 };
-use gfs_domain::ports::compute::{ComputeDefinition, EnvVar, PortMapping};
+use gfs_domain::ports::compute::{
+    ComputeDefinition, ComputeResources, EnvVar, InstanceProfile, PortMapping, PublishedImage,
+};
 use gfs_domain::ports::database_provider::{
     CloneSpec, ConnectionParams, ContainerProvider, DataFormat, DatabaseProvider,
-    DatabaseProviderArg, DatabaseProviderRegistry, ExportSpec, ImportSpec, ProviderError,
-    RemoteSource, Result, SIGTERM, SchemaExtractionSpec, StdinCommand, SupportedFeature,
+    DatabaseProviderArg, DatabaseProviderRegistry, ExportSpec, ImportSpec, InInstanceExport,
+    InInstanceImport, ProviderError, RemoteSource, Result, RoleLogin, SIGTERM,
+    SchemaExtractionSpec, StdinCommand, SupportedFeature,
 };
 
 const NAME: &str = "postgres";
+
+/// Loopback, which the Kubernetes startup seal admits before any external rule.
+/// The login reads the mounted password file, as every management login does.
+const IN_INSTANCE_TARGET: &str = r#"-h 127.0.0.1 -U "$POSTGRES_USER" -d "$POSTGRES_DB""#;
 
 /// Default PostgreSQL image. The tag here is only a fallback base — every
 /// provisioning and sidecar-task site re-tags it with the repository's
@@ -22,6 +29,8 @@ const NAME: &str = "postgres";
 /// checkout), so the effective image follows the user's chosen PG version,
 /// defaulting to the supported `17`.
 const DEFAULT_IMAGE: &str = "gfs-postgres:17";
+
+const PUBLISHED_IMAGE_REPOSITORY: &str = "ghcr.io/guepard-corp/gfs-postgres";
 
 /// Path inside the container where PostgreSQL stores data (PGDATA).
 const CONTAINER_DATA_DIR: &str = "/var/lib/postgresql/data";
@@ -98,7 +107,7 @@ impl PostgresqlProvider {
 
     fn definition_impl() -> ComputeDefinition {
         ComputeDefinition {
-            profile: Default::default(),
+            profile: published_image_profile(),
             resources: None,
             labels: Default::default(),
             image: DEFAULT_IMAGE.to_string(),
@@ -133,6 +142,8 @@ impl PostgresqlProvider {
         }
     }
 
+    // No max_connections here: the engine default (100) applies, and a
+    // database that needs another ceiling sets it through `[compute.params]`.
     fn default_args_impl() -> Vec<DatabaseProviderArg> {
         vec![
             DatabaseProviderArg {
@@ -179,10 +190,6 @@ impl PostgresqlProvider {
             DatabaseProviderArg {
                 name: "-c".into(),
                 value: "synchronous_commit=on".into(),
-            },
-            DatabaseProviderArg {
-                name: "-c".into(),
-                value: "max_connections=10".into(),
             },
             DatabaseProviderArg {
                 name: "-c".into(),
@@ -239,12 +246,35 @@ fn shell_single_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
+/// The `-d` argument of the in-instance query commands: `database` when given
+/// (`gfs query --database`), else the container's configured POSTGRES_DB.
+fn instance_database_argument(database: Option<&str>) -> String {
+    match database.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(name) => gfs_domain::utils::shell::shell_single_quote(name),
+        None => r#""$POSTGRES_DB""#.to_string(),
+    }
+}
+
+fn published_image_profile() -> InstanceProfile {
+    InstanceProfile {
+        published_image: Some(PublishedImage {
+            local_repository: DEFAULT_IMAGE
+                .split_once(':')
+                .map_or(DEFAULT_IMAGE, |(repository, _)| repository)
+                .to_string(),
+            registry_repository: PUBLISHED_IMAGE_REPOSITORY.to_string(),
+            tag_suffix: format!("-{}", env!("CARGO_PKG_VERSION")),
+        }),
+        ..Default::default()
+    }
+}
+
 /// Build the ephemeral tool-sidecar `ComputeDefinition` shared by export,
 /// import, schema-extraction, and clone: the database image with `PGPASSWORD`
 /// set and the data exchange directory mounted at `data_dir`.
 fn sidecar_definition(image: String, password: &str, data_dir: &str) -> ComputeDefinition {
     ComputeDefinition {
-        profile: Default::default(),
+        profile: published_image_profile(),
         resources: None,
         labels: Default::default(),
         image,
@@ -325,10 +355,7 @@ impl PostgresqlProvider {
     }
 
     fn psql_stdin_instance_command(database: Option<&str>) -> String {
-        let db = match database.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(name) => gfs_domain::utils::shell::shell_single_quote(name),
-            None => r#""$POSTGRES_DB""#.to_string(),
-        };
+        let db = instance_database_argument(database);
         format!(
             r#"{MANAGEMENT_PASSWORD_FILE} psql -h 127.0.0.1 -U "$POSTGRES_USER" -d {db} -v ON_ERROR_STOP=1 -f -"#
         )
@@ -397,7 +424,6 @@ impl DatabaseProvider for PostgresqlProvider {
 
     fn supported_versions(&self) -> Vec<String> {
         vec![
-            "13".into(),
             "14".into(),
             "15".into(),
             "16".into(),
@@ -876,12 +902,38 @@ impl DatabaseProvider for PostgresqlProvider {
                     COALESCE(s.n_live_tup, 0)::bigint as live_rows_estimate,
                     COALESCE(s.n_dead_tup, 0)::bigint as dead_rows_estimate,
                     obj_description(c.oid, 'pg_class') as comment,
-                    '[]'::json as primary_keys,
-                    '[]'::json as relationships
+                    COALESCE((
+                        SELECT json_agg(json_build_object(
+                            'table_id', c.oid::bigint, 'name', a.attname,
+                            'schema', n.nspname, 'table_name', c.relname
+                        ) ORDER BY k.ord)
+                        FROM pg_constraint con
+                        CROSS JOIN LATERAL unnest(con.conkey) WITH ORDINALITY AS k(attnum, ord)
+                        JOIN pg_attribute a ON a.attrelid = con.conrelid AND a.attnum = k.attnum
+                        WHERE con.conrelid = c.oid AND con.contype = 'p'
+                    ), '[]'::json) as primary_keys,
+                    COALESCE((
+                        SELECT json_agg(json_build_object(
+                            'id', con.oid::bigint, 'constraint_name', con.conname,
+                            'source_schema', sn.nspname, 'source_table_name', sc.relname,
+                            'source_column_name', sa.attname,
+                            'target_table_schema', tn.nspname, 'target_table_name', tc.relname,
+                            'target_column_name', ta.attname
+                        ) ORDER BY con.conname, k.ord)
+                        FROM pg_constraint con
+                        JOIN pg_class sc ON sc.oid = con.conrelid
+                        JOIN pg_namespace sn ON sn.oid = sc.relnamespace
+                        CROSS JOIN LATERAL unnest(con.conkey, con.confkey) WITH ORDINALITY AS k(src, tgt, ord)
+                        JOIN pg_attribute sa ON sa.attrelid = con.conrelid AND sa.attnum = k.src
+                        JOIN pg_class tc ON tc.oid = con.confrelid
+                        JOIN pg_namespace tn ON tn.oid = tc.relnamespace
+                        JOIN pg_attribute ta ON ta.attrelid = con.confrelid AND ta.attnum = k.tgt
+                        WHERE (con.conrelid = c.oid OR con.confrelid = c.oid) AND con.contype = 'f'
+                    ), '[]'::json) as relationships
                 FROM pg_class c
                 JOIN pg_namespace n ON n.oid = c.relnamespace
                 LEFT JOIN pg_stat_user_tables s ON s.relid = c.oid
-                WHERE c.relkind = 'r'
+                WHERE c.relkind IN ('r', 'p')
                     AND n.nspname NOT IN ('pg_catalog', 'information_schema')
                 ORDER BY n.nspname, c.relname
             ) t;"
@@ -906,12 +958,34 @@ impl DatabaseProvider for PostgresqlProvider {
                     ordinal_position,
                     udt_name as data_type,
                     udt_name as format,
+                    (
+                        SELECT format_type(a.atttypid, a.atttypmod)
+                        FROM pg_attribute a
+                        JOIN pg_class c ON c.oid = a.attrelid
+                        JOIN pg_namespace n ON n.oid = c.relnamespace
+                        WHERE n.nspname = cols.table_schema
+                            AND c.relname = cols.table_name
+                            AND a.attname = cols.column_name
+                    ) as full_type,
                     COALESCE(is_identity = 'YES', false) as is_identity,
                     identity_generation as identity_generation,
                     COALESCE(is_generated = 'ALWAYS', false) as is_generated,
                     COALESCE(is_nullable = 'YES', false) as is_nullable,
                     COALESCE(is_updatable = 'YES', false) as is_updatable,
-                    false as is_unique,
+                    EXISTS (
+                        SELECT 1
+                        FROM pg_index i
+                        JOIN pg_class ic ON ic.oid = i.indrelid
+                        JOIN pg_namespace ins ON ins.oid = ic.relnamespace
+                        JOIN pg_attribute ia ON ia.attrelid = i.indrelid AND ia.attnum = i.indkey[0]
+                        WHERE ins.nspname = cols.table_schema
+                            AND ic.relname = cols.table_name
+                            AND ia.attname = cols.column_name
+                            AND i.indisunique
+                            AND i.indnkeyatts = 1
+                            AND i.indpred IS NULL
+                            AND i.indexprs IS NULL
+                    ) as is_unique,
                     NULL as \"check\",
                     CASE
                         WHEN column_default IS NULL THEN NULL
@@ -922,6 +996,69 @@ impl DatabaseProvider for PostgresqlProvider {
                 FROM information_schema.columns cols
                 WHERE table_schema NOT IN ('pg_catalog', 'information_schema')
                 ORDER BY table_schema, table_name, ordinal_position
+            ) t;"
+                .to_string(),
+        );
+
+        // Indexes query - returns JSON array of indexes, primary keys and
+        // UNIQUE constraints included (they are backed by one).
+        queries.insert(
+            "indexes".to_string(),
+            "SELECT COALESCE(json_agg(row_to_json(t) ORDER BY t.schema, t.name), '[]'::json)::text FROM (
+                SELECT
+                    i.indexrelid::bigint as id,
+                    i.indrelid::bigint as table_id,
+                    n.nspname as schema,
+                    ic.relname as name,
+                    i.indisunique as is_unique,
+                    i.indisprimary as is_primary,
+                    pg_get_indexdef(i.indexrelid) as index_definition,
+                    am.amname as access_method,
+                    (SELECT json_agg(pg_get_indexdef(i.indexrelid, k.ord::int, true) ORDER BY k.ord)
+                        FROM generate_series(1, i.indnkeyatts) AS k(ord)) as columns,
+                    obj_description(i.indexrelid, 'pg_class') as comment
+                FROM pg_index i
+                JOIN pg_class ic ON ic.oid = i.indexrelid
+                JOIN pg_namespace n ON n.oid = ic.relnamespace
+                JOIN pg_am am ON am.oid = ic.relam
+                WHERE n.nspname NOT IN ('pg_catalog', 'information_schema')
+                    AND n.nspname NOT LIKE 'pg_toast%'
+            ) t;"
+                .to_string(),
+        );
+
+        // Views query - returns JSON array of views. Their columns already come
+        // from the columns query; this names the relations they belong to.
+        queries.insert(
+            "views".to_string(),
+            "SELECT COALESCE(json_agg(row_to_json(t) ORDER BY t.schema, t.name), '[]'::json)::text FROM (
+                SELECT
+                    c.oid::bigint as id,
+                    n.nspname as schema,
+                    c.relname as name,
+                    pg_relation_is_updatable(c.oid, false) <> 0 as is_updatable,
+                    obj_description(c.oid, 'pg_class') as comment
+                FROM pg_class c
+                JOIN pg_namespace n ON n.oid = c.relnamespace
+                WHERE c.relkind = 'v'
+                    AND n.nspname NOT IN ('pg_catalog', 'information_schema')
+            ) t;"
+                .to_string(),
+        );
+
+        queries.insert(
+            "materialized_views".to_string(),
+            "SELECT COALESCE(json_agg(row_to_json(t) ORDER BY t.schema, t.name), '[]'::json)::text FROM (
+                SELECT
+                    c.oid::bigint as id,
+                    n.nspname as schema,
+                    c.relname as name,
+                    c.relispopulated as is_populated,
+                    obj_description(c.oid, 'pg_class') as comment
+                FROM pg_class c
+                JOIN pg_namespace n ON n.oid = c.relnamespace
+                WHERE c.relkind = 'm'
+                    AND n.nspname NOT IN ('pg_catalog', 'information_schema')
             ) t;"
                 .to_string(),
         );
@@ -967,6 +1104,34 @@ impl ContainerProvider for PostgresqlProvider {
                 value: format!("{k}={v}"),
             })
             .collect()
+    }
+
+    /// One connection per 32 MiB of the class. Measured on a 1 GiB cap: 50
+    /// sessions sorting at once OOM-killed the server; 32 each holding a 15 MB
+    /// in-memory sort (with work_mem at 16MB) peaked at 799 MiB. The floor
+    /// keeps a tiny declaration bootable (superuser_reserved_connections is 3).
+    ///
+    /// work_mem is the same in every class because each connection's share of
+    /// memory is. It bounds each sort or hash node, and a hash may use twice
+    /// that (hash_mem_multiplier 2), so one join can hold several multiples.
+    /// Measured on 512 MiB to 4 GiB caps, with every slot running the same
+    /// query: at 16MB a three-table hash join was OOM-killed short of the slot
+    /// count (9 of 16 at 512 MiB, 19 of 32 at 1 GiB), as was a hash aggregate
+    /// at 32MB in every class. At 4MB sort, hash aggregate and window survived
+    /// every slot, and so did the join at 512 MiB and 1 GiB. Below 4MB a sort
+    /// goes external and uses more memory, not less (25 vs 13.5 MiB), and a
+    /// lazy clone's join on locally copied plus foreign tables still hashes at
+    /// 4MB.
+    fn params_for_resources(
+        &self,
+        resources: &ComputeResources,
+    ) -> std::collections::BTreeMap<String, String> {
+        let max_connections = (resources.memory_mb / 32).max(10);
+        [
+            ("max_connections".to_string(), max_connections.to_string()),
+            ("work_mem".to_string(), "4MB".to_string()),
+        ]
+        .into()
     }
 
     fn default_signal(&self) -> u32 {
@@ -1037,9 +1202,13 @@ impl ContainerProvider for PostgresqlProvider {
     ) -> std::result::Result<ImportSpec, ProviderError> {
         let (user, password, db) = conn_creds(params)?;
 
+        // One transaction, stopping at the first error: a failed or cut import
+        // applies nothing and exits non-zero naming the statement. Without
+        // this, psql reports every statement's error and exits 0, and
+        // pg_restore carries on past errors, keeping whatever succeeded.
         let command = match format {
             "sql" => format!(
-                "psql -h {host} -p {port} -U {user} -d {db} -f /data/{file}",
+                "psql -v ON_ERROR_STOP=1 --single-transaction -h {host} -p {port} -U {user} -d {db} -f /data/{file}",
                 host = params.host,
                 port = params.port,
                 user = user,
@@ -1047,7 +1216,7 @@ impl ContainerProvider for PostgresqlProvider {
                 file = input_filename,
             ),
             "custom" => format!(
-                "pg_restore -h {host} -p {port} -U {user} -d {db} /data/{file}",
+                "pg_restore --exit-on-error --single-transaction -h {host} -p {port} -U {user} -d {db} /data/{file}",
                 host = params.host,
                 port = params.port,
                 user = user,
@@ -1055,7 +1224,7 @@ impl ContainerProvider for PostgresqlProvider {
                 file = input_filename,
             ),
             "csv" => format!(
-                "printf 'CREATE TABLE IF NOT EXISTS csv_import (id text, name text);\\n\\\\copy csv_import FROM ''/data/{}'' WITH (FORMAT csv, HEADER true);\\n' > /tmp/import.sql && psql -h {host} -p {port} -U {user} -d {db} -f /tmp/import.sql",
+                "printf 'CREATE TABLE IF NOT EXISTS csv_import (id text, name text);\\n\\\\copy csv_import FROM ''/data/{}'' WITH (FORMAT csv, HEADER true);\\n' > /tmp/import.sql && psql -v ON_ERROR_STOP=1 --single-transaction -h {host} -p {port} -U {user} -d {db} -f /tmp/import.sql",
                 input_filename,
                 host = params.host,
                 port = params.port,
@@ -1069,7 +1238,52 @@ impl ContainerProvider for PostgresqlProvider {
             definition: sidecar_definition(self.definition().image, password, SIDECAR_DATA_DIR),
             command,
             input_filename: input_filename.to_string(),
+            atomic: true,
         })
+    }
+
+    fn import_in_instance(
+        &self,
+        format: &str,
+        _input_filename: &str,
+    ) -> std::result::Result<Option<InInstanceImport>, ProviderError> {
+        // The sidecar's command, with the file on standard input.
+        let command = match format {
+            "sql" => format!(
+                "{MANAGEMENT_PASSWORD_FILE} psql -v ON_ERROR_STOP=1 --single-transaction {IN_INSTANCE_TARGET} -f -"
+            ),
+            "custom" => format!(
+                "{MANAGEMENT_PASSWORD_FILE} pg_restore --exit-on-error --single-transaction {IN_INSTANCE_TARGET}"
+            ),
+            "csv" => format!(
+                "{MANAGEMENT_PASSWORD_FILE} psql -v ON_ERROR_STOP=1 --single-transaction {IN_INSTANCE_TARGET} \
+                 -c 'CREATE TABLE IF NOT EXISTS csv_import (id text, name text);' \
+                 -c '\\copy csv_import FROM pstdin WITH (FORMAT csv, HEADER true)'"
+            ),
+            other => return Err(ProviderError::UnsupportedFormat(other.to_string())),
+        };
+        Ok(Some(InInstanceImport {
+            command,
+            atomic: true,
+        }))
+    }
+
+    fn export_in_instance(
+        &self,
+        format: &str,
+    ) -> std::result::Result<Option<InInstanceExport>, ProviderError> {
+        let (pg_format, filename, schema_flag) = match format {
+            "sql" => ("plain", "export.sql", ""),
+            "custom" => ("custom", "export.dump", ""),
+            "schema" => ("plain", "schema.sql", " --schema-only"),
+            other => return Err(ProviderError::UnsupportedFormat(other.to_string())),
+        };
+        Ok(Some(InInstanceExport {
+            command: format!(
+                "{MANAGEMENT_PASSWORD_FILE} pg_dump {IN_INSTANCE_TARGET} --format={pg_format}{schema_flag}"
+            ),
+            output_filename: filename.to_string(),
+        }))
     }
 
     // -----------------------------------------------------------------------
@@ -1232,6 +1446,32 @@ impl ContainerProvider for PostgresqlProvider {
         })
     }
 
+    /// Authenticates the way [`DatabaseProvider::query_client_command`]'s
+    /// session does, with the role's own username and password, and connects
+    /// over loopback TCP inside the instance like the administrative command,
+    /// so it works whether pg_hba trusts loopback or requires a password.
+    /// It is a real login (session_user is the role): unlike `SET ROLE`, the
+    /// SQL cannot `RESET ROLE` back to the administrative user. `-w` turns a
+    /// rejected password into an error instead of a prompt. The password is
+    /// the first line of stdin, read into `PGPASSWORD`, and psql reads the SQL
+    /// from the rest: neither is ever an argument of the exec.
+    fn query_in_instance_stdin_command_as(
+        &self,
+        sql: &str,
+        database: Option<&str>,
+        login: &RoleLogin<'_>,
+    ) -> std::result::Result<StdinCommand, ProviderError> {
+        let username = login.shell_quoted_username()?;
+        let stdin = login.stdin_with(sql)?;
+        let db = instance_database_argument(database);
+        Ok(StdinCommand {
+            command: format!(
+                r#"IFS= read -r PGPASSWORD && export PGPASSWORD && psql -w -h 127.0.0.1 -U {username} -d {db} -v ON_ERROR_STOP=1 -f -"#
+            ),
+            stdin,
+        })
+    }
+
     fn schema_extraction_spec(
         &self,
         params: &ConnectionParams,
@@ -1247,21 +1487,34 @@ impl ContainerProvider for PostgresqlProvider {
         let columns_q = queries
             .get("columns")
             .ok_or_else(|| ProviderError::InvalidParams("missing columns query".into()))?;
+        let indexes_q = queries
+            .get("indexes")
+            .ok_or_else(|| ProviderError::InvalidParams("missing indexes query".into()))?;
+        let views_q = queries
+            .get("views")
+            .ok_or_else(|| ProviderError::InvalidParams("missing views query".into()))?;
+        let materialized_views_q = queries.get("materialized_views").ok_or_else(|| {
+            ProviderError::InvalidParams("missing materialized views query".into())
+        })?;
 
         // Run schema extraction inside a container (no psql on host required).
         // Output uses delimiters for parsing.
         //
-        // The trailing `pg_dump … || true` is deliberate: it is the LAST command
-        // in this `sh -c` script (no `set -e`), so its exit status becomes the
-        // task's exit status. The metadata queries above are tolerant; `pg_dump`
-        // is the fragile step (client/server version skew, large schemas, partial
+        // `set -e`: a metadata query that fails ends the script with psql's
+        // error and a non-zero exit. Without it the next `echo` ran, the
+        // section came out empty, and extraction reported success with no
+        // tables.
+        //
+        // The trailing `pg_dump … || true` is deliberate: `pg_dump` is the
+        // fragile step (client/server version skew, large schemas, partial
         // permissions). Without `|| true`, a dump failure would propagate a
         // non-zero exit and make `ExtractSchemaUseCase` discard the metadata it
         // already captured — leaving the commit with no stored schema (the exact
         // bug this path fixes). `|| true` degrades a dump failure to an empty DDL
         // while keeping metadata-driven `schema show`/`schema diff` working.
         let command = format!(
-            r#"echo "GFS_SCHEMA_VERSION"
+            r#"set -e
+echo "GFS_SCHEMA_VERSION"
 {pin} {password_file} psql -h {host} -p {port} -U {user} -d {db} -t -A -c "SELECT version();"
 echo "GFS_SCHEMA_SCHEMAS"
 {pin} {password_file} psql -h {host} -p {port} -U {user} -d {db} -t -A -c "$(cat <<'SCHEMAS_EOF'
@@ -1278,6 +1531,21 @@ echo "GFS_SCHEMA_COLUMNS"
 {columns_query}
 COLUMNS_EOF
 )"
+echo "GFS_SCHEMA_INDEXES"
+{pin} {password_file} psql -h {host} -p {port} -U {user} -d {db} -t -A -c "$(cat <<'INDEXES_EOF'
+{indexes_query}
+INDEXES_EOF
+)"
+echo "GFS_SCHEMA_VIEWS"
+{pin} {password_file} psql -h {host} -p {port} -U {user} -d {db} -t -A -c "$(cat <<'VIEWS_EOF'
+{views_query}
+VIEWS_EOF
+)"
+echo "GFS_SCHEMA_MATERIALIZED_VIEWS"
+{pin} {password_file} psql -h {host} -p {port} -U {user} -d {db} -t -A -c "$(cat <<'MATERIALIZED_VIEWS_EOF'
+{materialized_views_query}
+MATERIALIZED_VIEWS_EOF
+)"
 echo "GFS_SCHEMA_DDL"
 {password_file} pg_dump -h {host} -p {port} -U {user} -d {db} --schema-only --no-owner --no-privileges || true"#,
             pin = MANAGEMENT_SEARCH_PATH_PIN,
@@ -1289,6 +1557,9 @@ echo "GFS_SCHEMA_DDL"
             schemas_query = schemas_q,
             tables_query = tables_q,
             columns_query = columns_q,
+            indexes_query = indexes_q,
+            views_query = views_q,
+            materialized_views_query = materialized_views_q,
         );
 
         Ok(Some(SchemaExtractionSpec {
@@ -1327,6 +1598,13 @@ fn password_verifier(password: &str) -> String {
 /// Escape a value for use inside a single-quoted SQL string literal.
 fn sql_lit(s: &str) -> String {
     s.replace('\'', "''")
+}
+
+/// A value for a libpq keyword/value connection string: single-quoted with `\`
+/// and `'` escaped, so a space or a quote stays inside the value and no value
+/// can add a keyword of its own.
+fn conninfo_value(s: &str) -> String {
+    format!("'{}'", s.replace('\\', "\\\\").replace('\'', "\\'"))
 }
 
 /// Validate a database identifier and wrap it in double quotes for SQL.
@@ -1632,10 +1910,14 @@ fn build_clone_bootstrap_sql(remote: &RemoteSource) -> String {
     // remote (schema/table/key discovery).
     let mut conn = format!(
         "host={} port={} dbname={} user={} password={}",
-        remote.host, remote.port, remote.dbname, remote.user, remote.password,
+        conninfo_value(&remote.host),
+        remote.port,
+        conninfo_value(&remote.dbname),
+        conninfo_value(&remote.user),
+        conninfo_value(&remote.password),
     );
     if let Some(sslmode) = &remote.sslmode {
-        conn.push_str(&format!(" sslmode={sslmode}"));
+        conn.push_str(&format!(" sslmode={}", conninfo_value(sslmode)));
     }
 
     let sslmode_opt = remote
@@ -1672,6 +1954,71 @@ fn build_clone_bootstrap_sql(remote: &RemoteSource) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn query_as_a_role_logs_in_with_that_roles_password_read_from_stdin() {
+        let command = PostgresqlProvider::new()
+            .query_in_instance_stdin_command_as("select 1", None, &OWNER)
+            .expect("command");
+        assert!(
+            command.command.starts_with(
+                "IFS= read -r PGPASSWORD && export PGPASSWORD && psql -w -h 127.0.0.1 -U 'owner' "
+            ),
+            "{command:?}"
+        );
+        assert!(command.command.ends_with(" -f -"), "{command:?}");
+        assert_eq!(command.stdin, "s3cret\nselect 1");
+        for leaked in ["s3cret", "select 1"] {
+            assert!(
+                !command.command.contains(leaked),
+                "{leaked} is in the exec arguments: {command:?}"
+            );
+        }
+        for admin in ["POSTGRES_USER", "POSTGRES_PASSWORD", "pgpass"] {
+            assert!(
+                !command.command.contains(admin),
+                "never the admin ({admin}): {command:?}"
+            );
+        }
+        assert!(
+            command.command.contains(r#"-d "$POSTGRES_DB""#),
+            "{command:?}"
+        );
+    }
+
+    const OWNER: RoleLogin<'static> = RoleLogin {
+        username: "owner",
+        password: "s3cret",
+    };
+
+    #[test]
+    fn query_as_a_role_quotes_the_login_and_targets_the_given_database() {
+        let login = RoleLogin {
+            username: "o'wner",
+            password: "pa'ss",
+        };
+        let command = PostgresqlProvider::new()
+            .query_in_instance_stdin_command_as("select 1", Some("app"), &login)
+            .expect("command");
+        assert!(
+            command.command.contains(r#"-U 'o'\''wner' "#),
+            "{command:?}"
+        );
+        assert!(command.command.contains("-d 'app' "), "{command:?}");
+        assert_eq!(command.stdin, "pa'ss\nselect 1");
+    }
+
+    #[test]
+    fn query_as_a_role_refuses_an_empty_role() {
+        let login = RoleLogin {
+            username: "  ",
+            password: "x",
+        };
+        let error = PostgresqlProvider::new()
+            .query_in_instance_stdin_command_as("select 1", None, &login)
+            .expect_err("an empty role is refused");
+        assert!(matches!(error, ProviderError::InvalidParams(_)), "{error}");
+    }
 
     #[test]
     fn connection_string_defaults_the_user_and_the_database_but_never_the_password() {
@@ -1820,6 +2167,52 @@ mod tests {
     }
 
     #[test]
+    fn a_host_without_the_image_is_sent_to_the_image_this_release_published() {
+        let definition = PostgresqlProvider::new().definition();
+
+        let published = definition
+            .profile
+            .published_image
+            .expect("the postgres image must say where it is published");
+
+        assert_eq!(
+            published.reference_for("gfs-postgres:16"),
+            Some(format!(
+                "ghcr.io/guepard-corp/gfs-postgres:16-{}",
+                env!("CARGO_PKG_VERSION")
+            ))
+        );
+    }
+
+    #[test]
+    fn a_sidecar_task_is_sent_to_the_published_image_too() {
+        let provider = PostgresqlProvider::new();
+        let params = ConnectionParams {
+            host: "172.17.0.2".into(),
+            port: 5432,
+            env: vec![("POSTGRES_PASSWORD".into(), "secret".into())],
+        };
+
+        let spec = provider
+            .schema_extraction_spec(&params)
+            .unwrap()
+            .expect("postgres provider supports schema extraction");
+
+        assert_eq!(
+            spec.definition.profile.published_image,
+            provider.definition().profile.published_image
+        );
+    }
+
+    #[test]
+    fn only_the_majors_the_release_publishes_an_image_for_are_supported() {
+        assert_eq!(
+            PostgresqlProvider::new().supported_versions(),
+            ["14", "15", "16", "17", "18"]
+        );
+    }
+
+    #[test]
     fn supported_versions_non_empty() {
         let provider = PostgresqlProvider::new();
         let versions = provider.supported_versions();
@@ -1957,6 +2350,8 @@ mod tests {
         };
         let spec = provider.import_spec(&params, "sql", "import.sql").unwrap();
         assert!(spec.command.contains("psql"));
+        assert!(spec.command.contains("-v ON_ERROR_STOP=1"));
+        assert!(spec.command.contains("--single-transaction"));
         assert!(spec.command.contains("-f /data/import.sql"));
         assert!(spec.command.contains("-h 172.17.0.2"));
         assert!(spec.command.contains("-U myuser"));
@@ -1975,6 +2370,8 @@ mod tests {
             .import_spec(&params, "custom", "import.dump")
             .unwrap();
         assert!(spec.command.contains("pg_restore"));
+        assert!(spec.command.contains("--exit-on-error"));
+        assert!(spec.command.contains("--single-transaction"));
         assert!(spec.command.contains("/data/import.dump"));
         assert_eq!(spec.input_filename, "import.dump");
     }
@@ -2006,6 +2403,8 @@ mod tests {
         );
     }
 
+    // The command runs under the instance's POSIX `sh`; this checks what that shell expands.
+    #[cfg(unix)]
     #[test]
     fn inline_psql_command_hands_sql_to_psql_unexpanded() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -2077,6 +2476,10 @@ mod tests {
             "customer /query with its SQL on stdin: same search path as the customer's own session",
         ),
         (
+            "query_in_instance_stdin_command_as",
+            "customer /query logged in as the customer's own role, SQL and password on stdin: that role's own search path",
+        ),
+        (
             "psql_stdin_instance_command",
             "the psql of the customer /query on stdin; management SQL on stdin goes through pinned_instance_psql",
         ),
@@ -2091,6 +2494,14 @@ mod tests {
         (
             "export_spec",
             "data step: pg_dump, which empties its own search path before it reads",
+        ),
+        (
+            "import_in_instance",
+            "data steps on Kubernetes: the same customer file as import_spec, on stdin inside the pod",
+        ),
+        (
+            "export_in_instance",
+            "data step on Kubernetes: pg_dump inside the pod, which empties its own search path",
         ),
         (
             "supported_export_formats",
@@ -2371,6 +2782,19 @@ mod tests {
                         .command,
                     provider
                         .query_in_instance_stdin_command("SELECT 1;", Some("app"))
+                        .unwrap()
+                        .command,
+                ],
+            ),
+            (
+                "query_in_instance_stdin_command_as",
+                vec![
+                    provider
+                        .query_in_instance_stdin_command_as("SELECT 1;", None, &OWNER)
+                        .unwrap()
+                        .command,
+                    provider
+                        .query_in_instance_stdin_command_as("SELECT 1;", Some("app"), &OWNER)
                         .unwrap()
                         .command,
                 ],
@@ -3117,7 +3541,10 @@ mod tests {
         assert!(spec.command.contains("/data/import.csv"));
         assert!(spec.command.contains("FORMAT csv"));
         assert!(spec.command.contains("HEADER true"));
-        assert!(spec.command.contains("psql"));
+        assert!(
+            spec.command
+                .contains("psql -v ON_ERROR_STOP=1 --single-transaction")
+        );
         assert_eq!(spec.input_filename, "import.csv");
     }
 
@@ -3134,6 +3561,60 @@ mod tests {
             .unwrap();
         assert!(spec.command.contains("/data/demo-small-en-20170815.sql"));
         assert_eq!(spec.input_filename, "demo-small-en-20170815.sql");
+    }
+
+    /// Inside the database's container: loopback (which the startup seal
+    /// admits), the file on stdin and the dump on stdout.
+    #[test]
+    fn in_instance_commands_use_loopback_and_the_standard_streams() {
+        let p = PostgresqlProvider::new();
+        let sql = p.import_in_instance("sql", "f.sql").unwrap().unwrap();
+        assert!(sql.command.contains("-h 127.0.0.1"), "{}", sql.command);
+        assert!(sql.command.ends_with(" -f -"), "{}", sql.command);
+        let custom = p.import_in_instance("custom", "f.dump").unwrap().unwrap();
+        assert!(custom.command.contains("pg_restore"));
+        assert!(
+            !custom.command.contains("/data/"),
+            "reads stdin: {}",
+            custom.command
+        );
+        let csv = p.import_in_instance("csv", "f.csv").unwrap().unwrap();
+        assert!(
+            csv.command.contains(r"\copy csv_import FROM pstdin"),
+            "{}",
+            csv.command
+        );
+        for (import, stops) in [
+            (&sql, "-v ON_ERROR_STOP=1"),
+            (&custom, "--exit-on-error"),
+            (&csv, "-v ON_ERROR_STOP=1"),
+        ] {
+            assert!(import.atomic);
+            for flag in [stops, "--single-transaction"] {
+                assert!(import.command.contains(flag), "{}", import.command);
+            }
+        }
+        for (format, file) in [
+            ("sql", "export.sql"),
+            ("custom", "export.dump"),
+            ("schema", "schema.sql"),
+        ] {
+            let e = p.export_in_instance(format).unwrap().unwrap();
+            assert!(e.command.contains("pg_dump -h 127.0.0.1"), "{}", e.command);
+            assert!(!e.command.contains(" -f "), "writes stdout: {}", e.command);
+            assert_eq!(e.output_filename, file);
+        }
+        assert!(
+            p.export_in_instance("schema")
+                .unwrap()
+                .unwrap()
+                .command
+                .contains("--schema-only")
+        );
+        assert!(matches!(
+            p.import_in_instance("xml", "f.xml"),
+            Err(ProviderError::UnsupportedFormat(_))
+        ));
     }
 
     #[test]
@@ -3161,6 +3642,18 @@ mod tests {
     }
 
     // -- lazy clone ----------------------------------------------------------
+
+    #[test]
+    fn a_connection_string_value_keeps_spaces_quotes_and_backslashes_inside_it() {
+        assert_eq!(conninfo_value("p@ss"), "'p@ss'");
+        assert_eq!(conninfo_value(r"pa ss'x\y"), r"'pa ss\'x\\y'");
+        // A value cannot open a keyword of its own: the space stays quoted.
+        assert_eq!(conninfo_value("x host=other"), "'x host=other'");
+        let mut remote = sample_remote();
+        remote.password = "pa ss".into();
+        let sql = build_clone_bootstrap_sql(&remote);
+        assert!(sql.contains("password=''pa ss''"), "{sql}");
+    }
 
     fn sample_remote() -> RemoteSource {
         RemoteSource {
@@ -3209,9 +3702,9 @@ mod tests {
         assert!(sql.contains("CREATE EXTENSION IF NOT EXISTS %I"));
         assert!(sql.contains("to_regclass(fq_remote) IS NULL"));
         // dblink introspection connection string is present.
-        assert!(
-            sql.contains("host=rds.example.com port=5432 dbname=shop user=reader password=p@ss")
-        );
+        assert!(sql.contains(
+            "host=''rds.example.com'' port=5432 dbname=''shop'' user=''reader'' password=''p@ss''"
+        ));
         // No leftover placeholders — every `__…__` substitution sentinel is gone.
         for ph in [
             "__RHOST__",
@@ -3233,7 +3726,7 @@ mod tests {
         remote.sslmode = Some("require".into());
         let sql = build_clone_bootstrap_sql(&remote);
         assert!(sql.contains(", sslmode 'require'"));
-        assert!(sql.contains("password=p@ss sslmode=require"));
+        assert!(sql.contains("password=''p@ss'' sslmode=''require''"));
     }
 
     #[test]
@@ -3332,19 +3825,42 @@ mod tests {
         // Override is appended after the default args (last `-c` wins in PostgreSQL).
         assert_eq!(def.args.len(), base.args.len() + 2);
         assert_eq!(def.args.last(), Some(&"max_connections=200".to_string()));
-        let last_default = base
-            .args
-            .iter()
-            .rposition(|a| a == "max_connections=10")
-            .expect("default max_connections present");
-        let override_pos = def
-            .args
-            .iter()
-            .rposition(|a| a == "max_connections=200")
-            .expect("override present");
+    }
+
+    #[test]
+    fn max_connections_follows_the_class_memory() {
+        let p = PostgresqlProvider::new();
+        let at = |mb| {
+            p.params_for_resources(&ComputeResources::try_new(250, mb).unwrap())
+                .get("max_connections")
+                .cloned()
+        };
+        assert_eq!(at(1024).as_deref(), Some("32"), "small-1gb");
+        assert_eq!(at(2048).as_deref(), Some("64"), "medium-2gb");
+        assert_eq!(at(4096).as_deref(), Some("128"), "large-4gb");
+        assert_eq!(at(128).as_deref(), Some("10"), "floor");
+    }
+
+    #[test]
+    fn work_mem_is_the_same_in_every_class() {
+        let p = PostgresqlProvider::new();
+        for mb in [128, 512, 1024, 2048, 4096, 8192] {
+            let params = p.params_for_resources(&ComputeResources::try_new(250, mb).unwrap());
+            assert_eq!(
+                params.get("work_mem").map(String::as_str),
+                Some("4MB"),
+                "{mb} MiB"
+            );
+        }
+    }
+
+    #[test]
+    fn default_args_leave_max_connections_to_the_engine() {
+        let def = PostgresqlProvider::new().definition();
         assert!(
-            override_pos > last_default,
-            "override must come after default"
+            !def.args.iter().any(|a| a.starts_with("max_connections=")),
+            "a pinned ceiling applies to every class and overrides postgresql.conf: {:?}",
+            def.args
         );
     }
 

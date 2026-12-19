@@ -1,5 +1,3 @@
-# PR workflow runs only after a repo admin approves the run.
-# Configure: Settings → Environments → "pr-validation" → Required reviewers (e.g. admins or a team).
 name: PR Build and Test
 
 on:
@@ -14,7 +12,11 @@ concurrency:
 
 jobs:
   build-and-test:
-    environment: pr-validation
+    permissions:
+      contents: read
+      actions: read
+    env:
+      FLATSHIFT_ENV_DROP: GITHUB_WORKFLOW
     strategy:
       fail-fast: false
       matrix:
@@ -24,13 +26,20 @@ jobs:
           - os: ${{ vars.HOSTED_RUNNERS_AVAILABLE == 'false' && 'macos-latest' || 'none' }}
     runs-on: ${{ matrix.os == 'ubuntu-latest' && fromJSON(vars.RUNNER_AMD64 || '"ubuntu-latest"') || matrix.os }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Put flatshift in front of cargo
+        if: runner.os == 'Linux'
+        uses: flatshift-dev/flatshift@1b226bb4fae6e613cd3e22a1cd9925854302dffe # v0.1.11
+        with:
+          mode: replay
+          remote-url: gha://flatshift
+
       - name: Cache cargo registry
-        uses: actions/cache@v5
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
@@ -38,10 +47,15 @@ jobs:
           key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
 
       - name: Cache cargo build
-        uses: actions/cache@v5
+        uses: actions/cache@v6
         with:
-          path: target
-          key: ${{ runner.os }}-cargo-build-target-${{ hashFiles('**/Cargo.lock') }}
+          path: target/debug
+          key: ${{ runner.os }}-cargo-build-target-debug-${{ hashFiles('**/Cargo.lock') }}
+
+      - name: Fetch crates outside flatshift
+        env:
+          FLATSHIFT_DISABLE: "1"
+        run: cargo fetch --locked
 
       - name: Build
         run: cargo build --locked --verbose
@@ -82,10 +96,73 @@ jobs:
           rm -f .cow-probe-src .cow-probe-dst
           echo "runner filesystem: $fs — no reflink, byte-copy path exercised" 
 
-      - name: Run tests
+      - name: Build tests
         if: matrix.os == 'ubuntu-latest'
-        run: cargo test --locked --verbose
+        run: cargo test --locked --workspace --no-run
+
+      - name: Run library unit tests
+        if: matrix.os == 'ubuntu-latest'
+        run: cargo test --locked --workspace --lib
+
+      - name: Run e2e_checkout_clickhouse tests
+        if: matrix.os == 'ubuntu-latest'
+        run: cargo test --locked --workspace --test e2e_checkout_clickhouse
+
+      - name: Run e2e_sqlite tests
+        if: matrix.os == 'ubuntu-latest'
+        run: cargo test --locked --workspace --test e2e_sqlite
+
+      - name: Run mcp_sqlite_no_runtime tests
+        if: matrix.os == 'ubuntu-latest'
+        run: cargo test --locked --workspace --test mcp_sqlite_no_runtime
+
+      - name: Run json_output tests
+        if: matrix.os == 'ubuntu-latest'
+        run: cargo test --locked --workspace --test json_output
+
+      - name: Run schema_extract_clickhouse tests
+        if: matrix.os == 'ubuntu-latest'
+        run: cargo test --locked --workspace --test schema_extract_clickhouse
+
+      - name: Run e2e_import_clickhouse_csv_gz tests
+        if: matrix.os == 'ubuntu-latest'
+        run: cargo test --locked --workspace --test e2e_import_clickhouse_csv_gz
+
+      - name: Run e2e_import_clickhouse_sql tests
+        if: matrix.os == 'ubuntu-latest'
+        run: cargo test --locked --workspace --test e2e_import_clickhouse_sql
+
+      - name: Run e2e_init_clickhouse tests
+        if: matrix.os == 'ubuntu-latest'
+        run: cargo test --locked --workspace --test e2e_init_clickhouse
+
+      - name: Run binary unit tests and the remaining integration tests
+        if: matrix.os == 'ubuntu-latest'
+        run: .github/scripts/cargo-test-rest.sh e2e_checkout_clickhouse e2e_sqlite mcp_sqlite_no_runtime json_output schema_extract_clickhouse e2e_import_clickhouse_csv_gz e2e_import_clickhouse_sql e2e_init_clickhouse
+
+      - name: Run doc tests
+        if: matrix.os == 'ubuntu-latest'
+        run: cargo test --locked --workspace --doc
 
       - name: Run tests (macOS/Windows)
         if: matrix.os != 'ubuntu-latest'
         run: cargo test --locked --verbose -- --skip clickhouse --skip postgres
+
+      - name: flatshift explain
+        if: always() && runner.os == 'Linux'
+        run: |
+          flatshift explain "cargo build" || true
+          flatshift explain "cargo clippy" || true
+          flatshift explain "cargo fmt" || true
+          flatshift explain "cargo test --locked --workspace --no-run" || true
+          flatshift explain "cargo test --locked --workspace --lib" || true
+          flatshift explain "cargo test --locked --workspace --test e2e_checkout_clickhouse" || true
+          flatshift explain "cargo test --locked --workspace --test e2e_sqlite" || true
+          flatshift explain "cargo test --locked --workspace --test mcp_sqlite_no_runtime" || true
+          flatshift explain "cargo test --locked --workspace --test json_output" || true
+          flatshift explain "cargo test --locked --workspace --test schema_extract_clickhouse" || true
+          flatshift explain "cargo test --locked --workspace --test e2e_import_clickhouse_csv_gz" || true
+          flatshift explain "cargo test --locked --workspace --test e2e_import_clickhouse_sql" || true
+          flatshift explain "cargo test --locked --workspace --test e2e_init_clickhouse" || true
+          flatshift explain "cargo test --locked --workspace --bins" || true
+          flatshift explain "cargo test --locked --workspace --doc" || true

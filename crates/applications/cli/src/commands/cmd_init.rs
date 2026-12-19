@@ -34,6 +34,7 @@ pub async fn init(
     platform: Option<String>,
     labels: std::collections::BTreeMap<String, String>,
     volume_bytes: Option<u64>,
+    params: std::collections::BTreeMap<String, String>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     tracing::trace!("Initializing Guepard environment at: {:?}", path);
 
@@ -143,6 +144,7 @@ pub async fn init(
                 // should get passes a declaration through the port instead.
                 resources: None,
                 volume_bytes,
+                params,
                 ..ProvisionSpec::default()
             },
         )
