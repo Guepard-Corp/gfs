@@ -137,9 +137,10 @@ gfs init --database-provider sqlite --database-version 3
 gfs init --database-provider duckdb-server --database-version 2.0 --from mydb.duckdb
 ```
 
-Close the file in every other program first; gfs refuses one that is in use. The
-original is left unchanged: from then on, applications connect to the server
-instead of opening the file.
+Close the file in every other program first. On Linux and macOS gfs refuses a file
+that another program is writing to, but it cannot see a program inside a virtual
+machine, such as a Docker Desktop container. The original is left unchanged: from
+then on, applications connect to the server instead of opening the file.
 
 ### 3. Check status
 

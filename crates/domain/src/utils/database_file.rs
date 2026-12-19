@@ -12,7 +12,8 @@ pub struct ClosedDatabaseFile {
 
 impl ClosedDatabaseFile {
     pub fn open(path: &Path, format: &DatabaseFile) -> Result<Self, String> {
-        let path = path.canonicalize().map_err(|e| e.to_string())?;
+        let given = path;
+        let path = given.canonicalize().map_err(|e| e.to_string())?;
         if !path.is_file() {
             return Err("it is not a regular file".into());
         }
@@ -26,16 +27,20 @@ impl ClosedDatabaseFile {
             return Err(format!("it is not a {} database", format.engine));
         }
 
-        let mut log = path.clone().into_os_string();
-        log.push(format.log_suffix);
-        let log = PathBuf::from(log);
-        if log.metadata().is_ok_and(|m| m.len() > 0) {
-            return Err(format!(
-                "'{}' holds changes that are not in the database file yet; open the database \
-                 with {}, run CHECKPOINT, close it, then try again",
-                log.display(),
-                format.engine
-            ));
+        // DuckDB 1.2 names the log after the symlink it was opened through, 1.5 after the real file.
+        for opened_as in [given, &path] {
+            let mut log = opened_as.as_os_str().to_owned();
+            log.push(format.log_suffix);
+            let log = PathBuf::from(log);
+            if log.metadata().is_ok_and(|m| m.len() > 0) {
+                return Err(format!(
+                    "'{}' holds changes that are not in the database file yet; open '{}' \
+                     with {}, run CHECKPOINT, close it, then try again",
+                    log.display(),
+                    opened_as.display(),
+                    format.engine
+                ));
+            }
         }
         Ok(Self { file, path })
     }
@@ -136,5 +141,23 @@ mod tests {
 
         std::fs::write(&log, "").unwrap();
         ClosedDatabaseFile::open(&path, &FORMAT).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_log_left_beside_a_symlink_or_beside_its_target_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = database(dir.path());
+        let link = dir.path().join("link.test");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        ClosedDatabaseFile::open(&link, &FORMAT).unwrap();
+
+        for name in ["link.test.wal", "mine.test.wal"] {
+            let log = dir.path().join(name);
+            std::fs::write(&log, "pending").unwrap();
+            let refused = ClosedDatabaseFile::open(&link, &FORMAT).unwrap_err();
+            assert!(refused.contains(name), "{refused}");
+            std::fs::remove_file(&log).unwrap();
+        }
     }
 }

@@ -367,7 +367,7 @@ impl<R: DatabaseProviderRegistry> InitRepositoryUseCase<R> {
                     .and_then(|c| c.database_file())
                     .ok_or_else(|| {
                         refuse(format!(
-                            "{} does not keep its database in one file",
+                            "starting from a file is not supported by {}",
                             resolved.name()
                         ))
                     })?;
@@ -405,6 +405,15 @@ impl<R: DatabaseProviderRegistry> InitRepositoryUseCase<R> {
             }
             _ => None,
         };
+        if let (Some(id), Some(source)) = (&pre_existing, &source_file) {
+            let refused = InitRepoError::SourceFile {
+                path: source.path().to_path_buf(),
+                reason: format!(
+                    "the instance '{id}' may already exist, and the copy would replace its database"
+                ),
+            };
+            return Err(self.roll_back(&path, None, refused).await);
+        }
         let is_copy = source_file.is_some()
             || provision.labels.get("gfs.role").map(String::as_str) == Some("clone");
         let mut provisioned = None;
@@ -2362,6 +2371,15 @@ mod tests {
         source: &std::path::Path,
         compute: Arc<MockCompute>,
     ) -> std::result::Result<(), InitRepoError> {
+        init_instance_from_file(repo, source, compute, None).await
+    }
+
+    async fn init_instance_from_file(
+        repo: &std::path::Path,
+        source: &std::path::Path,
+        compute: Arc<MockCompute>,
+        instance_name: Option<String>,
+    ) -> std::result::Result<(), InitRepoError> {
         InitRepositoryUseCase::new(
             Arc::new(GfsRepository::new()),
             Some(compute),
@@ -2378,6 +2396,7 @@ mod tests {
             None,
             ProvisionSpec {
                 seed: Some(DataSeed::File(source.to_path_buf())),
+                instance_name,
                 ..Default::default()
             },
         )
@@ -2442,6 +2461,27 @@ mod tests {
             assert!(!dir.path().join(".gfs").exists());
             assert_eq!(std::fs::read_to_string(&source).unwrap(), "MAGIC data");
         }
+    }
+
+    #[tokio::test]
+    async fn a_file_never_replaces_the_database_of_an_instance_that_already_existed() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("mine.test");
+        std::fs::write(&source, "MAGIC data").unwrap();
+        let compute = Arc::new(MockCompute::default());
+
+        let refused =
+            init_instance_from_file(dir.path(), &source, compute.clone(), Some("mock".into()))
+                .await
+                .unwrap_err();
+
+        assert!(
+            refused.to_string().contains("may already exist"),
+            "{refused}"
+        );
+        assert!(compute.provisioned_labels.lock().unwrap().is_none());
+        assert!(compute.removed.lock().unwrap().is_empty());
+        assert!(!dir.path().join(".gfs").exists());
     }
 
     #[tokio::test]
