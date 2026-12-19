@@ -83,11 +83,11 @@ const CATALOG_FILE: &str = "gfs-catalog";
 const CATALOG_SCRIPT: &str = r#"q() { MYSQL_PWD="$MYSQL_ROOT_PASSWORD" mysql -h 127.0.0.1 -u root -N -B -r --init-command="SET SESSION information_schema_stats_expiry = 0" "$@"; }
 catalog() {
   q -e "SELECT * FROM information_schema.SCHEMATA ORDER BY SCHEMA_NAME" &&
-  q -e "SELECT CONCAT('SHOW CREATE TABLE \`', REPLACE(TABLE_SCHEMA, '\`', '\`\`'), '\`.\`', REPLACE(TABLE_NAME, '\`', '\`\`'), '\`;') FROM information_schema.TABLES WHERE TABLE_TYPE = 'BASE TABLE' AND TABLE_SCHEMA NOT IN ('information_schema', 'performance_schema') AND NOT (TABLE_SCHEMA = 'mysql' AND TABLE_NAME IN ('general_log', 'slow_log')) ORDER BY TABLE_SCHEMA, TABLE_NAME" > /tmp/gfs-catalog.sql &&
-  q < /tmp/gfs-catalog.sql > /tmp/gfs-catalog.tables &&
-  sed 's/ AUTO_INCREMENT=[0-9]*//' /tmp/gfs-catalog.tables &&
-  q -e "SELECT CONCAT('SELECT * FROM \`mysql\`.\`', TABLE_NAME, '\`;') FROM information_schema.TABLES WHERE TABLE_SCHEMA = 'mysql' AND TABLE_TYPE = 'BASE TABLE' AND TABLE_NAME NOT IN ('innodb_table_stats', 'innodb_index_stats', 'gtid_executed', 'general_log', 'slow_log') ORDER BY TABLE_NAME" > /tmp/gfs-catalog.sql &&
-  q < /tmp/gfs-catalog.sql &&
+  q -e "SELECT CONCAT('SHOW CREATE TABLE \`', REPLACE(TABLE_SCHEMA, '\`', '\`\`'), '\`.\`', REPLACE(TABLE_NAME, '\`', '\`\`'), '\`;') FROM information_schema.TABLES WHERE TABLE_TYPE = 'BASE TABLE' AND TABLE_SCHEMA NOT IN ('information_schema', 'performance_schema') AND NOT (TABLE_SCHEMA = 'mysql' AND TABLE_NAME IN ('general_log', 'slow_log')) ORDER BY TABLE_SCHEMA, TABLE_NAME" > "$work/sql" &&
+  q < "$work/sql" > "$work/tables" &&
+  sed 's/ AUTO_INCREMENT=[0-9]*//' "$work/tables" &&
+  q -e "SELECT CONCAT('SELECT * FROM \`mysql\`.\`', TABLE_NAME, '\`;') FROM information_schema.TABLES WHERE TABLE_SCHEMA = 'mysql' AND TABLE_TYPE = 'BASE TABLE' AND TABLE_NAME NOT IN ('innodb_table_stats', 'innodb_index_stats', 'gtid_executed', 'general_log', 'slow_log') ORDER BY TABLE_NAME" > "$work/sql" &&
+  q < "$work/sql" &&
   q -e "SELECT * FROM information_schema.VIEWS ORDER BY TABLE_SCHEMA, TABLE_NAME" &&
   q -e "SELECT * FROM information_schema.ROUTINES ORDER BY ROUTINE_SCHEMA, ROUTINE_NAME, ROUTINE_TYPE" &&
   q -e "SELECT * FROM information_schema.PARAMETERS ORDER BY SPECIFIC_SCHEMA, SPECIFIC_NAME, ROUTINE_TYPE, ORDINAL_POSITION" &&
@@ -99,11 +99,13 @@ catalog() {
 }
 dir=$(q -e "SELECT @@GLOBAL.datadir") && [ -n "$dir" ] || exit 0
 record=unsettled
-lsn=$(settled) &&
+rm -f /tmp/gfs-catalog.sql /tmp/gfs-catalog.tables /tmp/gfs-catalog.out
+trap 'rm -rf "$work"' EXIT
+work=$(mktemp -d) && lsn=$(settled) &&
 [ "$(q -e "SELECT COUNT(*) FROM information_schema.INNODB_TRX WHERE trx_rows_modified > 0")" = 0 ] &&
-catalog > /tmp/gfs-catalog.out &&
+catalog > "$work/out" &&
 record="lsn $lsn
-catalog $(sha256sum < /tmp/gfs-catalog.out | cut -d ' ' -f 1)"
+catalog $(sha256sum < "$work/out" | cut -d ' ' -f 1)"
 printf '%s\n' "$record" > "$dir/gfs-catalog" && chown --reference="$dir/mysql.ibd" "$dir/gfs-catalog"
 exit 0"#;
 
@@ -1133,6 +1135,61 @@ mod tests {
         assert!(script.contains("sed 's/ AUTO_INCREMENT=[0-9]*//'"));
         assert!(script.contains("> \"$dir/gfs-catalog\""));
         assert!(script.ends_with("exit 0"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_catalog_leaves_no_copy_of_the_password_hashes_behind() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let (bin, tmp, data) = (
+            dir.path().join("bin"),
+            dir.path().join("tmp"),
+            dir.path().join("data"),
+        );
+        for d in [&bin, &tmp, &data] {
+            std::fs::create_dir(d).unwrap();
+        }
+        std::fs::write(data.join("mysql.ibd"), "").unwrap();
+        std::fs::write(tmp.join("gfs-catalog.out"), "left by an earlier version").unwrap();
+        let mysql = bin.join("mysql");
+        std::fs::write(
+            &mysql,
+            "#!/bin/sh\n\
+             case \"$*\" in\n\
+             *datadir*) echo \"$DATA\";;\n\
+             *INNODB_TRX*) echo 0;;\n\
+             *) echo hash;;\n\
+             esac\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&mysql, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let script = format!("settled() {{ echo 7; }}\n{CATALOG_SCRIPT}")
+            .replace("/tmp/", &format!("{}/", tmp.display()));
+        let status = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(script)
+            .env("DATA", &data)
+            .env("TMPDIR", &tmp)
+            .env("MYSQL_ROOT_PASSWORD", "pw")
+            .env(
+                "PATH",
+                format!(
+                    "{}:{}",
+                    bin.display(),
+                    std::env::var("PATH").unwrap_or_default()
+                ),
+            )
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let record = std::fs::read_to_string(data.join(CATALOG_FILE)).unwrap();
+        assert!(record.starts_with("lsn 7\ncatalog "), "{record}");
+        assert_eq!(
+            std::fs::read_dir(&tmp).unwrap().count(),
+            0,
+            "nothing may stay in /tmp"
+        );
     }
 
     /// Writes an InnoDB-shaped file: 16 KiB pages, each stamped with an LSN.
