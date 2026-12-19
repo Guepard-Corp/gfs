@@ -6,8 +6,9 @@ use gfs_domain::ports::compute::{
 };
 use gfs_domain::ports::database_provider::{
     ConnectionParams, ContainerProvider, DataFormat, DatabaseProvider, DatabaseProviderArg,
-    DatabaseProviderRegistry, ExportSpec, ImportSpec, InInstanceExport, InInstanceImport,
-    ProviderError, Result, SIGTERM, SchemaExtractionSpec, StdinCommand, SupportedFeature,
+    DatabaseProviderRegistry, ExportSpec, FailedImport, ImportSpec, InInstanceExport,
+    InInstanceImport, ProviderError, Result, SIGTERM, SchemaExtractionSpec, StdinCommand,
+    SupportedFeature,
 };
 use gfs_domain::utils::shell::shell_single_quote;
 
@@ -452,7 +453,7 @@ impl ContainerProvider for ElasticsearchProvider {
             definition: Self::tool_sidecar(params)?,
             command,
             input_filename: input_filename.to_string(),
-            atomic: false,
+            on_failure: FailedImport::DeletesWhatItCreated,
         })
     }
 
@@ -470,7 +471,7 @@ impl ContainerProvider for ElasticsearchProvider {
             "cat"
         };
         Ok(Some(InInstanceImport {
-            atomic: false,
+            on_failure: FailedImport::DeletesWhatItCreated,
             command: IMPORT_SCRIPT
                 .replace("@BULK@", BULK_AWK.trim_end())
                 .replace("@BASE_URL@", &shell_single_quote(IN_INSTANCE_BASE_URL))

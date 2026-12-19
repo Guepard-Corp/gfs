@@ -6,9 +6,9 @@ use std::sync::Arc;
 use gfs_domain::ports::compute::{ComputeDefinition, EnvVar, PortMapping};
 use gfs_domain::ports::database_provider::{
     ConnectionParams, ContainerProvider, DataFormat, DatabaseProvider, DatabaseProviderArg,
-    DatabaseProviderRegistry, ExportSpec, ImportSpec, InInstanceExport, InInstanceImport,
-    ProviderError, Result, RoleLogin, SIGTERM, SchemaExtractionSpec, StdinCommand,
-    SupportedFeature,
+    DatabaseProviderRegistry, ExportSpec, FailedImport, ImportSpec, InInstanceExport,
+    InInstanceImport, ProviderError, Result, RoleLogin, SIGTERM, SchemaExtractionSpec,
+    StdinCommand, SupportedFeature,
 };
 use gfs_domain::utils::shell::shell_single_quote;
 
@@ -488,7 +488,7 @@ impl ContainerProvider for ClickhouseProvider {
             definition: self.tool_sidecar(params, "/data"),
             command: Self::import_script(&client, &receive, format, input_filename)?,
             input_filename: input_filename.to_string(),
-            atomic: false,
+            on_failure: FailedImport::KeepsWhatWasLoaded,
         })
     }
 
@@ -509,7 +509,7 @@ impl ContainerProvider for ClickhouseProvider {
         };
         Ok(Some(InInstanceImport {
             command,
-            atomic: false,
+            on_failure: FailedImport::KeepsWhatWasLoaded,
         }))
     }
 

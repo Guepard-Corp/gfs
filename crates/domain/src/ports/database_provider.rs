@@ -185,12 +185,43 @@ pub struct ExportSpec {
     pub output_filename: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FailedImport {
+    AppliesNothing,
+    AppliesWhatTheScriptCommitted,
+    KeepsWhatWasLoaded,
+    DeletesWhatItCreated,
+}
+
+impl FailedImport {
+    pub fn describe(self) -> &'static str {
+        match self {
+            Self::AppliesNothing => {
+                "The import runs as one transaction, so none of the file was applied."
+            }
+            Self::AppliesWhatTheScriptCommitted => {
+                "The import runs as one transaction, so none of the file was applied, unless the \
+                 file has a COMMIT of its own: what ran up to its last COMMIT remains, and so \
+                 does each statement after it that succeeded."
+            }
+            Self::KeepsWhatWasLoaded => {
+                "What the import loaded before it stopped was applied and remains: this \
+                 database cannot load a file as one transaction."
+            }
+            Self::DeletesWhatItCreated => {
+                "Any index this import created was deleted again, except those named above as \
+                 not deleted."
+            }
+        }
+    }
+}
+
 /// A command that loads data inside the database's own container, reading the
 /// file from standard input.
 #[derive(Debug, Clone)]
 pub struct InInstanceImport {
     pub command: String,
-    pub atomic: bool,
+    pub on_failure: FailedImport,
 }
 
 /// A command that dumps data inside the database's own container, writing the
@@ -218,10 +249,7 @@ pub struct ImportSpec {
     pub command: String,
     /// Expected name of the input file inside `definition.data_dir`.
     pub input_filename: String,
-    /// Whether `command` loads the file as one transaction, so that a failure
-    /// leaves the database as it was. Decides what a failed import reports
-    /// about the statements that ran before the failure.
-    pub atomic: bool,
+    pub on_failure: FailedImport,
 }
 
 /// Sidecar spec for extracting schema metadata from a database.

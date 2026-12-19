@@ -4,8 +4,9 @@ use std::sync::Arc;
 use gfs_domain::ports::compute::{ComputeDefinition, EnvVar, InstanceProfile, PortMapping};
 use gfs_domain::ports::database_provider::{
     ConnectionParams, ContainerProvider, DataFormat, DatabaseProvider, DatabaseProviderArg,
-    DatabaseProviderRegistry, ExportSpec, ImportSpec, InInstanceExport, InInstanceImport,
-    ProviderError, Result, SIGTERM, SchemaExtractionSpec, StdinCommand, SupportedFeature,
+    DatabaseProviderRegistry, ExportSpec, FailedImport, ImportSpec, InInstanceExport,
+    InInstanceImport, ProviderError, Result, SIGTERM, SchemaExtractionSpec, StdinCommand,
+    SupportedFeature,
 };
 use gfs_domain::utils::shell::shell_single_quote;
 
@@ -419,7 +420,7 @@ impl ContainerProvider for MongodbProvider {
             definition: self.credentialed_sidecar(params)?,
             command,
             input_filename: input_filename.to_string(),
-            atomic: false,
+            on_failure: FailedImport::KeepsWhatWasLoaded,
         })
     }
 
@@ -436,7 +437,7 @@ impl ContainerProvider for MongodbProvider {
         };
         // `--archive` with no file reads the archive from standard input.
         Ok(Some(InInstanceImport {
-            atomic: false,
+            on_failure: FailedImport::KeepsWhatWasLoaded,
             command: format!(
                 "{SIDECAR_PASSWORD_FILE}mongorestore {IN_INSTANCE_TOOL_SERVER} {SIDECAR_CREDENTIALS} \
                  --archive{gzip} --stopOnError --nsExclude='admin.*' --nsExclude='config.*' --nsExclude='local.*'"

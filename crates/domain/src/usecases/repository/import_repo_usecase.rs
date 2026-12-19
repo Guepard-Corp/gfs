@@ -14,7 +14,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::model::config::GfsConfig;
 use crate::ports::compute::{Compute, ComputeError, InstanceId};
-use crate::ports::database_provider::{ConnectionParams, DatabaseProviderRegistry};
+use crate::ports::database_provider::{ConnectionParams, DatabaseProviderRegistry, FailedImport};
 use crate::repo_utils::repo_layout;
 
 // ---------------------------------------------------------------------------
@@ -250,7 +250,7 @@ impl<R: DatabaseProviderRegistry> ImportRepoUseCase<R> {
                     output.exit_code,
                     &output.stdout,
                     &output.stderr,
-                    in_instance.atomic,
+                    in_instance.on_failure,
                 ));
             }
             return Ok(ImportOutput {
@@ -297,7 +297,7 @@ impl<R: DatabaseProviderRegistry> ImportRepoUseCase<R> {
         }
 
         spec.definition.host_data_dir = Some(staging_dir.clone());
-        let atomic = spec.atomic;
+        let on_failure = spec.on_failure;
         // Channel the sidecar image to the database's configured version rather
         // than the provider's hardcoded default tag.
         spec.definition.image = crate::usecases::repository::task_image::task_image_for_version(
@@ -321,7 +321,7 @@ impl<R: DatabaseProviderRegistry> ImportRepoUseCase<R> {
                 output.exit_code,
                 &output.stdout,
                 &output.stderr,
-                atomic,
+                on_failure,
             ));
         }
 
@@ -345,24 +345,21 @@ fn input_filename_of(input_file: &Path) -> &str {
 /// A failed import's error: the tool's own message, and what the failure did
 /// to the database, which that message never says. A Kubernetes task returns
 /// its pod log as stdout, so stdout stands in when stderr is empty.
-fn task_failed(exit_code: i32, stdout: &str, stderr: &str, atomic: bool) -> ImportRepoError {
+fn task_failed(
+    exit_code: i32,
+    stdout: &str,
+    stderr: &str,
+    on_failure: FailedImport,
+) -> ImportRepoError {
     // A Kubernetes task's pod log arrives as stdout, with stderr empty.
     let said = if stderr.trim().is_empty() {
         stdout
     } else {
         stderr
     };
-    // Say what the failure did to the database: the tool's own error
-    // names the statement, never what else was loaded.
-    let applied = if atomic {
-        "The import runs as one transaction, so none of the file was applied."
-    } else {
-        "What the import loaded before it stopped was applied and remains: this \
-         database cannot load a file as one transaction."
-    };
     ImportRepoError::TaskFailed {
         exit_code,
-        stderr: format!("{}\n{applied}", said.trim_end()),
+        stderr: format!("{}\n{}", said.trim_end(), on_failure.describe()),
     }
 }
 
@@ -640,7 +637,7 @@ mod tests {
     }
 
     struct MockProvider {
-        atomic: bool,
+        on_failure: FailedImport,
     }
 
     impl DatabaseProvider for MockProvider {
@@ -708,7 +705,7 @@ mod tests {
         ) -> std::result::Result<Option<InInstanceImport>, ProviderError> {
             Ok(Some(InInstanceImport {
                 command: "load-from-stdin".into(),
-                atomic: self.atomic,
+                on_failure: self.on_failure,
             }))
         }
         fn import_spec(
@@ -735,7 +732,7 @@ mod tests {
                     },
                     command: "psql".into(),
                     input_filename: input_filename.to_string(),
-                    atomic: self.atomic,
+                    on_failure: self.on_failure,
                 })
             } else {
                 Err(ProviderError::UnsupportedFormat(format.to_string()))
@@ -751,7 +748,9 @@ mod tests {
         }
         fn get(&self, name: &str) -> Option<Arc<dyn DatabaseProvider>> {
             if name.eq_ignore_ascii_case("postgres") {
-                Some(Arc::new(MockProvider { atomic: true }))
+                Some(Arc::new(MockProvider {
+                    on_failure: FailedImport::AppliesNothing,
+                }))
             } else {
                 None
             }
@@ -764,15 +763,15 @@ mod tests {
         }
     }
 
-    /// Hands out a provider whose import cannot run as one transaction.
-    struct NonAtomicRegistry;
+    /// Hands out a provider whose failed import leaves this behind.
+    struct LeavingRegistry(FailedImport);
 
-    impl DatabaseProviderRegistry for NonAtomicRegistry {
+    impl DatabaseProviderRegistry for LeavingRegistry {
         fn register(&self, _: Arc<dyn DatabaseProvider>) -> RegistryResult<()> {
             Ok(())
         }
         fn get(&self, _: &str) -> Option<Arc<dyn DatabaseProvider>> {
-            Some(Arc::new(MockProvider { atomic: false }))
+            Some(Arc::new(MockProvider { on_failure: self.0 }))
         }
         fn list(&self) -> Vec<String> {
             vec!["postgres".into()]
@@ -964,7 +963,11 @@ mod tests {
     #[tokio::test]
     async fn a_failed_non_atomic_import_says_what_it_loaded_remains() {
         for streaming in [false, true] {
-            let message = failed_import_message(Arc::new(NonAtomicRegistry), streaming).await;
+            let message = failed_import_message(
+                Arc::new(LeavingRegistry(FailedImport::KeepsWhatWasLoaded)),
+                streaming,
+            )
+            .await;
             // Not "before the failure": an Elasticsearch bulk request applies the
             // documents after a rejected one too.
             assert!(
@@ -972,6 +975,21 @@ mod tests {
                 "{message}"
             );
             assert!(!message.contains("none of the file"), "{message}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_import_never_promises_more_than_the_provider_can_undo() {
+        for (leaves, says) in [
+            (
+                FailedImport::AppliesWhatTheScriptCommitted,
+                "unless the file has a COMMIT of its own",
+            ),
+            (FailedImport::DeletesWhatItCreated, "was deleted again"),
+        ] {
+            let message = failed_import_message(Arc::new(LeavingRegistry(leaves)), true).await;
+            assert!(message.contains(says), "{message}");
+            assert!(!message.contains("remains: this database"), "{message}");
         }
     }
 

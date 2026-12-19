@@ -12,8 +12,8 @@ use gfs_domain::ports::compute::{
 };
 use gfs_domain::ports::database_provider::{
     CloneSpec, ConnectionParams, ContainerProvider, DataFormat, DatabaseProvider,
-    DatabaseProviderArg, DatabaseProviderRegistry, ExportSpec, ImportSpec, InInstanceExport,
-    InInstanceImport, ProviderError, RemoteSource, Result, RoleLogin, SIGTERM,
+    DatabaseProviderArg, DatabaseProviderRegistry, ExportSpec, FailedImport, ImportSpec,
+    InInstanceExport, InInstanceImport, ProviderError, RemoteSource, Result, RoleLogin, SIGTERM,
     SchemaExtractionSpec, StdinCommand, SupportedFeature,
 };
 
@@ -267,6 +267,14 @@ fn published_image_profile() -> InstanceProfile {
             PUBLISHED_IMAGE_REPOSITORY,
         )),
         ..Default::default()
+    }
+}
+
+fn failed_import(format: &str) -> FailedImport {
+    if format == "sql" {
+        FailedImport::AppliesWhatTheScriptCommitted
+    } else {
+        FailedImport::AppliesNothing
     }
 }
 
@@ -1235,7 +1243,7 @@ impl ContainerProvider for PostgresqlProvider {
             definition: sidecar_definition(self.definition().image, password, SIDECAR_DATA_DIR),
             command,
             input_filename: input_filename.to_string(),
-            atomic: true,
+            on_failure: failed_import(format),
         })
     }
 
@@ -1259,7 +1267,7 @@ impl ContainerProvider for PostgresqlProvider {
         };
         Ok(Some(InInstanceImport {
             command,
-            atomic: true,
+            on_failure: failed_import(format),
         }))
     }
 
@@ -3614,12 +3622,20 @@ mod tests {
             "{}",
             csv.command
         );
+        assert_eq!(
+            [sql.on_failure, custom.on_failure, csv.on_failure],
+            [
+                FailedImport::AppliesWhatTheScriptCommitted,
+                FailedImport::AppliesNothing,
+                FailedImport::AppliesNothing,
+            ],
+            "only a script can commit on its own"
+        );
         for (import, stops) in [
             (&sql, "-v ON_ERROR_STOP=1"),
             (&custom, "--exit-on-error"),
             (&csv, "-v ON_ERROR_STOP=1"),
         ] {
-            assert!(import.atomic);
             for flag in [stops, "--single-transaction"] {
                 assert!(import.command.contains(flag), "{}", import.command);
             }

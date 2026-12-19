@@ -7,9 +7,9 @@ use std::sync::Arc;
 use gfs_domain::ports::compute::{ComputeDefinition, ComputeResources, EnvVar, PortMapping};
 use gfs_domain::ports::database_provider::{
     ConnectionParams, ContainerProvider, DataFormat, DatabaseProvider, DatabaseProviderArg,
-    DatabaseProviderRegistry, ExportSpec, ImportSpec, InInstanceExport, InInstanceImport,
-    ProviderError, Result, RoleLogin, SIGTERM, SchemaExtractionSpec, StdinCommand,
-    SupportedFeature,
+    DatabaseProviderRegistry, ExportSpec, FailedImport, ImportSpec, InInstanceExport,
+    InInstanceImport, ProviderError, Result, RoleLogin, SIGTERM, SchemaExtractionSpec,
+    StdinCommand, SupportedFeature,
 };
 use gfs_domain::utils::shell::shell_single_quote;
 
@@ -693,7 +693,7 @@ impl ContainerProvider for MysqlProvider {
                     shell_single_quote(&format!("/data/{input_filename}"))
                 ),
                 input_filename: input_filename.to_string(),
-                atomic: false,
+                on_failure: FailedImport::KeepsWhatWasLoaded,
             }),
             other => Err(ProviderError::UnsupportedFormat(other.to_string())),
         }
@@ -708,7 +708,7 @@ impl ContainerProvider for MysqlProvider {
         match format {
             "sql" => Ok(Some(InInstanceImport {
                 command: format!("{IN_INSTANCE_CLIENT} mysql {IN_INSTANCE_TARGET}"),
-                atomic: false,
+                on_failure: FailedImport::KeepsWhatWasLoaded,
             })),
             other => Err(ProviderError::UnsupportedFormat(other.to_string())),
         }

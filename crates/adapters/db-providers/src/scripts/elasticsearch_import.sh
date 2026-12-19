@@ -5,7 +5,8 @@ work="$(mktemp -d)"
 rollback() {
   [ "$1" -ne 0 ] && [ -f "$work/created" ] || return 0
   while IFS= read -r index; do
-    curl -sS -m 60 -o /dev/null -u "elastic:$ELASTIC_PASSWORD" -X DELETE "$base/$index" || true
+    curl -sS -f -m 60 -o /dev/null -u "elastic:$ELASTIC_PASSWORD" -X DELETE "$base/$index" ||
+      echo "index $index, which this import created, was not deleted" >&2
   done < "$work/created"
 }
 trap 'rollback $?; rm -rf "$work"' EXIT
