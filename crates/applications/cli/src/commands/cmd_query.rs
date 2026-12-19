@@ -169,8 +169,6 @@ fn run_client(
                  - Elasticsearch: install curl\n  \
                  - SQLite: install sqlite3 (only the interactive shell needs it; \
                    gfs itself uses a linked engine)\n  \
-                 - DuckDB: install the duckdb CLI (only the interactive shell needs \
-                   it; gfs itself uses a linked engine)\n  \
                  - DuckDB server: install a DuckDB 2.x CLI",
                 client_name
             )

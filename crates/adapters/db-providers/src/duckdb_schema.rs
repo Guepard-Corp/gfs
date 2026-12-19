@@ -1,9 +1,6 @@
-//! The SQL that captures a DuckDB schema, shared by the embedded `duckdb`
-//! provider (run in process) and `duckdb-server` (run inside its container), so
-//! the two cannot drift. Each query returns one `VARCHAR`.
+//! The SQL that captures a DuckDB schema, run inside the `duckdb-server`
+//! container. Each query returns one `VARCHAR`.
 
-/// Engine version of whatever DuckDB runs the query: the linked one in
-/// process, the server's own over Quack.
 pub(crate) const VERSION_QUERY: &str = "SELECT version()";
 
 /// The attached file's own schemas. `main` is flagged internal by DuckDB but
@@ -13,8 +10,7 @@ pub(crate) const VERSION_QUERY: &str = "SELECT version()";
 /// Every section is ONE `VARCHAR` holding a JSON array, built with
 /// `to_json(list(... ORDER BY ...))` rather than `json_group_array`, which is a
 /// macro and cannot take `ORDER BY`. The order is what keeps the schema hash
-/// stable when nothing changed. Shared with `duckdb-server`, which runs these
-/// same statements inside its container, so the two providers cannot drift.
+/// stable when nothing changed.
 pub(crate) const SCHEMAS_QUERY: &str = "\
 SELECT coalesce(to_json(list(json_object('id', id, 'name', schema_name, 'owner', schema_name) ORDER BY id)), '[]'::JSON)::VARCHAR
 FROM (SELECT row_number() OVER (ORDER BY schema_name) AS id, schema_name FROM duckdb_schemas()

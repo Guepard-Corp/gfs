@@ -129,7 +129,7 @@ pub fn zfs_recordsize_for(cfg: &GfsConfig) -> String {
     match provider.as_str() {
         // Columnar/analytical engines scan faster at 128K with no space
         // penalty under lz4 (measured: DuckDB and ClickHouse both).
-        "duckdb" | "duckdb-server" | "clickhouse" => "128K",
+        "duckdb-server" | "clickhouse" => "128K",
         _ => "16K",
     }
     .to_string()
@@ -620,7 +620,7 @@ mod tests {
     #[test]
     fn zfs_recordsize_defaults_per_provider() {
         assert_eq!(
-            zfs_recordsize_for(&config_with(Some("duckdb"), None)),
+            zfs_recordsize_for(&config_with(Some("duckdb-server"), None)),
             "128K"
         );
         assert_eq!(
@@ -644,7 +644,7 @@ mod tests {
     fn zfs_recordsize_explicit_override_wins_over_provider_default() {
         // Override beats both the duckdb and postgres defaults.
         assert_eq!(
-            zfs_recordsize_for(&config_with(Some("duckdb"), Some("16K"))),
+            zfs_recordsize_for(&config_with(Some("duckdb-server"), Some("16K"))),
             "16K"
         );
         assert_eq!(
@@ -653,7 +653,7 @@ mod tests {
         );
         // Blank/whitespace override is ignored (falls back to the default).
         assert_eq!(
-            zfs_recordsize_for(&config_with(Some("duckdb"), Some("  "))),
+            zfs_recordsize_for(&config_with(Some("duckdb-server"), Some("  "))),
             "128K"
         );
     }

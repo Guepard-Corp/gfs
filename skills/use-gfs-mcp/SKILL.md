@@ -12,7 +12,6 @@ GFS provides an MCP (Model Context Protocol) server for AI agent integration, en
 - PostgreSQL (versions 14-18)
 - MySQL (versions 8.0-8.1)
 - SQLite (version 3) — file-based; needs no container runtime
-- DuckDB (versions 1.5 and 2.0) — file-based; needs no container runtime. `export_database` and `import_database` are not supported for DuckDB
 - DuckDB server (`duckdb-server`, version 2.0) — container-backed, served over Quack
 
 With SQLite, `init`, `commit`, `log`, `status`, `checkout`, `extract_schema`,
@@ -233,10 +232,10 @@ workspace, with no host or port.
 
 The query runs inside the database's own container or pod, with the client its
 image ships: nothing has to be installed on the host, and client commands in the
-query (`\!`, `system`, mongosh JavaScript) cannot reach it. SQLite and
-the `duckdb` provider have no container: their queries run through the host's
-`sqlite3` (3.37 or later) or `duckdb` (1.5 or later) in safe mode, which refuses `ATTACH`,
-functions that read or write files, `VACUUM` on SQLite and every dot-command
+query (`\!`, `system`, mongosh JavaScript) cannot reach it. SQLite
+has no container: its queries run through the host's `sqlite3` (3.37 or later)
+in safe mode, which refuses `ATTACH`, functions that read or write files,
+`VACUUM` and every dot-command
 except `.databases`, `.dump`, `.headers`, `.indexes`, `.mode`, `.nullvalue`,
 `.schema`, `.separator`, `.tables` and `.width`.
 
