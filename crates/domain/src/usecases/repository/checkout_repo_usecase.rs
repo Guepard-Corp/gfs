@@ -230,10 +230,8 @@ impl<R: DatabaseProviderRegistry> CheckoutRepoUseCase<R> {
         // SELECT after a commit was enough to make the next checkout refuse.
         // The provider compares such a file against the commit's own copy.
         if let Some(provider) = &provider
-            && commit.snapshot_hash.len() > 2
-            && commit.snapshot_hash.is_char_boundary(2)
+            && let Ok(snapshot) = repo_layout::stored_snapshot_path(path, &commit.snapshot_hash)
         {
-            let snapshot = repo_layout::snapshot_path(path, &commit.snapshot_hash);
             changed.retain(|file| {
                 !provider.holds_same_data(file, &snapshot.join(file), &workspace.join(file))
             });

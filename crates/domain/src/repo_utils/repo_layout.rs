@@ -359,6 +359,15 @@ pub fn snapshot_path(repo_path: &Path, hash: &str) -> PathBuf {
         .join(rest)
 }
 
+pub fn stored_snapshot_path(repo_path: &Path, hash: &str) -> Result<PathBuf, RepoError> {
+    let (prefix, rest) = split_stored_hash("snapshot_hash", hash)?;
+    Ok(repo_path
+        .join(GFS_DIR)
+        .join(SNAPSHOTS_DIR)
+        .join(prefix)
+        .join(rest))
+}
+
 /// Returns the canonical path for the `.needs-repair` marker file associated
 /// with the workspace whose data directory is at `workspace_data_dir`.
 ///
@@ -620,17 +629,16 @@ pub fn split_object_hash(hash: &str) -> Result<(&str, &str), RepoError> {
 /// Split a hash read out of a stored object (a commit's `files_ref`,
 /// `snapshot_hash`, `schema_hash`) into its `<2>/<rest>` path parts.
 ///
-/// Refuses exactly what `split_at(2)` would panic on -- under two bytes, or byte
-/// 2 inside a character -- and nothing more, so a value that worked before still
-/// does: older repositories keep whatever their commits recorded. Such a value is
-/// not user input, so a bad one means the object holding it is damaged, and the
-/// error says that and names the field. Unguarded, a commit whose `files_ref`
-/// was `"a"` panicked a plain `gfs checkout main`.
+// Not limited to hex: older repositories keep whatever names their commits recorded.
 pub(crate) fn split_stored_hash<'a>(
     field: &str,
     hash: &'a str,
 ) -> Result<(&'a str, &'a str), RepoError> {
-    if !hash.is_char_boundary(2) {
+    let is_plain_name = hash.len() > 2
+        && hash
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'));
+    if !is_plain_name {
         return Err(RepoError::InvalidLayout(format!(
             "{field} '{}' is not an object hash; the object that records it is damaged",
             hash.escape_debug()
@@ -2881,12 +2889,21 @@ name = "test-repo"
     /// it is. A one-byte value panicked `gfs checkout`; it must be reported as a
     /// damaged object, naming the field.
     #[test]
-    fn a_stored_hash_too_short_to_shard_is_a_damaged_object_not_a_panic() {
+    fn a_stored_hash_that_is_not_a_plain_name_is_a_damaged_object() {
         let temp_dir = TempDir::new().unwrap();
         let repo_dir = temp_dir.path().join("repo");
         init_repo_layout(&repo_dir, None).unwrap();
 
-        for bad in ["a", "", "a\u{20ac}"] {
+        for bad in [
+            "a",
+            "",
+            "a\u{20ac}",
+            "aa",
+            "aa/etc/passwd",
+            "../x",
+            "aa../../x",
+            "aa\\x",
+        ] {
             match get_file_entries_by_ref(&repo_dir, bad) {
                 Err(RepoError::InvalidLayout(msg)) => assert!(msg.contains("files_ref"), "{msg}"),
                 other => {
