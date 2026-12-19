@@ -372,6 +372,13 @@ enum TopLevel {
         #[arg(long)]
         database_name: Option<String>,
 
+        /// Advanced: create-time block size for an embedded DuckDB database.
+        /// DuckDB fixes this when the file is created and cannot change it
+        /// later, so it is laid down at init. Must be a power
+        /// of two and at least 16384 (DuckDB's default is 262144); invalid
+        /// values are rejected by DuckDB. Ignored for other providers.
+        #[arg(long)]
+        duckdb_block_size: Option<u64>,
         /// Size of the database's data volume on the Kubernetes runtime (e.g.
         /// 20Gi). Default: GFS_K8S_PVC_SIZE_GI. It can be raised later with
         /// `gfs storage set-quota`.
@@ -1034,6 +1041,7 @@ where
                 database_user,
                 database_password,
                 database_name,
+                duckdb_block_size,
                 size,
                 params,
             } => {
@@ -1053,6 +1061,7 @@ where
                     None,
                     None,
                     Default::default(),
+                    duckdb_block_size,
                     size,
                     params.into_iter().collect(),
                 )
