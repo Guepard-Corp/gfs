@@ -14,7 +14,7 @@ use gfs_domain::ports::database_provider::{
 use gfs_domain::ports::repository::Repository;
 use gfs_domain::repo_utils::repo_layout;
 use gfs_domain::usecases::repository::init_repo_usecase::{
-    DatabaseCredentials, InitRepositoryUseCase, ProvisionSpec,
+    DataSeed, DatabaseCredentials, InitRepositoryUseCase, ProvisionSpec,
 };
 use gfs_domain::usecases::repository::status_repo_usecase::StatusRepoUseCase;
 use serde_json::json;
@@ -35,6 +35,7 @@ pub async fn init(
     labels: std::collections::BTreeMap<String, String>,
     volume_bytes: Option<u64>,
     params: std::collections::BTreeMap<String, String>,
+    from: Option<PathBuf>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     tracing::trace!("Initializing Guepard environment at: {:?}", path);
 
@@ -145,6 +146,7 @@ pub async fn init(
                 resources: None,
                 volume_bytes,
                 params,
+                seed: from.map(DataSeed::File),
                 ..ProvisionSpec::default()
             },
         )
