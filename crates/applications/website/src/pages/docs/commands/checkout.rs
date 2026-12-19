@@ -21,6 +21,8 @@ gfs checkout <BRANCH_NAME>"/>
             <h2>"Options"</h2>
             <ul>
                 <li><code>"-b"</code>" - Create a new branch and switch to it"</li>
+                <li><code>"--force"</code>" - Discard the uncommitted changes of the branch you check out"</li>
+                <li><code>"--path"</code>" - Path to the GFS repository root (default: current directory)"</li>
             </ul>
 
             <h2>"Description"</h2>
@@ -28,7 +30,7 @@ gfs checkout <BRANCH_NAME>"/>
             <ul>
                 <li>"Travel back to any previous database state"</li>
                 <li>"Switch between branches"</li>
-                <li>"Create new branches from the current state"</li>
+                <li>"Create new branches from the current commit"</li>
             </ul>
             <p>"When you checkout a commit or branch, GFS restores your database to that exact state."</p>
 
@@ -85,7 +87,8 @@ gfs checkout main
 
             <h2>"Important Notes"</h2>
             <ul>
-                <li>"Any uncommitted changes will be lost when checking out"</li>
+                <li>"Commit before you switch: a new branch starts from the last commit, without your uncommitted changes"</li>
+                <li>"GFS refuses to check out a branch whose workspace has uncommitted changes, because it would overwrite them. "<code>"--force"</code>" discards them"</li>
                 <li>"The database container is recreated during checkout"</li>
                 <li>"Active connections to the database will be closed"</li>
             </ul>
@@ -93,6 +96,7 @@ gfs checkout main
             <h2>"See Also"</h2>
             <ul>
                 <li><a href="/docs/commands/log">"gfs log"</a>" - View commit history to find commit hashes"</li>
+                <li><a href="/docs/commands/branch">"gfs branch"</a>" - List, delete, and restore branches"</li>
                 <li><a href="/docs/commands/commit">"gfs commit"</a>" - Save changes before checking out"</li>
                 <li><a href="/docs/commands/status">"gfs status"</a>" - Check current branch"</li>
                 <li><a href="/docs/commands/query">"gfs query"</a>" - Execute SQL or open interactive terminal"</li>

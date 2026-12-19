@@ -43,7 +43,7 @@ gfs schema diff <commit1> <commit2> [--pretty] [--json]"/>
 
             <h2>"Examples"</h2>
             <h3>"Extract schema from running database"</h3>
-            <CodeBlock code="gfs schema"/>
+            <CodeBlock code="gfs schema extract"/>
             <p>"Output:"</p>
             <pre><code>"{ \"version\": \"PostgreSQL 17\", \"schemas\": [\"public\"],\n  \"tables\": [{ \"name\": \"users\", \"schema\": \"public\" }], ... }"</code></pre>
 

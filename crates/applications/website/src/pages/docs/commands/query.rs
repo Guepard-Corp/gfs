@@ -22,11 +22,11 @@ gfs query"/>
             </ul>
 
             <h2>"Description"</h2>
-            <p>"The "<code>"query"</code>" command lets you interact with your GFS-managed database directly from the CLI. No separate database client (e.g. psql, mysql) is required."</p>
+            <p>"The "<code>"query"</code>" command lets you interact with your GFS-managed database directly from the CLI. On Docker and Kubernetes, it uses the client inside the database container."</p>
             <ul>
                 <li>"Execute ad-hoc SQL queries and see results in the terminal"</li>
                 <li>"Open an interactive terminal session when no query is provided"</li>
-                <li>"Works with PostgreSQL and MySQL (uses native client under the hood)"</li>
+                <li>"Works with every provider: SQL, or mongosh for MongoDB and HTTP requests for Elasticsearch"</li>
             </ul>
 
             <h2>"Examples"</h2>

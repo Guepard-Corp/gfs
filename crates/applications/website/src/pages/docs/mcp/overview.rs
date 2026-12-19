@@ -11,7 +11,7 @@ pub fn McpOverview() -> impl IntoView {
             <p>"The Model Context Protocol (MCP) is a standard that lets AI assistants and tools interact with external systems. GFS provides an MCP server so that Claude, Cursor, and other MCP clients can perform repository and compute operations without invoking the CLI directly."</p>
 
             <h2>"Available Tools"</h2>
-            <p>"The GFS MCP server exposes 13 tools that mirror the CLI:"</p>
+            <p>"The GFS MCP server exposes 14 tools that mirror the CLI:"</p>
             <ul>
                 <li><code>"list_providers"</code>" - List supported database providers and versions"</li>
                 <li><code>"status"</code>" - Repository and compute status (branch, container, connection)"</li>
@@ -25,6 +25,7 @@ pub fn McpOverview() -> impl IntoView {
                 <li><code>"query"</code>" - Execute SQL against the database"</li>
                 <li><code>"extract_schema"</code>" - Extract schema from running database"</li>
                 <li><code>"show_schema"</code>" - Show schema from a specific commit"</li>
+                <li><code>"user"</code>" - Manage database users and their privileges"</li>
                 <li><code>"diff_schema"</code>" - Compare schemas between two commits"</li>
             </ul>
 
@@ -32,7 +33,7 @@ pub fn McpOverview() -> impl IntoView {
             <p>"The server supports two modes:"</p>
             <ul>
                 <li><strong>"Stdio (default)"</strong>" - For direct client integration (Claude Desktop, Cursor). The client spawns "<code>"gfs mcp"</code>" and communicates over stdin/stdout."</li>
-                <li><strong>"HTTP"</strong>" - For daemon mode or remote access. Run "<code>"gfs mcp start"</code>" or "<code>"gfs mcp web"</code>" to listen on port 3000."</li>
+                <li><strong>"HTTP"</strong>" - For daemon mode. Run "<code>"gfs mcp start"</code>" or "<code>"gfs mcp web"</code>" to listen on port 3000."</li>
             </ul>
 
             <h2>"Repository Path"</h2>

@@ -21,7 +21,7 @@ pub fn CommandCompute() -> impl IntoView {
                 <li><code>"unpause"</code>" - Unpause the container"</li>
                 <li><code>"logs"</code>" - View container logs"</li>
                 <li><code>"reprovision"</code>" - Bring back a database whose container was lost, on its existing data"</li>
-                <li><code>"config <KEY> <VALUE>"</code>" - Read or write a compute config value"</li>
+                <li><code>"config <KEY> <VALUE>"</code>" - Set a compute config value"</li>
             </ul>
 
             <h2>"Logs Options"</h2>
@@ -33,9 +33,9 @@ pub fn CommandCompute() -> impl IntoView {
             </ul>
 
             <h2>"Compute Config Keys"</h2>
-            <p>"Use "<code>"gfs compute config <KEY> <VALUE>"</code>" to update runtime settings. Changes take effect after "<code>"gfs compute restart"</code>"."</p>
+            <p>"Use "<code>"gfs compute config <KEY> <VALUE>"</code>" to update runtime settings. A change takes effect when the container is rebuilt, for example when you switch to another branch. "<code>"gfs compute restart"</code>" does not apply it."</p>
             <ul>
-                <li><code>"db.port"</code>" - Host port bound to the database container (e.g., "<code>"5432"</code>"). Useful when you need the database reachable on a fixed port."</li>
+                <li><code>"db.port"</code>" - Host port bound to the database container (e.g., "<code>"5432"</code>"). To have a fixed port from the start, pass "<code>"--port"</code>" to "<code>"gfs init"</code>"."</li>
             </ul>
 
             <h2>"Examples"</h2>
@@ -44,9 +44,6 @@ pub fn CommandCompute() -> impl IntoView {
 
             <h3>"View recent logs"</h3>
             <CodeBlock code="gfs compute logs --tail 50"/>
-
-            <h3>"Change the host port and apply it"</h3>
-            <CodeBlock code={"gfs compute config db.port 5432\ngfs compute restart"}/>
 
             <h3>"Recover from a deleted container"</h3>
             <p>"Rebuilds the container on the data of the current workspace, with the settings the repository recorded. Uncommitted changes are kept."</p>

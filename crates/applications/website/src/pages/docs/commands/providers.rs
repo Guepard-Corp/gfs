@@ -18,7 +18,7 @@ pub fn CommandProviders() -> impl IntoView {
             <h3>"List all providers"</h3>
             <CodeBlock code="gfs providers"/>
             <p>"Output:"</p>
-            <pre><code>"  database_provider    | version                        | features                                          \n  ---------------------+--------------------------------+---------------------------------------------------\n  clickhouse           | 24.8.14.39                     | schema, import                                    \n  elasticsearch        | 8.15.3                         | schema, import, export                            \n  mongodb              | 7.0                            | schema, import, export                            \n  mysql                | 8.0, 8.1                       | tls, schema, masking, backup, import              \n  postgres             | 14, 15, 16, 17, 18             | tls, schema, masking, auto-scaling, performance...\n\n  Images are pulled from Docker Hub by default."</code></pre>
+            <pre><code>"  database_provider | version            | features\n  ------------------+--------------------+-------------------------------\n  clickhouse        | 24.8.14.39         | schema, import\n  duckdb-server     | 2.0                | schema\n  elasticsearch     | 8.15.3             | schema, import, export\n  mongodb           | 7.0                | schema, import, export\n  mysql             | 8.0, 8.1           | tls, schema, masking, backup,…\n  postgres          | 14, 15, 16, 17, 18 | tls, schema, masking, auto-sc…\n  sqlite            | 3                  | schema, export, import"</code></pre>
 
             <h3>"Show details for a specific provider"</h3>
             <CodeBlock code="gfs providers postgres"/>
@@ -52,6 +52,19 @@ pub fn CommandProviders() -> impl IntoView {
             <ul>
                 <li><strong>"Versions:"</strong>" 8.15.3"</li>
                 <li><strong>"Features:"</strong>" Schema extraction (indices and mapped field paths), schema-aware history, bulk file import and export with mappings, HTTP queries such as GET /_cat/indices"</li>
+            </ul>
+
+            <h3>"SQLite"</h3>
+            <ul>
+                <li><strong>"Versions:"</strong>" 3"</li>
+                <li><strong>"Features:"</strong>" Schema extraction, SQL import and export. The database is a file: no container and no server, so "<code>"gfs compute"</code>" and "<code>"gfs user"</code>" do not apply"</li>
+            </ul>
+
+            <h3>"DuckDB"</h3>
+            <ul>
+                <li><strong>"Provider name:"</strong>" "<code>"duckdb-server"</code></li>
+                <li><strong>"Versions:"</strong>" 2.0"</li>
+                <li><strong>"Features:"</strong>" Schema extraction, and DuckDB 2.0 served over its Quack protocol from a container"</li>
             </ul>
 
             <h2>"Use Case"</h2>

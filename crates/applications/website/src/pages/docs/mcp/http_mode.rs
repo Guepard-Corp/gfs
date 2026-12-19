@@ -6,7 +6,7 @@ pub fn McpHttpMode() -> impl IntoView {
     view! {
         <div>
             <h1>"HTTP Mode"</h1>
-            <p class="lead">"Run the GFS MCP server over HTTP for daemon mode or remote access."</p>
+            <p class="lead">"Run the GFS MCP server over HTTP, as a daemon or in the foreground. It listens on 127.0.0.1 only."</p>
 
             <h2>"Daemon Mode"</h2>
             <p>"Start the MCP server as a background daemon:"</p>
@@ -33,8 +33,7 @@ gfs mcp web --port 8080"/>
 
             <h2>"Use Cases"</h2>
             <ul>
-                <li>"CI/CD pipelines - Call MCP tools from scripts"</li>
-                <li>"Remote management - Access from another machine on the network"</li>
+                <li>"CI/CD pipelines - Call MCP tools from scripts on the same machine"</li>
                 <li>"Custom tooling - Build UIs or integrations on top of the HTTP API"</li>
             </ul>
 

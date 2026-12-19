@@ -78,7 +78,7 @@ pub fn CommandClone() -> impl IntoView {
                 <li>"Plain CRUD (SELECT/INSERT/UPDATE/DELETE) needs no application change, and cloned tables are real tables: indexes and writes behave normally."</li>
                 <li>"Rows are frozen locally once read, written or warmed, and stop tracking the remote; untouched rows still reflect the live source. So it is a lazy working copy, not a snapshot or a follower: if the remote changes, fetched and untouched rows can be from different points in time."</li>
                 <li>"Foreign keys are dropped on the clone: rows arrive lazily table by table (a child can land before its parent), and the source already enforced them."</li>
-                <li>"Tables with no primary key or unique index are skipped."</li>
+                <li>"Tables with no primary key or unique index are copied in full when you clone, instead of on first read."</li>
                 <li>"Tables whose types need an extension the local image lacks are skipped - pass "<code>"--image"</code>" with an image that ships it."</li>
                 <li>"Auto-increment works locally (sequences start past the remote max, so no key collisions)."</li>
                 <li>"There is deliberately no "<code>"gfs push"</code>" and never will be: the source is read-only by hard rule. "<a href="/docs/commands/fetch">"gfs fetch"</a>" and "<a href="/docs/commands/pull">"gfs pull"</a>" are the sync verbs that do exist."</li>

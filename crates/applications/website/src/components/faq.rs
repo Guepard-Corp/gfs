@@ -11,7 +11,7 @@ pub fn Faq() -> impl IntoView {
     let faqs = vec![
         FaqItem {
             question: "What databases does GFS support?",
-            answer: "GFS currently supports PostgreSQL (versions 14-18) and MySQL (versions 8.0-8.1).",
+            answer: "PostgreSQL (14-18), MySQL (8.0-8.1), SQLite (3), DuckDB (2.0), MongoDB (7.0), ClickHouse (24.8) and Elasticsearch (8.15). Run `gfs providers` to list them.",
         },
         FaqItem {
             question: "Is GFS ready for production?",
@@ -19,15 +19,15 @@ pub fn Faq() -> impl IntoView {
         },
         FaqItem {
             question: "How does GFS work?",
-            answer: "GFS uses Docker to manage isolated database environments and creates snapshots of your database state at each commit, allowing you to travel through history and work with branches just like Git.",
+            answer: "GFS runs each database in its own container (SQLite needs none) and creates snapshots of your database state at each commit, allowing you to travel through history and work with branches just like Git.",
         },
         FaqItem {
             question: "Do I need Docker?",
-            answer: "Yes, Docker is required to run GFS as it manages database containers for isolation and versioning.",
+            answer: "Yes, or Podman, for every database except SQLite, which is a file GFS opens directly. GFS can also run databases on Kubernetes.",
         },
         FaqItem {
             question: "Can I use GFS with my existing database?",
-            answer: "GFS creates and manages its own database instances. You can import data from existing databases into a GFS-managed repository.",
+            answer: "GFS creates and manages its own database instances. Import a dump with `gfs import`, or clone a remote PostgreSQL database with `gfs lazy clone` (experimental), which never writes to it.",
         },
         FaqItem {
             question: "Is GFS open source?",

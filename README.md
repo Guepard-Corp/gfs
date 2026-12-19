@@ -72,7 +72,7 @@ AI coding agents are powerful but dangerous around databases. A single bad migra
 GFS makes agent-driven database work safe by default:
 
 - **Every change is a commit.** If an agent makes a mistake, roll back in one command.
-- **Branches are free.** Let agents experiment on an isolated branch, then merge only what works.
+- **Branches are free.** Let agents experiment on an isolated branch, then keep only what works.
 - **MCP integration.** Agents interact with GFS natively through the Model Context Protocol, no shell wrappers needed.
 - **Less token waste.** Import, export, and query operations run through GFS instead of the agent generating boilerplate SQL.
 
@@ -86,6 +86,9 @@ GFS makes agent-driven database work safe by default:
 - **MySQL** (versions 8.0-8.1)
 - **SQLite** (version 3) — embedded, so no container runtime is required
 - **DuckDB** (`duckdb-server`, version 2.0) — DuckDB 2.0 served over its Quack protocol in a container
+- **MongoDB** (version 7.0)
+- **ClickHouse** (version 24.8)
+- **Elasticsearch** (version 8.15)
 
 Run `gfs providers` to see all available providers and their supported versions.
 
@@ -640,6 +643,7 @@ Switch to a different commit or branch.
 gfs checkout <commit_hash>       # Checkout a specific commit
 gfs checkout -b <branch_name>   # Create and checkout a new branch
 gfs checkout <branch_name>      # Checkout an existing branch
+gfs checkout --force <branch>   # Same, discarding its uncommitted changes
 ```
 
 ### `gfs query`
