@@ -101,32 +101,11 @@ impl<R: DatabaseProviderRegistry> ExportRepoUseCase<R> {
                 path.join(&dir)
             };
 
-            // Validate: canonicalize if exists, otherwise validate path structure
-            if resolved_output.exists() {
-                let canonical_output = std::fs::canonicalize(&resolved_output).map_err(|e| {
-                    ExportRepoError::Config(format!("cannot canonicalize output dir: {e}"))
-                })?;
-                if !canonical_output.starts_with(&canonical_path) {
-                    return Err(ExportRepoError::Config(format!(
-                        "output directory must be within repository: {}",
-                        dir.display()
-                    )));
-                }
-            } else {
-                // For non-existent paths the path can't be canonicalized directly.
-                // Canonicalize the nearest existing ancestor (usually the repo root itself)
-                // to resolve symlinks (e.g. /tmp → /private/tmp on macOS) before comparing.
-                let canonical_output = resolved_output
-                    .parent()
-                    .and_then(|p| std::fs::canonicalize(p).ok())
-                    .map(|p| p.join(resolved_output.file_name().unwrap_or_default()))
-                    .unwrap_or(resolved_output.clone());
-                if !canonical_output.starts_with(&canonical_path) {
-                    return Err(ExportRepoError::Config(format!(
-                        "output directory must be within repository: {}",
-                        dir.display()
-                    )));
-                }
+            if !resolves_within(&resolved_output, &canonical_path) {
+                return Err(ExportRepoError::Config(format!(
+                    "output directory must be within repository: {}",
+                    dir.display()
+                )));
             }
             resolved_output
         } else {
@@ -209,15 +188,29 @@ impl<R: DatabaseProviderRegistry> ExportRepoUseCase<R> {
             std::fs::create_dir_all(&output_dir)
                 .map_err(|e| ExportRepoError::Config(format!("cannot create output dir: {e}")))?;
             let file_path = output_dir.join(&in_instance.output_filename);
+            let partial = output_dir.join(format!(
+                ".{}.{}.partial",
+                in_instance.output_filename,
+                crate::utils::credential_env::generate_password()
+                    .map_err(|e| ExportRepoError::Config(format!("cannot name a file: {e}")))?
+            ));
             let output = self
                 .compute
-                .exec_streaming(&instance_id, &in_instance.command, None, Some(&file_path))
+                .exec_streaming(&instance_id, &in_instance.command, None, Some(&partial))
                 .await;
             let output = match output {
-                Ok(o) if o.exit_code == 0 => o,
+                Ok(o) if o.exit_code == 0 => {
+                    if let Err(e) = std::fs::rename(&partial, &file_path) {
+                        let _ = std::fs::remove_file(&partial);
+                        return Err(ExportRepoError::Config(format!(
+                            "cannot move the finished export to {}: {e}",
+                            file_path.display()
+                        )));
+                    }
+                    o
+                }
                 failed => {
-                    // A dump cut short must not be left where a good one is expected.
-                    let _ = std::fs::remove_file(&file_path);
+                    let _ = std::fs::remove_file(&partial);
                     let o = failed?;
                     return Err(ExportRepoError::TaskFailed {
                         exit_code: o.exit_code,
@@ -288,6 +281,17 @@ impl<R: DatabaseProviderRegistry> ExportRepoUseCase<R> {
             stderr: output.stderr,
         })
     }
+}
+
+fn resolves_within(path: &Path, root: &Path) -> bool {
+    let Some(existing) = path.ancestors().find(|p| p.symlink_metadata().is_ok()) else {
+        return false;
+    };
+    let only_names_follow = path.strip_prefix(existing).is_ok_and(|rest| {
+        rest.components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)))
+    });
+    only_names_follow && std::fs::canonicalize(existing).is_ok_and(|p| p.starts_with(root))
 }
 
 // ---------------------------------------------------------------------------
@@ -688,6 +692,63 @@ mod tests {
             !out.join("export.sql").exists(),
             "the partial dump must be removed"
         );
+    }
+
+    #[tokio::test]
+    async fn a_failed_streaming_export_keeps_the_previous_export() {
+        let dir = tempfile::tempdir().unwrap();
+        repo_on_kubernetes(dir.path());
+        let out = dir.path().join("out");
+        std::fs::create_dir(&out).unwrap();
+        std::fs::write(out.join("export.sql"), "last good dump").unwrap();
+        let compute = Arc::new(MockCompute {
+            exit_code: 1,
+            streaming: true,
+            stream_stdout: b"-- half".to_vec(),
+            ..Default::default()
+        });
+        let usecase = ExportRepoUseCase::new(compute, Arc::new(MockRegistry));
+        let result = usecase.run(dir.path(), Some(out.clone()), "sql").await;
+        assert!(matches!(result, Err(ExportRepoError::TaskFailed { .. })));
+        assert_eq!(
+            std::fs::read_to_string(out.join("export.sql")).unwrap(),
+            "last good dump"
+        );
+        assert_eq!(
+            std::fs::read_dir(&out).unwrap().count(),
+            1,
+            "nothing partial is left"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_output_directory_outside_the_repository_is_refused_and_not_created() {
+        let parent = tempfile::tempdir().unwrap();
+        let repo = parent.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        repo_on_kubernetes(&repo);
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(parent.path().join("later"), repo.join("dangling")).unwrap();
+        for outside in [
+            "../escaped",
+            "nope/../../escaped",
+            "nope/deeper/../../../escaped",
+            #[cfg(unix)]
+            "dangling/x",
+        ] {
+            let usecase =
+                ExportRepoUseCase::new(Arc::new(MockCompute::default()), Arc::new(MockRegistry));
+            let result = usecase.run(&repo, Some(outside.into()), "sql").await;
+            assert!(
+                matches!(result, Err(ExportRepoError::Config(_))),
+                "{outside}"
+            );
+            assert!(!parent.path().join("escaped").exists(), "{outside}");
+        }
+        let usecase =
+            ExportRepoUseCase::new(Arc::new(MockCompute::default()), Arc::new(MockRegistry));
+        let nested = usecase.run(&repo, Some("a/new/dir".into()), "sql").await;
+        assert!(nested.is_ok(), "a new nested directory is still accepted");
     }
 
     /// A Kubernetes task's pod log arrives as stdout: a sidecar failure with
