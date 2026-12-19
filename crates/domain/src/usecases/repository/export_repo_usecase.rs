@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::model::config::GfsConfig;
+use crate::model::layout::GFS_DIR;
 use crate::ports::compute::{Compute, ComputeError, InstanceId};
 use crate::ports::database_provider::{ConnectionParams, DatabaseProviderRegistry};
 use crate::repo_utils::repo_layout;
@@ -101,7 +102,7 @@ impl<R: DatabaseProviderRegistry> ExportRepoUseCase<R> {
                 path.join(&dir)
             };
 
-            if !resolves_within(&resolved_output, &canonical_path) {
+            if !repo_layout::resolves_within(&resolved_output, &canonical_path) {
                 return Err(ExportRepoError::Config(format!(
                     "output directory must be within repository: {}",
                     dir.display()
@@ -109,7 +110,12 @@ impl<R: DatabaseProviderRegistry> ExportRepoUseCase<R> {
             }
             resolved_output
         } else {
-            path.join(".gfs").join("exports")
+            let exports = path.join(GFS_DIR).join("exports");
+            if path.join(GFS_DIR).exists() {
+                repo_layout::refuse_outside_store(path, "exports", &exports)
+                    .map_err(|e| ExportRepoError::Config(e.to_string()))?;
+            }
+            exports
         };
 
         let provider_name = config
@@ -144,13 +150,19 @@ impl<R: DatabaseProviderRegistry> ExportRepoUseCase<R> {
 
             std::fs::create_dir_all(&output_dir)
                 .map_err(|e| ExportRepoError::Config(format!("cannot create output dir: {e}")))?;
-            let file_path = output_dir.join(filename);
-            engine.export(&params, format, &file_path).map_err(|e| {
-                ExportRepoError::TaskFailed {
+            let file_path = output_dir.join(&filename);
+            let staging = create_staging_dir(&output_dir)?;
+            let exported = engine
+                .export(&params, format, &staging.join(&filename))
+                .map_err(|e| ExportRepoError::TaskFailed {
                     exit_code: 1,
                     stderr: e.to_string(),
-                }
-            })?;
+                })
+                .and_then(|()| publish(&staging, &output_dir));
+            if let Err(e) = std::fs::remove_dir_all(&staging) {
+                tracing::warn!(error = %e, "could not remove {}", staging.display());
+            }
+            exported?;
 
             return Ok(ExportOutput {
                 file_path,
@@ -246,13 +258,11 @@ impl<R: DatabaseProviderRegistry> ExportRepoUseCase<R> {
         // 5. Point the sidecar volume mount at the host output directory.
         std::fs::create_dir_all(&output_dir)
             .map_err(|e| ExportRepoError::Config(format!("cannot create output dir: {e}")))?;
-        let staging = output_dir.join(format!(
-            ".export.{}.partial",
-            crate::utils::credential_env::generate_password()
-                .map_err(|e| ExportRepoError::Config(format!("cannot name a directory: {e}")))?
-        ));
-        std::fs::create_dir(&staging)
-            .map_err(|e| ExportRepoError::Config(format!("cannot create output dir: {e}")))?;
+        let staging = create_staging_dir(&output_dir)?;
+        // The sidecar may run as a user that can write to the output directory only by its mode.
+        if let Ok(output_mode) = std::fs::metadata(&output_dir) {
+            let _ = std::fs::set_permissions(&staging, output_mode.permissions());
+        }
         spec.definition.host_data_dir = Some(staging.clone());
         // Channel the sidecar image to the database's configured version rather
         // than the provider's hardcoded default tag.
@@ -267,19 +277,14 @@ impl<R: DatabaseProviderRegistry> ExportRepoUseCase<R> {
             .run_task(&spec.definition, &spec.command, Some(&instance_id))
             .await;
         let published = match &output {
-            Ok(o) if o.exit_code == 0 => move_files(&staging, &output_dir),
+            Ok(o) if o.exit_code == 0 => publish(&staging, &output_dir),
             _ => Ok(()),
         };
         if let Err(e) = std::fs::remove_dir_all(&staging) {
             tracing::warn!(error = %e, "could not remove {}", staging.display());
         }
         let output = output?;
-        published.map_err(|e| {
-            ExportRepoError::Config(format!(
-                "cannot move the finished export to {}: {e}",
-                output_dir.display()
-            ))
-        })?;
+        published?;
 
         // 7. Check exit code. A Kubernetes task returns its pod log as stdout,
         // so stdout stands in when stderr is empty.
@@ -304,23 +309,32 @@ impl<R: DatabaseProviderRegistry> ExportRepoUseCase<R> {
     }
 }
 
+fn create_staging_dir(output_dir: &Path) -> Result<PathBuf, ExportRepoError> {
+    let staging = output_dir.join(format!(
+        ".export.{}.partial",
+        crate::utils::credential_env::generate_password()
+            .map_err(|e| ExportRepoError::Config(format!("cannot name a directory: {e}")))?
+    ));
+    std::fs::create_dir(&staging)
+        .map_err(|e| ExportRepoError::Config(format!("cannot create output dir: {e}")))?;
+    Ok(staging)
+}
+
+fn publish(staging: &Path, output_dir: &Path) -> Result<(), ExportRepoError> {
+    move_files(staging, output_dir).map_err(|e| {
+        ExportRepoError::Config(format!(
+            "cannot move the finished export to {}: {e}",
+            output_dir.display()
+        ))
+    })
+}
+
 fn move_files(from: &Path, to: &Path) -> std::io::Result<()> {
     for entry in std::fs::read_dir(from)? {
         let entry = entry?;
         std::fs::rename(entry.path(), to.join(entry.file_name()))?;
     }
     Ok(())
-}
-
-fn resolves_within(path: &Path, root: &Path) -> bool {
-    let Some(existing) = path.ancestors().find(|p| p.symlink_metadata().is_ok()) else {
-        return false;
-    };
-    let only_names_follow = path.strip_prefix(existing).is_ok_and(|rest| {
-        rest.components()
-            .all(|c| matches!(c, std::path::Component::Normal(_)))
-    });
-    only_names_follow && std::fs::canonicalize(existing).is_ok_and(|p| p.starts_with(root))
 }
 
 // ---------------------------------------------------------------------------
@@ -337,7 +351,6 @@ mod tests {
     use async_trait::async_trait;
 
     use crate::model::config::{EnvironmentConfig, RuntimeConfig};
-    use crate::model::layout::GFS_DIR;
     use crate::ports::compute::{
         Compute, ComputeDefinition, InstanceId, InstanceState, InstanceStatus, StartOptions,
     };
@@ -349,6 +362,7 @@ mod tests {
 
     #[derive(Default)]
     struct MockCompute {
+        mounted_permissions: std::sync::Mutex<Option<std::fs::Permissions>>,
         exit_code: i32,
         /// Streams the way the Kubernetes runtime does.
         streaming: bool,
@@ -506,6 +520,8 @@ mod tests {
             _: Option<&InstanceId>,
         ) -> crate::ports::compute::Result<crate::ports::compute::ExecOutput> {
             if let Some(dir) = &definition.host_data_dir {
+                *self.mounted_permissions.lock().unwrap() =
+                    Some(std::fs::metadata(dir).unwrap().permissions());
                 std::fs::write(dir.join("export.sql"), &self.stream_stdout).unwrap();
             }
             self.ran_task
@@ -775,6 +791,42 @@ mod tests {
             );
             assert_eq!(std::fs::read_dir(&out).unwrap().count(), 1);
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_sidecar_running_as_another_user_can_write_where_the_output_directory_lets_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        repo_on_kubernetes(dir.path());
+        let out = dir.path().join("out");
+        std::fs::create_dir(&out).unwrap();
+        std::fs::set_permissions(&out, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let compute = Arc::new(MockCompute::default());
+
+        ExportRepoUseCase::new(compute.clone(), Arc::new(MockRegistry))
+            .run(dir.path(), Some(out), "sql")
+            .await
+            .unwrap();
+
+        let mounted = compute.mounted_permissions.lock().unwrap().clone().unwrap();
+        assert_eq!(mounted.mode() & 0o777, 0o777);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_default_output_directory_is_refused_when_it_links_outside_the_repository() {
+        let repo = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        repo_on_kubernetes(repo.path());
+        std::os::unix::fs::symlink(outside.path(), repo.path().join(".gfs/exports")).unwrap();
+        let usecase =
+            ExportRepoUseCase::new(Arc::new(MockCompute::default()), Arc::new(MockRegistry));
+
+        let result = usecase.run(repo.path(), None, "sql").await;
+
+        assert!(matches!(result, Err(ExportRepoError::Config(_))));
+        assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 0);
     }
 
     #[tokio::test]

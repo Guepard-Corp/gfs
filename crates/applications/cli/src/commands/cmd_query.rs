@@ -65,7 +65,7 @@ pub async fn run(
             );
         }
         let params = repo_layout::local_connection_params(&repo_path)
-            .context("failed to resolve the active workspace")?;
+            .map_err(|e| anyhow::anyhow!("failed to resolve the active workspace: {e}"))?;
         return run_client(&*provider, &params, query.as_deref());
     }
 

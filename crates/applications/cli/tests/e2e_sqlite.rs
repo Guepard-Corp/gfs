@@ -853,6 +853,55 @@ fn commits_under_a_concurrent_writer_capture_only_whole_transactions() {
     );
 }
 
+#[test]
+fn an_export_replaces_a_planted_link_instead_of_writing_through_it() {
+    let _serial = serial();
+    let repo = tempdir().unwrap();
+    let outside = tempdir().unwrap();
+    let victim = outside.path().join("profile");
+    fs::write(&victim, "untouched").unwrap();
+    init_sqlite(repo.path());
+    exec_sql(repo.path(), "CREATE TABLE t(a)");
+    let exports = repo.path().join(".gfs/exports");
+    fs::create_dir_all(&exports).unwrap();
+    let dump = exports.join("export.sql");
+    std::os::unix::fs::symlink(&victim, &dump).unwrap();
+
+    let (ok, _, stderr) = cli_runner::run_gfs([
+        "gfs",
+        "export",
+        "--path",
+        repo.path().to_str().unwrap(),
+        "--format",
+        "sql",
+    ]);
+
+    assert!(ok, "{stderr}");
+    assert_eq!(fs::read_to_string(&victim).unwrap(), "untouched");
+    assert!(fs::read_to_string(&dump).unwrap().contains("CREATE TABLE"));
+    assert_eq!(fs::read_dir(&exports).unwrap().count(), 1);
+}
+
+#[test]
+fn a_moved_repository_keeps_its_uncommitted_rows() {
+    let _serial = serial();
+    let root = tempdir().unwrap();
+    let before = root.path().join("before");
+    let after = root.path().join("after");
+    fs::create_dir(&before).unwrap();
+    init_sqlite(&before);
+    exec_sql(&before, "CREATE TABLE t(a); INSERT INTO t VALUES (1)");
+    assert!(commit(&before, "one").0);
+    exec_sql(&before, "INSERT INTO t VALUES (2)");
+
+    fs::rename(&before, &after).unwrap();
+
+    let (ok, _, stderr) = commit(&after, "two");
+    assert!(ok, "{stderr}");
+    assert!(cli_runner::run_gfs(["gfs", "checkout", "--path", after.to_str().unwrap(), "main"]).0);
+    assert_eq!(row_count(&after, "t"), 2);
+}
+
 /// `gfs status` reports the commit HEAD points at.
 ///
 /// It did not, in any output mode, while the MCP `status` tool did — because

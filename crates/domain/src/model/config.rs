@@ -396,7 +396,11 @@ impl RepoCredentials {
     #[cfg(unix)]
     fn restrict_to_owner(path: &Path) -> std::io::Result<()> {
         use std::os::unix::fs::PermissionsExt;
-        let mut perms = std::fs::metadata(path)?.permissions();
+        let metadata = std::fs::symlink_metadata(path)?;
+        if metadata.is_symlink() {
+            return Ok(());
+        }
+        let mut perms = metadata.permissions();
         if perms.mode() & 0o777 != 0o600 {
             perms.set_mode(0o600);
             std::fs::set_permissions(path, perms)?;

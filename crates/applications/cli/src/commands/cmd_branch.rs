@@ -254,6 +254,13 @@ fn delete_branch(repo_path: &std::path::Path, name: &str, json_output: bool) -> 
         anyhow::bail!("branch '{}' not found", name);
     }
 
+    let workspace = repo_layout::branch_workspace_dir(repo_path, name);
+    repo_layout::refuse_outside_store(
+        repo_path,
+        gfs_domain::model::layout::WORKSPACES_DIR,
+        &workspace,
+    )?;
+
     // Moved aside, not unlinked. The ref file holds the only record of which
     // commit this branch pointed at — a commit object stores its parents but not
     // any branch name — so unlinking makes the name unrecoverable even though
@@ -269,7 +276,6 @@ fn delete_branch(repo_path: &std::path::Path, name: &str, json_output: bool) -> 
     // branch NAME, so a later branch reusing the name would inherit this one's
     // workspace. Reported rather than ignored: a workspace that silently failed
     // to go is exactly the state this is meant to prevent.
-    let workspace = repo_layout::branch_workspace_dir(repo_path, name);
     // For `detached` this path would be the directory holding every detached
     // working copy, not one branch's workspace. `validate_branch_name` at the top
     // refuses that name -- also for a `detached` branch an older gfs created -- so

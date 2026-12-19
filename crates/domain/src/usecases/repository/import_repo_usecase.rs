@@ -123,6 +123,10 @@ impl<R: DatabaseProviderRegistry> ImportRepoUseCase<R> {
 
     fn create_import_staging_dir(repo_path: &Path) -> std::io::Result<PathBuf> {
         let base = repo_path.join(".gfs").join("tmp").join("import");
+        if repo_path.join(".gfs").exists() {
+            crate::repo_utils::repo_layout::refuse_outside_store(repo_path, "tmp", &base)
+                .map_err(std::io::Error::other)?;
+        }
         std::fs::create_dir_all(&base)?;
 
         let unique = format!(

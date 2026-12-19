@@ -201,10 +201,34 @@ pub fn get_active_workspace_data_dir(repo_path: &Path) -> Result<std::path::Path
     let workspace_file = repo_path.join(GFS_DIR).join(WORKSPACE_FILE);
     if workspace_file.exists() {
         let raw = fs::read_to_string(&workspace_file).map_err(RepoError::from)?;
-        return Ok(repo_path.join(raw.trim()));
+        let workspace = repo_path.join(raw.trim());
+        if is_inside_store(repo_path, WORKSPACES_DIR, &workspace) {
+            return Ok(workspace);
+        }
+        if let Some(moved) = workspace_moved_with_the_repository(repo_path, &workspace) {
+            return Ok(moved);
+        }
+        return Err(RepoError::InvalidLayout(format!(
+            "the active workspace '{}' is outside this repository. To copy a repository, use \
+             `gfs clone`. To keep using this copy, `gfs checkout --force <branch>` restores the \
+             branch's last commit here and drops uncommitted changes",
+            workspace.display()
+        )));
     }
     // Legacy fallback: derive from current HEAD.
     get_workspace_data_dir_for_head(repo_path)
+}
+
+fn workspace_moved_with_the_repository(repo_path: &Path, recorded: &Path) -> Option<PathBuf> {
+    if recorded.symlink_metadata().is_ok() {
+        return None;
+    }
+    let marker = Path::new(GFS_DIR).join(WORKSPACES_DIR);
+    let old_store = recorded.ancestors().find(|p| p.ends_with(&marker))?;
+    let here = repo_path
+        .join(marker)
+        .join(recorded.strip_prefix(old_store).ok()?);
+    (here.is_dir() && is_inside_store(repo_path, WORKSPACES_DIR, &here)).then_some(here)
 }
 
 /// Overwrite `.gfs/WORKSPACE` with `path`.
@@ -295,6 +319,19 @@ pub fn get_runtime_config(repo_path: &Path) -> Result<Option<RuntimeConfig>, Rep
 
 pub fn get_mount_point(repo_path: &Path) -> Result<Option<String>, RepoError> {
     let config = GfsConfig::load(repo_path)?;
+    let on_kubernetes = config
+        .runtime
+        .as_ref()
+        .is_some_and(|r| crate::model::config::is_kubernetes_provider(&r.runtime_provider));
+    if let Some(mount_point) = &config.mount_point
+        && !on_kubernetes
+        && !is_inside_store(repo_path, WORKSPACES_DIR, &repo_path.join(mount_point))
+    {
+        return Err(RepoError::InvalidLayout(format!(
+            "mount_point '{mount_point}' in .gfs/config.toml is outside this repository's \
+             workspaces; refusing to commit it"
+        )));
+    }
     Ok(config.mount_point)
 }
 
@@ -344,6 +381,9 @@ fn run_git_config(key: &str) -> Option<String> {
 pub fn ensure_snapshot_path(repo_path: &Path, hash: &str) -> Result<std::path::PathBuf, RepoError> {
     let (prefix, rest) = hash.split_at(2);
     let prefix_dir = repo_path.join(GFS_DIR).join(SNAPSHOTS_DIR).join(prefix);
+    if repo_path.join(GFS_DIR).exists() {
+        refuse_outside_store(repo_path, SNAPSHOTS_DIR, &prefix_dir)?;
+    }
     fs::create_dir_all(&prefix_dir).map_err(RepoError::from)?;
     Ok(prefix_dir.join(rest))
 }
@@ -370,17 +410,42 @@ pub fn stored_snapshot_path(repo_path: &Path, hash: &str) -> Result<PathBuf, Rep
 
 pub fn restorable_snapshot_path(repo_path: &Path, hash: &str) -> Result<PathBuf, RepoError> {
     let snapshot = stored_snapshot_path(repo_path, hash)?;
-    let snapshots = repo_path.join(GFS_DIR).join(SNAPSHOTS_DIR);
-    if let (Ok(root), Ok(target)) = (fs::canonicalize(&snapshots), fs::canonicalize(&snapshot))
-        && !target.starts_with(&root)
-    {
-        return Err(RepoError::InvalidLayout(format!(
-            "snapshot '{}' is a link to '{}', outside the repository; refusing to restore it",
-            snapshot.display(),
-            target.display()
-        )));
-    }
+    refuse_outside_store(repo_path, SNAPSHOTS_DIR, &snapshot)?;
     Ok(snapshot)
+}
+
+fn resolved_location(path: &Path) -> Option<PathBuf> {
+    let existing = path.ancestors().find(|p| p.symlink_metadata().is_ok())?;
+    let missing = path.strip_prefix(existing).ok()?;
+    let only_names = missing
+        .components()
+        .all(|c| matches!(c, std::path::Component::Normal(_)));
+    let real = fs::canonicalize(existing).ok()?;
+    only_names.then(|| real.join(missing))
+}
+
+pub fn resolves_within(path: &Path, root: &Path) -> bool {
+    resolved_location(path).is_some_and(|real| real.starts_with(root))
+}
+
+fn is_inside_store(repo_path: &Path, area: &str, path: &Path) -> bool {
+    let repo_path = if repo_path.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        repo_path
+    };
+    fs::canonicalize(repo_path.join(GFS_DIR))
+        .is_ok_and(|store| resolves_within(path, &store.join(area)))
+}
+
+pub fn refuse_outside_store(repo_path: &Path, area: &str, path: &Path) -> Result<(), RepoError> {
+    if is_inside_store(repo_path, area, path) {
+        return Ok(());
+    }
+    Err(RepoError::InvalidLayout(format!(
+        "'{}' leads outside the repository's own .gfs/{area} through a link; refusing to use it",
+        path.display()
+    )))
 }
 
 /// Returns the canonical path for the `.needs-repair` marker file associated
@@ -1916,6 +1981,7 @@ pub fn get_workspace_data_dir_path(repo_path: &Path) -> Result<std::path::PathBu
 /// Returns the workspace data directory for the current branch and commit, creating it if missing.
 pub fn get_workspace_data_dir_for_head(repo_path: &Path) -> Result<std::path::PathBuf, RepoError> {
     let workspace_data_dir = get_workspace_data_dir_path(repo_path)?;
+    refuse_outside_store(repo_path, WORKSPACES_DIR, &workspace_data_dir)?;
     fs::create_dir_all(&workspace_data_dir).map_err(RepoError::from)?;
     Ok(workspace_data_dir)
 }
@@ -2572,6 +2638,100 @@ name = "test-repo"
             resolved.display()
         );
         assert_eq!(resolved, repo_dir.join(&relative));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_workspace_is_refused_when_the_workspace_file_is_missing_too() {
+        let temp_dir = TempDir::new().unwrap();
+        let repo_dir = temp_dir.path().join("repo");
+        let outside = temp_dir.path().join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        init_repo_layout(&repo_dir, None).unwrap();
+        let gfs_dir = repo_dir.join(GFS_DIR);
+        fs::remove_file(gfs_dir.join(WORKSPACE_FILE)).unwrap();
+        let data = get_active_workspace_data_dir(&repo_dir).unwrap();
+        fs::remove_dir(&data).unwrap();
+        std::os::unix::fs::symlink(&outside, &data).unwrap();
+
+        assert!(get_active_workspace_data_dir(&repo_dir).is_err());
+    }
+
+    #[test]
+    fn a_mount_point_outside_the_repository_is_refused_except_for_a_kubernetes_volume() {
+        let temp_dir = TempDir::new().unwrap();
+        let repo_dir = temp_dir.path().join("repo");
+        init_repo_layout(&repo_dir, None).unwrap();
+        let workspace = get_active_workspace_data_dir(&repo_dir).unwrap();
+        for (mount_point, accepted) in [
+            (workspace.to_string_lossy().as_ref(), true),
+            ("/etc", false),
+            ("../elsewhere", false),
+        ] {
+            update_project_mount_point(&repo_dir, mount_point.into()).unwrap();
+            assert_eq!(
+                get_mount_point(&repo_dir).is_ok(),
+                accepted,
+                "{mount_point}"
+            );
+        }
+
+        let mut config = GfsConfig::load(&repo_dir).unwrap();
+        config.mount_point = Some("gfs-pg-1-data".into());
+        config.runtime = Some(RuntimeConfig {
+            runtime_provider: "kubernetes".into(),
+            runtime_version: "1".into(),
+            container_name: "gfs-pg-1".into(),
+        });
+        config.save(&repo_dir).unwrap();
+        assert_eq!(
+            get_mount_point(&repo_dir).unwrap().as_deref(),
+            Some("gfs-pg-1-data")
+        );
+    }
+
+    #[test]
+    fn a_moved_repository_finds_its_workspace_and_a_copy_never_uses_the_originals() {
+        let temp_dir = TempDir::new().unwrap();
+        let original = temp_dir.path().join("original");
+        let moved = temp_dir.path().join("moved");
+        let data = Path::new(GFS_DIR)
+            .join(WORKSPACES_DIR)
+            .join("team/feature/0")
+            .join(WORKSPACE_DATA_DIR);
+        fs::create_dir_all(original.join(&data)).unwrap();
+        set_active_workspace_data_dir(&original, &original.join(&data)).unwrap();
+
+        fs::rename(&original, &moved).unwrap();
+        assert_eq!(
+            get_active_workspace_data_dir(&moved).unwrap(),
+            moved.join(&data)
+        );
+
+        fs::create_dir_all(original.join(&data)).unwrap();
+        assert!(get_active_workspace_data_dir(&moved).is_err());
+    }
+
+    #[test]
+    fn an_active_workspace_outside_the_repository_is_refused() {
+        let temp_dir = TempDir::new().unwrap();
+        let repo_dir = temp_dir.path().join("repo");
+        let outside = temp_dir.path().join("outside");
+        fs::create_dir_all(repo_dir.join(GFS_DIR)).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        for recorded in [
+            outside.to_string_lossy().into_owned(),
+            "../outside".into(),
+            format!("{GFS_DIR}/{WORKSPACES_DIR}/../../../outside"),
+            GFS_DIR.into(),
+        ] {
+            fs::write(repo_dir.join(GFS_DIR).join(WORKSPACE_FILE), &recorded).unwrap();
+            let refused = get_active_workspace_data_dir(&repo_dir);
+            assert!(
+                matches!(refused, Err(RepoError::InvalidLayout(_))),
+                "{recorded}: {refused:?}"
+            );
+        }
     }
 
     /// An absolute WORKSPACE, which is what `checkout` writes, must survive the

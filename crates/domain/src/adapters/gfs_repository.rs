@@ -1039,6 +1039,9 @@ impl Repository for GfsRepository {
         let (commit_hash, workspace_path) =
             repo_layout::checkout_target(&repo, revision).map_err(map_err)?;
 
+        repo_layout::refuse_outside_store(&repo, WORKSPACES_DIR, &workspace_path)
+            .map_err(map_err)?;
+
         // Reject initial state: cannot checkout "0".
         if commit_hash == "0" {
             let msg = if repo_layout::is_branch(&repo, revision) {
@@ -1509,6 +1512,46 @@ description = "test"
                 }
                 other => panic!("{bad:?}: expected a damaged-object error, got {other:?}"),
             }
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn checkout_never_replaces_or_reads_a_directory_behind_a_link_in_the_store() {
+        for (area, linked) in [
+            (WORKSPACES_DIR, "main/0"),
+            (WORKSPACES_DIR, "main"),
+            (WORKSPACES_DIR, ""),
+            (SNAPSHOTS_DIR, ""),
+        ] {
+            let tmp = setup_repo();
+            let repo_path = tmp.path();
+            let gfs = GfsRepository::new();
+            let snapshot = gfs
+                .ensure_snapshot_path(repo_path, "snaabbcc")
+                .await
+                .unwrap();
+            fs::create_dir_all(&snapshot).unwrap();
+            fs::write(snapshot.join("rows"), "committed").unwrap();
+            gfs.commit(repo_path, make_new_commit("first", "snaabbcc"))
+                .await
+                .unwrap();
+            gfs.checkout(repo_path, "main").await.unwrap();
+
+            let outside = tempfile::tempdir().unwrap();
+            let link = repo_path.join(GFS_DIR).join(area).join(linked);
+            let link = link.components().collect::<PathBuf>();
+            let moved = outside.path().join("moved");
+            fs::rename(&link, &moved).unwrap();
+            std::os::unix::fs::symlink(&moved, &link).unwrap();
+            let before = repo_layout::collect_file_entries(outside.path(), "").unwrap();
+
+            gfs.checkout(repo_path, "main")
+                .await
+                .expect_err("a link out of the store must be refused");
+
+            let after = repo_layout::collect_file_entries(outside.path(), "").unwrap();
+            assert_eq!(before, after, "{area}/{linked}");
         }
     }
 
