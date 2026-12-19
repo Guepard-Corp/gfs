@@ -4,15 +4,22 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use gfs_compute_docker::DockerCompute;
+use gfs_compute_kubernetes::KubernetesCompute;
+use gfs_compute_kubernetes::checkout::{reprovision_after_pvc_restore, stable_data_pvc};
 use gfs_db_providers as containers;
-use gfs_domain::model::config::{GfsConfig, RuntimeConfig};
+use gfs_domain::model::config::{GfsConfig, RuntimeConfig, is_kubernetes_provider};
 use gfs_domain::ports::compute::{
-    Compute, InstanceId, InstanceState, InstanceStatus, LogsOptions, RuntimeDescriptor,
+    Compute, ComputeError, InstanceId, InstanceState, InstanceStatus, LogsOptions,
+    RuntimeDescriptor,
 };
 use gfs_domain::ports::database_provider::{
     DatabaseProviderRegistry, InMemoryDatabaseProviderRegistry,
 };
+use gfs_domain::ports::repository::Repository;
+use gfs_domain::ports::storage::{StoragePort, VolumeId};
 use gfs_domain::repo_utils::repo_layout;
+use gfs_domain::repo_utils::repo_lock::RepoLock;
+use gfs_domain::usecases::repository::checkout_repo_usecase::{CheckoutRepoUseCase, LOCK_WAIT};
 use gfs_domain::usecases::repository::startup_probes;
 #[cfg(unix)]
 use gfs_domain::utils::current_user;
@@ -43,6 +50,7 @@ fn resolve_id(path: Option<PathBuf>, action: &ComputeAction) -> Result<String> {
         ComputeAction::Pause { id } => id.as_deref(),
         ComputeAction::Unpause { id } => id.as_deref(),
         ComputeAction::Logs { id, .. } => id.as_deref(),
+        ComputeAction::Reprovision => None,
         ComputeAction::Config { .. } => return Ok(String::new()),
     };
     if let Some(id) = id_from_action {
@@ -98,10 +106,13 @@ pub async fn run(path: Option<PathBuf>, action: ComputeAction, json_output: bool
     }
     let repo_path = path.clone().unwrap_or_else(get_repo_dir);
 
-    let repository: Arc<dyn gfs_domain::ports::repository::Repository> =
+    let repository: Arc<dyn Repository> =
         Arc::new(gfs_domain::adapters::gfs_repository::GfsRepository::new());
     let compute = compute_for_repo(&repository, &repo_path).await?;
     let id = resolve_id(Some(repo_path.clone()), &action)?;
+    if matches!(action, ComputeAction::Reprovision) {
+        return reprovision(repository, compute, &id, &repo_path, json_output).await;
+    }
     if matches!(action, ComputeAction::Stop { .. }) {
         // What the preparation leaves in the data directory (MySQL's catalog
         // record) lets the next checkout compare this workspace once its server
@@ -117,6 +128,68 @@ pub async fn run(path: Option<PathBuf>, action: ComputeAction, json_output: bool
         }
     }
     dispatch_dyn(compute.as_ref(), &id, action, path, json_output).await
+}
+
+async fn reprovision(
+    repository: Arc<dyn Repository>,
+    compute: Arc<dyn Compute>,
+    recorded: &str,
+    repo_path: &std::path::Path,
+    json_output: bool,
+) -> Result<()> {
+    let registry = Arc::new(InMemoryDatabaseProviderRegistry::new());
+    containers::register_all(registry.as_ref()).context("register providers")?;
+    let runs_on_kubernetes = GfsConfig::load(repo_path)?
+        .runtime
+        .is_some_and(|r| is_kubernetes_provider(&r.runtime_provider));
+
+    let id = if runs_on_kubernetes {
+        let _repo_lock = RepoLock::acquire_waiting(repo_path, LOCK_WAIT)?;
+        let data_pvc = stable_data_pvc(recorded);
+        let storage = gfs_storage_kubernetes::KubernetesStorage::new(None).await?;
+        storage
+            .status(&VolumeId(data_pvc.clone()))
+            .await
+            .with_context(|| {
+                format!(
+                    "the data volume '{data_pvc}' cannot be read, so there is nothing to \
+                     rebuild the database on; `gfs checkout <branch>` restores it from a commit"
+                )
+            })?;
+        reprovision_after_pvc_restore(
+            &KubernetesCompute::new(None).await?,
+            registry,
+            repository,
+            repo_path,
+            data_pvc,
+        )
+        .await?;
+        InstanceId(recorded.to_string())
+    } else {
+        CheckoutRepoUseCase::new(repository, compute.clone(), registry)
+            .reprovision(repo_path)
+            .await?
+    };
+
+    let status = compute.status(&id).await?;
+    let path = repo_path.to_path_buf();
+    if json_output {
+        print_status_json(&status, None, Some(&path), Some("reprovision"))
+    } else {
+        println_safe!("{} Compute reprovisioned", green("✓"))?;
+        print_status(&status, None, Some(&path))
+    }
+}
+
+/// A lost instance is recoverable, so the error says how.
+fn suggest_reprovision(error: ComputeError) -> anyhow::Error {
+    match error {
+        ComputeError::NotFound(_) => anyhow::anyhow!(
+            "{error}. Its data is still in the repository: run `gfs compute reprovision` to \
+             rebuild the instance on it"
+        ),
+        other => other.into(),
+    }
 }
 
 fn handle_config(path: Option<PathBuf>, key: &str, value: &str, json_output: bool) -> Result<()> {
@@ -202,7 +275,10 @@ async fn dispatch_dyn(
 
         ComputeAction::Start { .. } => {
             let repo_path = path.clone().unwrap_or_else(get_repo_dir);
-            let status = compute.start(&instance_id, Default::default()).await?;
+            let status = compute
+                .start(&instance_id, Default::default())
+                .await
+                .map_err(suggest_reprovision)?;
             wait_until_answering(compute, &instance_id, &repo_path).await?;
             let data_dir: Option<&str> = None;
             if json_output {
@@ -227,7 +303,10 @@ async fn dispatch_dyn(
         }
 
         ComputeAction::Restart { .. } => {
-            let status = compute.restart(&instance_id).await?;
+            let status = compute
+                .restart(&instance_id)
+                .await
+                .map_err(suggest_reprovision)?;
             let repo_path = path.clone().unwrap_or_else(get_repo_dir);
             wait_until_answering(compute, &instance_id, &repo_path).await?;
             let data_dir: Option<&str> = None;
@@ -265,7 +344,9 @@ async fn dispatch_dyn(
             }
         }
 
-        ComputeAction::Config { .. } => unreachable!("Config is handled before dispatch"),
+        ComputeAction::Config { .. } | ComputeAction::Reprovision => {
+            unreachable!("handled before dispatch")
+        }
 
         ComputeAction::Logs {
             tail,

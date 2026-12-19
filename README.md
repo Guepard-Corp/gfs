@@ -682,7 +682,13 @@ gfs compute start     # Start the container
 gfs compute stop      # Stop the container
 gfs compute status    # Show container status
 gfs compute logs      # View container logs
+gfs compute reprovision   # Bring back a database whose container was lost
 ```
+
+If the container was deleted outside GFS, `gfs compute reprovision` rebuilds it
+on the data of the current workspace, with the settings the repository recorded
+(image, port, credentials, parameters, resources). Nothing is restored, so
+uncommitted changes are kept. It refuses an empty workspace.
 
 ## Configuration
 
