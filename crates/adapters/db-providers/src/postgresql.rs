@@ -255,6 +255,11 @@ fn instance_database_argument(database: Option<&str>) -> String {
     }
 }
 
+fn restrict_key() -> std::result::Result<String, ProviderError> {
+    gfs_domain::utils::credential_env::generate_password()
+        .map_err(|e| ProviderError::InvalidParams(format!("no randomness for a query key: {e}")))
+}
+
 fn published_image_profile() -> InstanceProfile {
     InstanceProfile {
         published_image: Some(crate::published_image(
@@ -1459,10 +1464,12 @@ impl ContainerProvider for PostgresqlProvider {
     ) -> std::result::Result<StdinCommand, ProviderError> {
         let username = login.shell_quoted_username()?;
         let stdin = login.stdin_with(sql)?;
+        // -d also takes a connection string, whose user= replaces the role; PGDATABASE does not.
         let db = instance_database_argument(database);
+        let key = restrict_key()?;
         Ok(StdinCommand {
             command: format!(
-                r#"IFS= read -r PGPASSWORD && export PGPASSWORD && psql -w -h 127.0.0.1 -U {username} -d {db} -v ON_ERROR_STOP=1 -f -"#
+                r#"IFS= read -r PGPASSWORD && export PGPASSWORD && PGDATABASE={db} psql -X -w -h 127.0.0.1 -U {username} -v ON_ERROR_STOP=1 -c '\restrict {key}' -f -"#
             ),
             stdin,
         })
@@ -1958,7 +1965,7 @@ mod tests {
             .expect("command");
         assert!(
             command.command.starts_with(
-                "IFS= read -r PGPASSWORD && export PGPASSWORD && psql -w -h 127.0.0.1 -U 'owner' "
+                r#"IFS= read -r PGPASSWORD && export PGPASSWORD && PGDATABASE="$POSTGRES_DB" psql -X -w -h 127.0.0.1 -U 'owner' "#
             ),
             "{command:?}"
         );
@@ -1976,10 +1983,38 @@ mod tests {
                 "never the admin ({admin}): {command:?}"
             );
         }
+    }
+
+    #[test]
+    fn query_as_a_role_locks_psql_commands_with_a_fresh_key_before_reading_the_sql() {
+        let key = || {
+            let command = PostgresqlProvider::new()
+                .query_in_instance_stdin_command_as("\\! id", None, &OWNER)
+                .expect("command")
+                .command;
+            let (_, rest) = command
+                .split_once(r"-v ON_ERROR_STOP=1 -c '\restrict ")
+                .unwrap_or_else(|| panic!("not restricted: {command}"));
+            let (key, tail) = rest.split_once('\'').expect("quoted key");
+            assert_eq!(tail, " -f -");
+            assert_eq!(key.len(), 32);
+            assert!(key.chars().all(|c| c.is_ascii_alphanumeric()), "{key}");
+            key.to_string()
+        };
+        assert_ne!(key(), key(), "a known key would let the SQL unlock psql");
+    }
+
+    #[test]
+    fn query_as_a_role_never_lets_the_database_name_act_as_a_connection_string() {
+        let command = PostgresqlProvider::new()
+            .query_in_instance_stdin_command_as("select 1", Some("user=postgres"), &OWNER)
+            .expect("command")
+            .command;
         assert!(
-            command.command.contains(r#"-d "$POSTGRES_DB""#),
-            "{command:?}"
+            command.contains("PGDATABASE='user=postgres' psql "),
+            "{command}"
         );
+        assert!(!command.contains(" -d "), "{command}");
     }
 
     const OWNER: RoleLogin<'static> = RoleLogin {
@@ -2000,7 +2035,7 @@ mod tests {
             command.command.contains(r#"-U 'o'\''wner' "#),
             "{command:?}"
         );
-        assert!(command.command.contains("-d 'app' "), "{command:?}");
+        assert!(command.command.contains("PGDATABASE='app' "), "{command:?}");
         assert_eq!(command.stdin, "pa'ss\nselect 1");
     }
 

@@ -77,6 +77,7 @@ impl<R: DatabaseProviderRegistry> ExecuteQueryUseCase<R> {
             container.query_in_instance_stdin_command_as(sql, database, login)
         })
         .await
+        .map_err(name_an_outdated_client)
     }
 
     async fn execute(
@@ -142,6 +143,22 @@ impl<R: DatabaseProviderRegistry> ExecuteQueryUseCase<R> {
             .map_err(|e| ExecuteQueryError::Compute(e.to_string()))?;
 
         map_exec_output(output)
+    }
+}
+
+fn name_an_outdated_client(error: ExecuteQueryError) -> ExecuteQueryError {
+    match error {
+        ExecuteQueryError::QueryFailed { message, .. }
+            if message.contains(r"invalid command \restrict") =>
+        {
+            ExecuteQueryError::Unsupported(
+                "the psql in this database's image is too old to run a query as a role safely \
+                 (it has no \\restrict); nothing was run. Move the repository to a current image \
+                 of the same PostgreSQL version"
+                    .into(),
+            )
+        }
+        other => other,
     }
 }
 
@@ -529,6 +546,30 @@ mod tests {
         assert_eq!(cmd, "mock-exec-query-as[owner]");
         let stdin = compute.last_stdin.lock().unwrap().clone().unwrap();
         assert_eq!(stdin, "s3cret\nSELECT 1", "password then SQL, on stdin");
+    }
+
+    #[tokio::test]
+    async fn run_as_says_the_image_is_too_old_when_its_psql_cannot_be_restricted() {
+        let (_temp, repo_path) = repo_with_config("mock-query", "pg-test-5");
+        let registry = Arc::new(InMemoryDatabaseProviderRegistry::new());
+        registry
+            .register(Arc::new(MockQueryProvider {
+                supports_roles: true,
+            }))
+            .unwrap();
+        let compute = Arc::new(QueryMockCompute {
+            exit_code: 1,
+            stderr: "invalid command \\restrict\nTry \\? for help.".into(),
+            ..Default::default()
+        });
+
+        let err = ExecuteQueryUseCase::new(compute, registry)
+            .run_as(&repo_path, "SELECT 1", None, &OWNER)
+            .await
+            .unwrap_err();
+
+        assert!(matches!(err, ExecuteQueryError::Unsupported(_)), "{err}");
+        assert!(err.to_string().contains("nothing was run"), "{err}");
     }
 
     #[tokio::test]

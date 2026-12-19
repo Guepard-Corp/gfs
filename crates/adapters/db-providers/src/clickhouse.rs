@@ -669,26 +669,19 @@ done"#
         })
     }
 
-    /// The administrative command with the user's own login in place of the
-    /// configured `CLICKHOUSE_USER`'s, on stdin: the first line is the
-    /// password, read into `CLICKHOUSE_PASSWORD` (which clickhouse-client
-    /// takes as its password), and the client reads the SQL from the rest.
-    /// Neither is ever an argument of the exec.
     fn query_in_instance_stdin_command_as(
         &self,
-        sql: &str,
-        database: Option<&str>,
-        login: &RoleLogin<'_>,
+        _sql: &str,
+        _database: Option<&str>,
+        _login: &RoleLogin<'_>,
     ) -> std::result::Result<StdinCommand, ProviderError> {
-        let username = login.shell_quoted_username()?;
-        let stdin = login.stdin_with(sql)?;
-        let db = instance_database_argument(database);
-        Ok(StdinCommand {
-            command: format!(
-                r#"IFS= read -r CLICKHOUSE_PASSWORD && export CLICKHOUSE_PASSWORD && clickhouse-client --host 127.0.0.1 --user {username} --database {db}"#
-            ),
-            stdin,
-        })
+        // INTO OUTFILE and format_template_resultset open files in the client; no option stops it.
+        Err(ProviderError::UnsupportedFormat(
+            "a ClickHouse query as a role: clickhouse-client reads and writes files of the \
+             database container on behalf of the SQL, including the administrator's password, \
+             so the role would not be limited to its own privileges"
+                .into(),
+        ))
     }
 
     fn schema_extraction_spec(
@@ -846,56 +839,15 @@ mod tests {
     }
 
     #[test]
-    fn query_as_a_role_logs_in_with_that_roles_own_login_read_from_stdin() {
-        let command = ClickhouseProvider::new()
-            .query_in_instance_stdin_command_as("select 1", None, &OWNER)
-            .expect("command");
-        assert!(
-            command.command.starts_with(
-                "IFS= read -r CLICKHOUSE_PASSWORD && export CLICKHOUSE_PASSWORD && clickhouse-client --host 127.0.0.1 --user 'owner' "
-            ),
-            "{command:?}"
-        );
-        assert_eq!(command.stdin, "s3cret\nselect 1");
-        for leaked in ["s3cret", "select 1", "--password"] {
-            assert!(
-                !command.command.contains(leaked),
-                "{leaked} is in the exec arguments: {command:?}"
-            );
-        }
-        assert!(
-            !command.command.contains("CLICKHOUSE_USER"),
-            "never the admin: {command:?}"
-        );
-    }
-
-    #[test]
-    fn query_as_a_role_quotes_the_login_and_targets_the_given_database() {
-        let login = RoleLogin {
-            username: "o'wner",
-            password: "pa'ss",
-        };
-        let command = ClickhouseProvider::new()
-            .query_in_instance_stdin_command_as("select 1", Some("app"), &login)
-            .expect("command");
-        assert!(
-            command.command.contains(r#"--user 'o'\''wner'"#),
-            "{command:?}"
-        );
-        assert!(command.command.ends_with("--database 'app'"), "{command:?}");
-        assert_eq!(command.stdin, "pa'ss\nselect 1");
-    }
-
-    #[test]
-    fn query_as_a_role_refuses_an_empty_role() {
-        let login = RoleLogin {
-            username: " ",
-            password: "x",
-        };
+    fn query_as_a_role_is_refused_because_the_client_opens_files_for_the_sql() {
         let error = ClickhouseProvider::new()
-            .query_in_instance_stdin_command_as("select 1", None, &login)
-            .expect_err("an empty role is refused");
-        assert!(matches!(error, ProviderError::InvalidParams(_)), "{error}");
+            .query_in_instance_stdin_command_as("select 1", None, &OWNER)
+            .expect_err("refused");
+        assert!(
+            matches!(error, ProviderError::UnsupportedFormat(_)),
+            "{error}"
+        );
+        assert!(error.to_string().contains("clickhouse-client"), "{error}");
     }
 
     #[test]

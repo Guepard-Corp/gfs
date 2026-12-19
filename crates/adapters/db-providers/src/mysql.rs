@@ -802,7 +802,7 @@ impl ContainerProvider for MysqlProvider {
         let db = instance_database_argument(database);
         Ok(StdinCommand {
             command: format!(
-                r#"IFS= read -r MYSQL_PWD && export MYSQL_PWD && mysql -h 127.0.0.1 -u {username} {db}"#
+                r#"IFS= read -r MYSQL_PWD && export MYSQL_PWD && mysql --binary-mode --local-infile=0 -h 127.0.0.1 -u {username} --database={db}"#
             ),
             stdin,
         })
@@ -965,7 +965,7 @@ mod tests {
             .expect("command");
         assert!(
             command.command.starts_with(
-                "IFS= read -r MYSQL_PWD && export MYSQL_PWD && mysql -h 127.0.0.1 -u 'owner' "
+                "IFS= read -r MYSQL_PWD && export MYSQL_PWD && mysql --binary-mode --local-infile=0 -h 127.0.0.1 -u 'owner' --database="
             ),
             "{command:?}"
         );
@@ -994,8 +994,27 @@ mod tests {
             .query_in_instance_stdin_command_as("select 1", Some("app"), &login)
             .expect("command");
         assert!(command.command.contains(r#"'o'\''wner'"#), "{command:?}");
-        assert!(command.command.ends_with(" 'app'"), "{command:?}");
+        assert!(
+            command.command.ends_with(" --database='app'"),
+            "{command:?}"
+        );
         assert_eq!(command.stdin, "pa'ss\nselect 1");
+    }
+
+    #[test]
+    fn query_as_a_role_keeps_client_commands_off_whatever_the_database_is_called() {
+        let command = MysqlProvider::new()
+            .query_in_instance_stdin_command_as("\\! id", Some("--skip-binary-mode"), &OWNER)
+            .expect("command")
+            .command;
+        assert!(
+            command.contains("mysql --binary-mode --local-infile=0 "),
+            "{command}"
+        );
+        assert!(
+            command.ends_with(" --database='--skip-binary-mode'"),
+            "{command}"
+        );
     }
 
     #[test]
