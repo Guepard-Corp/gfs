@@ -9,7 +9,11 @@ pub fn rebuilt_instance_definition(
 ) -> ComputeDefinition {
     let mut definition = container.definition_with_overrides(&config.compute_params());
     definition.image = config.instance_image(&definition.image);
+    definition.profile.extension = config.compute_extension();
     credentials.apply_to_env(&mut definition.env);
+    // The recorded profile, not the provider default: a rebuild must keep the cap.
+    definition.resources = config.compute_resources();
+    container.fit_to_resources(&mut definition);
     definition
 }
 
@@ -19,7 +23,7 @@ mod tests {
 
     use super::*;
     use crate::model::config::{ComputeConfig, EnvironmentConfig};
-    use crate::ports::compute::EnvVar;
+    use crate::ports::compute::{ComputeResources, EnvVar};
     use crate::ports::database_provider::{
         ConnectionParams, DatabaseProviderArg, Result as RegistryResult, SIGTERM,
     };
@@ -61,6 +65,10 @@ mod tests {
     }
 
     fn config(image: Option<&str>) -> GfsConfig {
+        config_with(image, None)
+    }
+
+    fn config_with(image: Option<&str>, resources: Option<ComputeResources>) -> GfsConfig {
         GfsConfig {
             mount_point: None,
             version: String::new(),
@@ -76,6 +84,7 @@ mod tests {
             storage: None,
             compute: Some(ComputeConfig {
                 image: image.map(str::to_string),
+                resources,
                 ..Default::default()
             }),
             deleted_branch_retention_days: None,
@@ -111,5 +120,42 @@ mod tests {
         );
 
         assert_eq!(definition.image, "mirror.example/engine:1@sha256:00");
+    }
+
+    #[test]
+    fn a_rebuilt_instance_carries_the_extension_recorded_at_init() {
+        use crate::ports::instance_extension::{InstanceExtension, SecretFile, SecretMount};
+        let extension = InstanceExtension {
+            secret: SecretMount {
+                volume_name: "guepard-replica-tls".into(),
+                secret_name: "guepard-replica-tls-0123".into(),
+                mount_path: "/etc/guepard-replica-tls".into(),
+                files: vec![SecretFile {
+                    key: "tls.crt".into(),
+                    mode: 0o444,
+                }],
+                env: Default::default(),
+            },
+            init_step: None,
+        };
+        let mut recorded = config(None);
+        recorded.compute.as_mut().unwrap().extension = Some(extension.clone());
+
+        let definition =
+            rebuilt_instance_definition(&PasswordlessEngine, &recorded, &credentials());
+
+        assert_eq!(definition.profile.extension, Some(extension));
+    }
+
+    #[test]
+    fn a_rebuilt_instance_keeps_the_resources_recorded_at_init() {
+        let recorded = ComputeResources::try_new(250, 512).unwrap();
+        let definition = rebuilt_instance_definition(
+            &PasswordlessEngine,
+            &config_with(None, Some(recorded)),
+            &credentials(),
+        );
+
+        assert_eq!(definition.resources, Some(recorded));
     }
 }

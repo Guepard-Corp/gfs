@@ -17,12 +17,20 @@ pub fn CommandClone() -> impl IntoView {
                 "created on it."
             </p>
 
+            <p>
+                "To copy a GFS repository instead of a remote database, give two paths: "
+                <code>"gfs clone <source> <target>"</code>" creates a new, independent database from the source's "
+                "latest commit, or from the one given with "<code>"--snapshot"</code>" or "<code>"--branch"</code>"."
+            </p>
+
             <h2>"Usage"</h2>
             <CodeBlock code="gfs clone --from postgres://user:password@host:5432/dbname [PATH]"/>
+            <CodeBlock code="gfs lazy clone postgres://user:password@host:5432/dbname [PATH]"/>
+            <CodeBlock code="gfs clone <source> <target> [--snapshot <commit> | --branch <name>]"/>
 
             <h2>"Options"</h2>
             <ul>
-                <li><code>"--from"</code>" (required) - Remote source URL: "<code>"postgres://user:password@host:port/dbname"</code>". Add "<code>"?schema=a,b"</code>" to mirror specific schemas (default: all non-system schemas)."</li>
+                <li><code>"--from"</code>" - Remote source URL: "<code>"postgres://user:password@host:port/dbname"</code>". Add "<code>"?schema=a,b"</code>" to mirror specific schemas (default: all non-system schemas)."</li>
                 <li><code>"PATH"</code>" - Where to initialize the clone (default: current directory)."</li>
                 <li><code>"--database-version"</code>" - Version for the local engine (e.g. 17). Omit to match the remote's major version automatically."</li>
                 <li><code>"--image"</code>" - Override the local container image (e.g. "<code>"pgvector/pgvector:pg16"</code>"). Use when the source relies on an extension the default image lacks; pins its own version."</li>

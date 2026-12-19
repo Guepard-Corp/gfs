@@ -19,6 +19,7 @@ gfs-telemetry = { workspace = true }
 gfs-compute-docker = { workspace = true }
 gfs-db-providers   = { workspace = true }
 gfs-compute-kubernetes = { workspace = true }
+rustls = { version = "0.23", features = ["aws-lc-rs"] }
 gfs-storage-file = { workspace = true }
 tokio = { workspace = true }
 serde = { workspace = true }
@@ -42,3 +43,4 @@ gfs-storage-apfs = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 gfs-storage-btrfs = { workspace = true }
+gfs-storage-zfs = { workspace = true }

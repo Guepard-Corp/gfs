@@ -369,6 +369,17 @@ enum TopLevel {
         /// Database name (if provider is set)
         #[arg(long)]
         database_name: Option<String>,
+
+        /// Size of the database's data volume on the Kubernetes runtime (e.g.
+        /// 20Gi). Default: GFS_K8S_PVC_SIZE_GI. It can be raised later with
+        /// `gfs storage set-quota`.
+        #[arg(long, value_parser = parse_quota_size)]
+        size: Option<u64>,
+        /// Engine setting in effect from first boot, as NAME=VALUE (repeatable),
+        /// e.g. --param max_connections=200. Recorded in [compute.params], so
+        /// every later rebuild re-applies it.
+        #[arg(long = "param", value_name = "NAME=VALUE", value_parser = parse_param)]
+        params: Vec<(String, String)>,
     },
 
     /// Copy a database from one of its snapshots into a new, independent database
@@ -379,7 +390,8 @@ enum TopLevel {
         /// Where to create the copy
         target: Option<PathBuf>,
 
-        /// Snapshot to copy: an id from `gfs log`, full or short. Default: the latest
+        /// Snapshot to copy: an id from `gfs log`, full or short. Default: the latest.
+        /// With --from it takes no id and means `gfs lazy clone --freeze`
         #[arg(long, num_args = 0..=1, default_missing_value = "", conflicts_with = "branch")]
         snapshot: Option<String>,
 
@@ -391,8 +403,7 @@ enum TopLevel {
         #[arg(long)]
         port: Option<u16>,
 
-        /// Container image for the copy; needed only when the source was started
-        /// from a custom image (gfs does not record which)
+        /// Container image to use instead of the source's
         #[arg(long)]
         image: Option<String>,
 
@@ -400,34 +411,34 @@ enum TopLevel {
         #[arg(long)]
         platform: Option<String>,
 
-        /// Renamed to `gfs lazy clone <url>`; kept for one release.
-        #[arg(long = "from", hide = true)]
+        /// Lazily clone this external database instead: same as
+        /// `gfs lazy clone <URL> [TARGET]`
+        #[arg(long = "from", value_name = "URL")]
         from: Option<String>,
 
-        #[arg(long, hide = true)]
+        /// With --from: version of the local database (default: the source's)
+        #[arg(long)]
         database_version: Option<String>,
 
-        #[arg(long = "max-bytes", hide = true)]
+        /// With --from --snapshot: copy budget in bytes (default 1 GiB)
+        #[arg(long = "max-bytes")]
         max_bytes: Option<u64>,
 
-        #[arg(long, hide = true)]
+        /// With --from --snapshot: copy regardless of the estimated size
+        #[arg(long)]
         force: bool,
     },
 
-    /// Renamed to `gfs lazy status`; kept for one release.
-    #[command(hide = true)]
+    /// Same as `gfs lazy status`
     Fetch(LazyStatusArgs),
 
-    /// Renamed to `gfs lazy pull`; kept for one release.
-    #[command(hide = true)]
+    /// Same as `gfs lazy pull`
     Pull(LazyPullArgs),
 
-    /// Renamed to `gfs lazy source`; kept for one release.
-    #[command(hide = true)]
+    /// Same as `gfs lazy source`
     Remote(LazySourceArgs),
 
-    /// Renamed to `gfs lazy freeze`; kept for one release.
-    #[command(hide = true)]
+    /// Same as `gfs lazy freeze`
     Freeze(LazyFreezeArgs),
 
     /// Lazy clones: copy-on-read copies of an external database (clone, status, pull, source, freeze)
@@ -880,6 +891,29 @@ enum StorageAction {
         #[arg(long = "volume")]
         volumes: Vec<String>,
     },
+    /// Set or raise a volume's disk limit (on Kubernetes the PVC size; it can only grow)
+    SetQuota {
+        #[arg(long)]
+        id: String,
+        /// New limit: 2Gi = 2 GiB, 2G = 2,000,000,000 bytes, or plain bytes
+        #[arg(long, value_parser = parse_quota_size)]
+        size: u64,
+    },
+    /// Move the repository's active workspace onto its own ZFS dataset, so
+    /// its commits become ZFS snapshots instead of full copies. Stop the
+    /// database first; the old directory is kept as `data.pre-zfs`.
+    ZfsWorkspace {
+        #[arg(long)]
+        path: Option<PathBuf>,
+    },
+}
+
+/// Validate `--size` at the CLI boundary: a whole, non-zero byte count.
+fn parse_quota_size(s: &str) -> std::result::Result<u64, String> {
+    match gfs_storage_kubernetes::parse_quantity_bytes(s)? {
+        0 => Err("a quota of 0 bytes would leave the database no room to write".into()),
+        n => Ok(n),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -890,6 +924,16 @@ enum StorageAction {
 ///
 /// Precedence: explicit `--output` wins; otherwise falls back to global `--json`;
 /// otherwise defaults to `"table"`.
+/// Parse an `--param NAME=VALUE` engine setting.
+fn parse_param(s: &str) -> std::result::Result<(String, String), String> {
+    match s.split_once('=') {
+        Some((name, value)) if !name.is_empty() && !value.is_empty() => {
+            Ok((name.to_string(), value.to_string()))
+        }
+        _ => Err(format!("expected NAME=VALUE, got '{s}'")),
+    }
+}
+
 fn resolve_output_format(cmd_output: Option<String>, json_output: bool) -> String {
     match cmd_output {
         Some(fmt) => fmt,
@@ -988,6 +1032,8 @@ where
                 database_user,
                 database_password,
                 database_name,
+                size,
+                params,
             } => {
                 let credentials =
                     gfs_domain::usecases::repository::init_repo_usecase::DatabaseCredentials {
@@ -1005,6 +1051,8 @@ where
                     None,
                     None,
                     Default::default(),
+                    size,
+                    params.into_iter().collect(),
                 )
                 .await
                 .map_err(|e| anyhow::anyhow!("{}", e))?;
@@ -1024,10 +1072,8 @@ where
                 force,
             } => {
                 if let Some(url) = from {
-                    // The old spelling: `gfs clone --from <url> [PATH] [--snapshot]`,
-                    // where PATH arrives as the first positional and a bare
-                    // --snapshot meant "freeze".
-                    warn_renamed("clone --from", "lazy clone");
+                    // `gfs clone --from <url> [PATH] [--snapshot]`: PATH arrives as the
+                    // first positional and a bare --snapshot means "freeze".
                     let options = LazyCloneOptions {
                         database_version,
                         image,
@@ -1052,22 +1098,10 @@ where
                     .await
                 }
             }
-            TopLevel::Fetch(args) => {
-                warn_renamed("fetch", "lazy status");
-                lazy_status(args, json_output).await
-            }
-            TopLevel::Pull(args) => {
-                warn_renamed("pull", "lazy pull");
-                lazy_pull(args, json_output).await
-            }
-            TopLevel::Remote(args) => {
-                warn_renamed("remote", "lazy source");
-                lazy_source(args, json_output).await
-            }
-            TopLevel::Freeze(args) => {
-                warn_renamed("freeze", "lazy freeze");
-                lazy_freeze(args, json_output).await
-            }
+            TopLevel::Fetch(args) => lazy_status(args, json_output).await,
+            TopLevel::Pull(args) => lazy_pull(args, json_output).await,
+            TopLevel::Remote(args) => lazy_source(args, json_output).await,
+            TopLevel::Freeze(args) => lazy_freeze(args, json_output).await,
             TopLevel::Lazy { action } => match action {
                 LazyAction::Clone(args) => {
                     lazy_clone(
@@ -1399,15 +1433,6 @@ where
 // Storage dispatch
 // ---------------------------------------------------------------------------
 
-/// An old spelling still works for one release, and says where it went. Stderr
-/// only, so `--json` output on stdout is unchanged.
-fn warn_renamed(old: &str, new: &str) {
-    eprintln!(
-        "{} `gfs {old}` is renamed to `gfs {new}`; the old name will be removed in a future release",
-        output::yellow("warning:")
-    );
-}
-
 async fn lazy_clone(
     url: String,
     target: Option<PathBuf>,
@@ -1513,6 +1538,19 @@ async fn run_storage(action: StorageAction, json_output: bool) -> Result<()> {
     {
         return commands::cmd_storage_reclaim::run(yes, wait_secs, volumes, json_output).await;
     }
+    if let StorageAction::ZfsWorkspace { path } = action {
+        return commands::cmd_storage_zfs_workspace::run(path).await;
+    }
+
+    // In a Kubernetes repository a volume is a PVC, whatever OS gfs runs on.
+    if gfs_domain::model::config::GfsConfig::load(&cli_utils::get_repo_dir())
+        .ok()
+        .and_then(|c| c.runtime)
+        .is_some_and(|r| r.runtime_provider.trim().eq_ignore_ascii_case("kubernetes"))
+    {
+        let storage = gfs_storage_kubernetes::KubernetesStorage::new(None).await?;
+        return dispatch_storage(&storage, action, json_output).await;
+    }
 
     #[cfg(target_os = "macos")]
     {
@@ -1523,7 +1561,10 @@ async fn run_storage(action: StorageAction, json_output: bool) -> Result<()> {
 
     #[cfg(target_os = "linux")]
     {
-        if gfs_storage_btrfs::is_btrfs(storage_action_path(&action)) {
+        let action_path = storage_action_path(&action);
+        if let Some(storage) = gfs_storage_zfs::ZfsStorage::for_path(action_path).await {
+            dispatch_storage(&storage, action, json_output).await
+        } else if gfs_storage_btrfs::is_btrfs(action_path) {
             let storage = gfs_storage_btrfs::BtrfsStorage::new();
             dispatch_storage(&storage, action, json_output).await
         } else {
@@ -1548,9 +1589,12 @@ fn storage_action_path(action: &StorageAction) -> &std::path::Path {
         | StorageAction::Unmount { id }
         | StorageAction::Snapshot { id, .. }
         | StorageAction::Status { id }
-        | StorageAction::Quota { id } => std::path::Path::new(id),
+        | StorageAction::Quota { id }
+        | StorageAction::SetQuota { id, .. } => std::path::Path::new(id),
         StorageAction::Clone { source, .. } => std::path::Path::new(source),
-        StorageAction::Reclaim { .. } => std::path::Path::new("."),
+        StorageAction::Reclaim { .. } | StorageAction::ZfsWorkspace { .. } => {
+            std::path::Path::new(".")
+        }
     }
 }
 
@@ -1640,27 +1684,17 @@ async fn dispatch_storage(
                 .quota(&VolumeId(id))
                 .await
                 .map_err(anyhow::Error::from)?;
-            if json_output {
-                println_safe!(
-                    "{}",
-                    serde_json::to_string_pretty(&json!({
-                        "quota": {
-                            "volume_id": quota.volume_id.to_string(),
-                            "limit_bytes": quota.limit_bytes,
-                            "used_bytes": quota.used_bytes,
-                            "free_bytes": quota.free_bytes,
-                        }
-                    }))?
-                )?;
-            } else {
-                println_safe!("volume      : {}", quota.volume_id)?;
-                println_safe!("limit_bytes : {}", quota.limit_bytes)?;
-                println_safe!("used_bytes  : {}", quota.used_bytes)?;
-                println_safe!("free_bytes  : {}", quota.free_bytes)?;
-            }
+            print_quota(&quota, json_output)?;
         }
-        StorageAction::Reclaim { .. } => {
-            anyhow::bail!("`storage reclaim` is handled before the storage adapter is chosen")
+        StorageAction::SetQuota { id, size } => {
+            let quota = storage
+                .set_quota(&VolumeId(id), size)
+                .await
+                .map_err(anyhow::Error::from)?;
+            print_quota(&quota, json_output)?;
+        }
+        StorageAction::Reclaim { .. } | StorageAction::ZfsWorkspace { .. } => {
+            anyhow::bail!("this `storage` action is handled before the storage adapter is chosen")
         }
     }
     Ok(())
@@ -1672,6 +1706,28 @@ async fn run_compute(
     json_output: bool,
 ) -> Result<()> {
     commands::cmd_compute::run(path, action, json_output).await
+}
+
+fn print_quota(quota: &gfs_domain::ports::storage::Quota, json_output: bool) -> Result<()> {
+    if json_output {
+        println_safe!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "quota": {
+                    "volume_id": quota.volume_id.to_string(),
+                    "limit_bytes": quota.limit_bytes,
+                    "used_bytes": quota.used_bytes,
+                    "free_bytes": quota.free_bytes,
+                }
+            }))?
+        )?;
+    } else {
+        println_safe!("volume      : {}", quota.volume_id)?;
+        println_safe!("limit_bytes : {}", quota.limit_bytes)?;
+        println_safe!("used_bytes  : {}", quota.used_bytes)?;
+        println_safe!("free_bytes  : {}", quota.free_bytes)?;
+    }
+    Ok(())
 }
 
 fn print_volume_status(
@@ -1710,7 +1766,30 @@ fn print_volume_status(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn quota_size_is_validated_at_the_cli() {
+        assert_eq!(super::parse_quota_size("2Gi"), Ok(2 << 30));
+        assert!(super::parse_quota_size("0").is_err());
+        assert!(super::parse_quota_size("0Gi").is_err());
+        assert!(super::parse_quota_size("2 GiB").is_err());
+    }
     use super::*;
+
+    #[test]
+    fn parse_param_splits_on_the_first_equals_and_refuses_a_bare_name() {
+        assert_eq!(
+            parse_param("max_connections=200"),
+            Ok(("max_connections".into(), "200".into()))
+        );
+        assert_eq!(
+            parse_param("search_path=a=b"),
+            Ok(("search_path".into(), "a=b".into()))
+        );
+        assert!(parse_param("max_connections").is_err());
+        assert!(parse_param("=200").is_err());
+        assert!(parse_param("max_connections=").is_err());
+    }
 
     #[tokio::test]
     async fn run_version_succeeds() {

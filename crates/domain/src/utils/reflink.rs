@@ -103,7 +103,7 @@ pub enum Outcome {
 #[cfg(target_os = "linux")]
 mod imp {
     use super::{NoReflink, Outcome};
-    use std::ffi::CString;
+    use std::ffi::{CStr, CString};
     use std::os::unix::ffi::OsStrExt;
     use std::path::Path;
 
@@ -126,32 +126,44 @@ mod imp {
         CString::new(p.as_os_str().as_bytes()).ok()
     }
 
-    /// Open any regular file in `src` read-only, for use as a clone source.
-    ///
-    /// Cloning from a file that actually lives on the source filesystem is what
-    /// makes an `EXDEV` answer meaningful. `O_NOATIME` avoids perturbing the
-    /// source, and is dropped on `EPERM` because it requires ownership.
-    fn open_source(src: &Path) -> Option<Fd> {
-        fn first_regular_file(dir: &Path, budget: &mut u32) -> Option<std::path::PathBuf> {
-            super::find_probe_source(dir, budget)
-        }
-
+    fn source_file(src: &Path) -> Option<CString> {
         // Bounded so an enormous or pathological tree cannot make the probe
         // cost more than the copy it is describing.
         let mut budget = 512u32;
         let path = if src.is_file() {
             src.to_path_buf()
         } else {
-            first_regular_file(src, &mut budget)?
+            super::find_probe_source(src, &mut budget)?
         };
-        let c = cstr(&path)?;
-        for flags in [libc::O_RDONLY | libc::O_NOATIME, libc::O_RDONLY] {
-            let fd = unsafe { libc::open(c.as_ptr(), flags) };
-            if fd >= 0 {
-                return Some(Fd(fd));
+        cstr(&path)
+    }
+
+    // Closing a file drops every POSIX lock this process holds on it, SQLite's
+    // write lock included, so only a child may open the source.
+    fn clone_errno_in_child(source: &CStr, dest: &Fd) -> Option<libc::c_int> {
+        let pid = unsafe { libc::fork() };
+        if pid == 0 {
+            unsafe {
+                let mut fd = libc::open(source.as_ptr(), libc::O_RDONLY | libc::O_NOATIME);
+                if fd < 0 {
+                    fd = libc::open(source.as_ptr(), libc::O_RDONLY);
+                }
+                if fd >= 0 && libc::ioctl(dest.0, FICLONE, fd) == 0 {
+                    libc::_exit(0);
+                }
+                libc::_exit(*libc::__errno_location());
             }
         }
-        None
+        if pid < 0 {
+            return None;
+        }
+        let mut status = 0;
+        while unsafe { libc::waitpid(pid, &mut status, 0) } != pid {
+            if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+                return None;
+            }
+        }
+        libc::WIFEXITED(status).then(|| libc::WEXITSTATUS(status))
     }
 
     /// Open an unnamed inode on `dir`'s filesystem to clone into.
@@ -188,14 +200,11 @@ mod imp {
     }
 
     pub fn check(src: &Path, dst_dir: &Path) -> Outcome {
-        let (Some(s), Some(d)) = (open_source(src), open_dest(dst_dir)) else {
+        let (Some(source), Some(dest)) = (source_file(src), open_dest(dst_dir)) else {
             return Outcome::Unknown;
         };
-        let rc = unsafe { libc::ioctl(d.0, FICLONE, s.0) };
-        if rc == 0 {
-            return Outcome::Clones;
-        }
-        match std::io::Error::last_os_error().raw_os_error() {
+        match clone_errno_in_child(&source, &dest) {
+            Some(0) => Outcome::Clones,
             // The filesystem does not implement extent cloning.
             Some(libc::EOPNOTSUPP) | Some(libc::EINVAL) => {
                 Outcome::FullCopy(NoReflink::Unsupported)
@@ -406,6 +415,50 @@ mod tests {
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .collect();
         assert!(leftovers.is_empty(), "probe left {leftovers:?} behind");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_probe_keeps_the_locks_this_process_holds_on_the_source() {
+        use std::os::fd::AsRawFd;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (src, dst) = (dir.path().join("src"), dir.path().join("dst"));
+        std::fs::create_dir(&src).unwrap();
+        std::fs::create_dir(&dst).unwrap();
+        std::fs::write(src.join("db.sqlite-shm"), vec![0u8; 32 * 1024]).unwrap();
+        let held = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .open(src.join("db.sqlite-shm"))
+            .unwrap();
+        let mut lock: libc::flock = unsafe { std::mem::zeroed() };
+        lock.l_type = libc::F_WRLCK as libc::c_short;
+        lock.l_whence = libc::SEEK_SET as libc::c_short;
+        assert_eq!(
+            unsafe { libc::fcntl(held.as_raw_fd(), libc::F_SETLK, &lock) },
+            0
+        );
+        let another_process_is_locked_out = || {
+            let mut query = lock;
+            let pid = unsafe { libc::fork() };
+            assert!(pid >= 0, "fork");
+            if pid == 0 {
+                unsafe {
+                    let rc = libc::fcntl(held.as_raw_fd(), libc::F_GETLK, &mut query);
+                    let locked = rc == 0 && query.l_type != libc::F_UNLCK as libc::c_short;
+                    libc::_exit(i32::from(locked));
+                }
+            }
+            let mut status = 0;
+            assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
+            libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 1
+        };
+        assert!(another_process_is_locked_out(), "precondition");
+
+        check(&src, &dst);
+
+        assert!(another_process_is_locked_out());
     }
 
     /// The source must not be modified or consumed by being probed.

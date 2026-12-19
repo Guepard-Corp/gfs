@@ -619,6 +619,10 @@ fn is_sqlite_database(path: &Path) -> bool {
     if !path.is_file() {
         return false;
     }
+    // Closing a file drops every POSIX lock this process holds on it.
+    if locked_databases().contains(&resolved(path)) {
+        return true;
+    }
     let Ok(mut f) = std::fs::File::open(path) else {
         return false;
     };
@@ -922,10 +926,11 @@ impl DatabaseProvider for SqliteProvider {
         // (init, commit, schema, checkout, export, import) runs through the
         // linked engine and needs nothing installed.
         let mut cmd = std::process::Command::new("sqlite3");
-        cmd.arg(Self::db_path(params)?);
-        if let Some(q) = query {
-            cmd.arg(q);
+        // A script on stdin otherwise runs on past a failing statement.
+        if query.is_some() {
+            cmd.arg("-bail");
         }
+        cmd.arg(Self::db_path(params)?);
         Ok(cmd)
     }
 
@@ -1152,7 +1157,9 @@ impl LocalEngine for SqliteProvider {
         conn.execute_batch("BEGIN IMMEDIATE")
             .map_err(|e| classify_lock_failure(&path, e, self.lock_timeout))?;
 
-        Ok(Some(Box::new(SqliteSnapshotGuard { conn })))
+        let database = resolved(&path);
+        locked_databases().insert(database.clone());
+        Ok(Some(Box::new(SqliteSnapshotGuard { conn, database })))
     }
 
     /// Write a SQL dump that recreates the database when replayed.
@@ -1235,37 +1242,51 @@ impl LocalEngine for SqliteProvider {
             if cols.is_empty() {
                 continue;
             }
-            let quoted: Vec<String> = cols.iter().map(|c| value_literal(&ident(c))).collect();
-            // The whole `INSERT INTO "t" VALUES(` prefix is one SQL string
-            // literal; embedding the quoted identifier on its own would end the
-            // literal early and produce a syntax error.
             // Columns are named rather than positional: a table with generated
             // columns has fewer insertable columns than declared ones, and a
             // virtual table has hidden ones, so positional values would
             // misalign.
             let column_list = cols.iter().map(|c| ident(c)).collect::<Vec<_>>().join(",");
+            // The whole `INSERT INTO "t" VALUES(` prefix is one SQL string
+            // literal; embedding the quoted identifier on its own would end the
+            // literal early and produce a syntax error.
             let prefix = sql_string_literal(&format!(
                 "INSERT INTO {}({}) VALUES(",
                 ident(&table),
                 column_list
             ));
-            let sql = format!(
-                "SELECT {} || {} || ');' FROM {}",
-                prefix,
-                quoted.join(" || ',' || "),
-                ident(&table)
-            );
+            // Bound expression depth even at SQLite's maximum table width,
+            // while keeping narrow rows in a single result column.
+            const COLUMNS_PER_CHUNK: usize = 16;
+            let mut sql = format!("SELECT {prefix} || ");
+            for (i, col) in cols.iter().enumerate() {
+                if i > 0 {
+                    sql.push_str(if i % COLUMNS_PER_CHUNK == 0 {
+                        ","
+                    } else {
+                        " || ',' || "
+                    });
+                }
+                sql.push_str(&value_literal(&ident(col)));
+            }
+            sql.push_str(&format!(" || ');' FROM {}", ident(&table)));
             let mut stmt = conn
                 .prepare(&sql)
                 .map_err(|e| ProviderError::InvalidParams(format!("dump of '{table}': {e}")))?;
             let rows = stmt
-                .query_map([], |r| r.get::<_, String>(0))
+                .query_map([], |r| {
+                    for i in 0..cols.len().div_ceil(COLUMNS_PER_CHUNK) {
+                        if i > 0 {
+                            out.push(',');
+                        }
+                        out.push_str(r.get_ref(i)?.as_str()?);
+                    }
+                    out.push('\n');
+                    Ok(())
+                })
                 .map_err(|e| ProviderError::InvalidParams(format!("dump of '{table}': {e}")))?;
             for row in rows {
-                out.push_str(&row.map_err(|e| {
-                    ProviderError::InvalidParams(format!("dump of '{table}': {e}"))
-                })?);
-                out.push('\n');
+                row.map_err(|e| ProviderError::InvalidParams(format!("dump of '{table}': {e}")))?;
             }
         }
         // AUTOINCREMENT counters, before the trailing DDL and after the rows
@@ -1319,8 +1340,21 @@ impl LocalEngine for SqliteProvider {
         // yet is exactly how a restore starts.
         let path = Self::resolve(params)?.into_path();
         let conn = Self::open(&path)?;
-        conn.execute_batch(&script)
-            .map_err(|e| ProviderError::InvalidParams(format!("import failed: {}", brief(&e))))
+        if let Err(e) = conn.execute_batch(&script) {
+            // A script that opened its own transaction (gfs's own dumps do) is
+            // still inside it, and closing the connection rolls it back.
+            // Without one, each statement before the failure has committed.
+            let applied = if conn.is_autocommit() {
+                "any statements before it were applied and remain"
+            } else {
+                "the script's transaction was rolled back, so none of it was applied"
+            };
+            return Err(ProviderError::InvalidParams(format!(
+                "import failed: {}; {applied}",
+                brief(&e)
+            )));
+        }
+        Ok(())
     }
 }
 
@@ -1361,6 +1395,13 @@ const LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 /// Holds SQLite's write lock open for the duration of a storage snapshot.
 struct SqliteSnapshotGuard {
     conn: rusqlite::Connection,
+    database: PathBuf,
+}
+
+fn locked_databases() -> std::sync::MutexGuard<'static, std::collections::HashSet<PathBuf>> {
+    static LOCKED: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<PathBuf>>> =
+        std::sync::LazyLock::new(Default::default);
+    LOCKED.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 impl SnapshotGuard for SqliteSnapshotGuard {
@@ -1371,6 +1412,7 @@ impl SnapshotGuard for SqliteSnapshotGuard {
 
 impl Drop for SqliteSnapshotGuard {
     fn drop(&mut self) {
+        locked_databases().remove(&self.database);
         // The transaction only ever held the lock, so rolling back and
         // committing are equivalent; rollback is the honest description. A
         // failure here is not actionable — closing the connection releases the
@@ -1588,7 +1630,7 @@ mod tests {
     }
 
     #[test]
-    fn query_client_command_opens_a_shell_or_runs_one_statement() {
+    fn query_client_command_opens_a_shell_or_runs_a_script_from_stdin() {
         let p = SqliteProvider::new();
         let params = params_with_path("/srv/db.sqlite");
 
@@ -1597,9 +1639,10 @@ mod tests {
         let args: Vec<_> = interactive.get_args().collect();
         assert_eq!(args, ["/srv/db.sqlite"]);
 
+        // The SQL goes on stdin; `-bail` stops the script at its first error.
         let with_query = p.query_client_command(&params, Some("SELECT 1;")).unwrap();
         let args: Vec<_> = with_query.get_args().collect();
-        assert_eq!(args, ["/srv/db.sqlite", "SELECT 1;"]);
+        assert_eq!(args, ["-bail", "/srv/db.sqlite"]);
     }
 
     /// The guard excludes other writers, and LEAVES THE LOG ALONE.
@@ -1728,6 +1771,49 @@ mod tests {
             matches!(err, ProviderError::Busy(_)),
             "real contention must be classified as busy: {err}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn finding_the_database_again_keeps_the_snapshot_write_lock() {
+        const CONTENDER_DB: &str = "GFS_TEST_CONTENDER_DB";
+        if let Ok(db) = std::env::var(CONTENDER_DB) {
+            let conn = rusqlite::Connection::open(db).unwrap();
+            conn.busy_timeout(std::time::Duration::ZERO).unwrap();
+            conn.execute_batch("BEGIN IMMEDIATE; ROLLBACK")
+                .expect("the write lock is free");
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("app.db");
+        rusqlite::Connection::open(&db)
+            .unwrap()
+            .execute_batch("CREATE TABLE t(a)")
+            .unwrap();
+        let another_process_can_write = || {
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "sqlite::tests::finding_the_database_again_keeps_the_snapshot_write_lock",
+                ])
+                .env(CONTENDER_DB, &db)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        };
+        let params = params_for_dir(dir.path());
+        assert!(another_process_can_write(), "precondition: no guard yet");
+
+        let guard = SqliteProvider::new().prepare_for_snapshot(&params).unwrap();
+        assert!(guard.is_some());
+        assert!(!another_process_can_write(), "precondition: guard held");
+        SqliteProvider::resolve(&params).unwrap();
+        assert!(!another_process_can_write());
+
+        drop(guard);
+        assert!(another_process_can_write());
     }
 
     /// A read-only database has no writer to exclude, so claiming a write lock
@@ -3000,6 +3086,73 @@ mod tests {
         assert!(!out.contains("ignored"), "{out}");
     }
 
+    #[test]
+    fn wide_tables_survive_a_dump() {
+        let src = tempfile::tempdir().unwrap();
+        let conn = rusqlite::Connection::open(src.path().join(DB_FILENAME)).unwrap();
+        let max_columns: usize = conn
+            .query_row(
+                "SELECT substr(compile_options, 12) FROM pragma_compile_options \
+                 WHERE compile_options LIKE 'MAX_COLUMN=%'",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .unwrap()
+            .parse()
+            .unwrap();
+        for width in [101, max_columns] {
+            let columns = (0..width)
+                .map(|i| {
+                    let value = match i % 6 {
+                        0 => format!("'value {i}''quoted'"),
+                        1 => "NULL".to_string(),
+                        2 => format!("-{i}"),
+                        3 => format!("{i}.25"),
+                        4 => format!("X'{i:08x}'"),
+                        _ => "CAST(X'610062' AS TEXT)".to_string(),
+                    };
+                    format!("{value} AS {}", ident(&format!("c{i}'\"")))
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            conn.execute_batch(&format!(
+                "CREATE TABLE wide{width} AS SELECT {columns};
+                 CREATE TABLE empty{width} AS SELECT * FROM wide{width} WHERE 0;"
+            ))
+            .unwrap();
+        }
+
+        let dump = src.path().join("d.sql");
+        let p = SqliteProvider::new();
+        p.export(&params_for_dir(src.path()), "sql", &dump)
+            .expect("a valid wide table must export");
+        let dst = tempfile::tempdir().unwrap();
+        p.import(&params_for_dir(dst.path()), "sql", &dump)
+            .expect("a wide dump must replay");
+
+        let back = rusqlite::Connection::open(dst.path().join(DB_FILENAME)).unwrap();
+        for width in [101, max_columns] {
+            for table in [format!("wide{width}"), format!("empty{width}")] {
+                let sql = format!("SELECT * FROM {table}");
+                let mut before = conn.prepare(&sql).unwrap();
+                let mut after = back.prepare(&sql).unwrap();
+                let mut before = before.query([]).unwrap();
+                let mut after = after.query([]).unwrap();
+                while let Some(row) = before.next().unwrap() {
+                    let restored = after.next().unwrap().expect("the stored row must survive");
+                    for i in 0..width {
+                        assert_eq!(
+                            row.get::<_, rusqlite::types::Value>(i).unwrap(),
+                            restored.get::<_, rusqlite::types::Value>(i).unwrap(),
+                            "{table} column {i}"
+                        );
+                    }
+                }
+                assert!(after.next().unwrap().is_none());
+            }
+        }
+    }
+
     /// The only assertion that means anything for export: replay the dump into
     /// an empty database and compare what comes back. Asserting on the dump
     /// text — or on a command string, as the previous container-shaped specs
@@ -3097,6 +3250,54 @@ mod tests {
             objects(&b),
             "indexes and views must be recreated"
         );
+    }
+
+    fn failed_import(script: &str) -> (tempfile::TempDir, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("bad.sql");
+        std::fs::write(&file, script).unwrap();
+        let err = SqliteProvider::new()
+            .import(&params_for_dir(dir.path()), "sql", &file)
+            .expect_err("a failing statement must fail the import")
+            .to_string();
+        assert!(err.contains("no such table: no_such_table"), "{err}");
+        (dir, err)
+    }
+
+    /// Without a transaction of its own, a script's statements before the
+    /// failing one have committed, and the error says so.
+    #[test]
+    fn a_failed_import_says_the_statements_before_it_remain() {
+        let (dir, err) = failed_import(
+            "CREATE TABLE t(b TEXT);\nINSERT INTO t VALUES('before');\n\
+             INSERT INTO no_such_table VALUES(1);\nINSERT INTO t VALUES('after');\n",
+        );
+        assert!(err.contains("were applied and remain"), "{err}");
+        let conn = rusqlite::Connection::open(dir.path().join(DB_FILENAME)).unwrap();
+        let rows: String = conn
+            .query_row("SELECT group_concat(b) FROM t", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rows, "before");
+    }
+
+    /// gfs's own dumps run inside one transaction: a failure in one leaves
+    /// nothing behind, and the error says so.
+    #[test]
+    fn a_failed_import_inside_the_scripts_transaction_applies_nothing() {
+        let (dir, err) = failed_import(
+            "BEGIN TRANSACTION;\nCREATE TABLE t(b TEXT);\nINSERT INTO t VALUES('before');\n\
+             INSERT INTO no_such_table VALUES(1);\nCOMMIT;\n",
+        );
+        assert!(err.contains("none of it was applied"), "{err}");
+        let conn = rusqlite::Connection::open(dir.path().join(DB_FILENAME)).unwrap();
+        let tables: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE name = 't'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(tables, 0, "the failed transaction must leave no table");
     }
 
     /// A trigger installed before the rows are replayed fires for every one of

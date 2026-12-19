@@ -10,7 +10,7 @@ use std::path::Path;
 use std::sync::{Arc, RwLock};
 
 use crate::model::db_user::{DeployEnvSpec, GrantSpec, RevokeSpec, RolePreset, RoleSpec};
-use crate::ports::compute::ComputeDefinition;
+use crate::ports::compute::{ComputeDefinition, ComputeResources};
 
 // ---------------------------------------------------------------------------
 // Errors
@@ -26,6 +26,59 @@ pub enum RegistryError {
 
     #[error("internal error: {0}")]
     Internal(String),
+}
+
+/// A database role's own login, for running a query as that role.
+#[derive(Clone, Copy)]
+pub struct RoleLogin<'a> {
+    pub username: &'a str,
+    pub password: &'a str,
+}
+
+impl<'a> RoleLogin<'a> {
+    /// The username, trimmed; an empty one is refused.
+    pub fn validated_username(&self) -> std::result::Result<&'a str, ProviderError> {
+        let username = self.username.trim();
+        if username.is_empty() {
+            return Err(ProviderError::InvalidParams(
+                "a query run as a role needs a role name".into(),
+            ));
+        }
+        Ok(username)
+    }
+
+    /// The validated username, single-quoted for a `sh -c` command line. The
+    /// password never goes on a command line: see [`Self::stdin_with`].
+    pub fn shell_quoted_username(&self) -> std::result::Result<String, ProviderError> {
+        Ok(crate::utils::shell::shell_single_quote(
+            self.validated_username()?,
+        ))
+    }
+
+    /// The stdin of a role-scoped query command: the password on the first
+    /// line, which the command reads into its client's password variable,
+    /// then `sql` for the client to read. A password the first line cannot
+    /// carry (a line break, or a NUL no shell variable can hold) is refused.
+    pub fn stdin_with(&self, sql: &str) -> std::result::Result<String, ProviderError> {
+        if self.password.contains(['\n', '\r', '\0']) {
+            return Err(ProviderError::InvalidParams(
+                "a role's password cannot contain a line break or a NUL".into(),
+            ));
+        }
+        if sql.trim().is_empty() {
+            return Err(ProviderError::InvalidParams("empty SQL".into()));
+        }
+        Ok(format!("{}\n{sql}", self.password))
+    }
+}
+
+impl std::fmt::Debug for RoleLogin<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RoleLogin")
+            .field("username", &self.username)
+            .field("password", &"<redacted>")
+            .finish()
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -132,6 +185,23 @@ pub struct ExportSpec {
     pub output_filename: String,
 }
 
+/// A command that loads data inside the database's own container, reading the
+/// file from standard input.
+#[derive(Debug, Clone)]
+pub struct InInstanceImport {
+    pub command: String,
+    pub atomic: bool,
+}
+
+/// A command that dumps data inside the database's own container, writing the
+/// dump to standard output and nothing else there.
+#[derive(Debug, Clone)]
+pub struct InInstanceExport {
+    pub command: String,
+    /// Name of the file the dump is saved as.
+    pub output_filename: String,
+}
+
 /// Sidecar spec for importing data into a database.
 ///
 /// The provider returns a [`ComputeDefinition`] for an ephemeral tool instance
@@ -148,6 +218,10 @@ pub struct ImportSpec {
     pub command: String,
     /// Expected name of the input file inside `definition.data_dir`.
     pub input_filename: String,
+    /// Whether `command` loads the file as one transaction, so that a failure
+    /// leaves the database as it was. Decides what a failed import reports
+    /// about the statements that ran before the failure.
+    pub atomic: bool,
 }
 
 /// Sidecar spec for extracting schema metadata from a database.
@@ -417,19 +491,22 @@ pub trait DatabaseProvider: Send + Sync {
     // Query / Interactive Terminal
     // -----------------------------------------------------------------------
 
-    /// Build a command to execute a query using the native database client (e.g. psql, mysql).
+    /// Build a command that runs the native database client (e.g. psql, mysql)
+    /// against the database instance specified by `params`.
     ///
-    /// The returned command is configured to execute `query` against the database
-    /// instance specified by `params`. If `query` is `None`, the command should
-    /// open an interactive terminal session.
-    ///
-    /// The caller is responsible for spawning the command and handling its output.
+    /// Neither the password nor `query` is ever an argument of the command:
+    /// any local user can read a process's arguments. The password goes in the
+    /// client's environment. With `query`, the command reads a script on its
+    /// stdin and stops at the first statement that fails; the caller writes
+    /// `query` there with [`run_with_stdin`]. Without it, the command opens an
+    /// interactive terminal session.
     ///
     /// # Example
     ///
     /// ```ignore
-    /// let cmd = provider.query_client_command(&params, Some("SELECT * FROM users"))?;
-    /// let output = cmd.output()?;
+    /// let sql = "SELECT * FROM users";
+    /// let mut cmd = provider.query_client_command(&params, Some(sql))?;
+    /// let output = run_with_stdin(cmd.stdout(Stdio::piped()), sql)?;
     /// println!("{}", String::from_utf8_lossy(&output.stdout));
     /// ```
     fn query_client_command(
@@ -547,6 +624,15 @@ pub trait DatabaseProvider: Send + Sync {
     ) -> std::result::Result<String, ProviderError> {
         let _ = (username, preset, default_privileges_owner);
         Err(ProviderError::UnsupportedFormat("apply_preset".into()))
+    }
+
+    fn share_reads_command(
+        &self,
+        username: &str,
+        readers: &[String],
+    ) -> std::result::Result<String, ProviderError> {
+        let _ = (username, readers);
+        Err(ProviderError::UnsupportedFormat("share_reads".into()))
     }
 
     /// Build the in-instance command that bootstraps a database's deploy
@@ -709,6 +795,30 @@ pub trait ContainerProvider: Send + Sync {
         Err(ProviderError::UnsupportedFormat("query_in_instance".into()))
     }
 
+    /// Like [`Self::query_in_instance_stdin_command`], but logged in as `login`
+    /// rather than the instance's administrative user: a host that hands
+    /// people a least-privilege role runs their SQL as that role, so what it
+    /// creates belongs to them and it cannot use administrative privileges.
+    /// It authenticates the way a client session does, with the role's own
+    /// username and password, so it does not depend on how the instance's
+    /// host-based auth treats local connections. The password and the SQL
+    /// reach the command on stdin ([`RoleLogin::stdin_with`]), never in its
+    /// arguments.
+    ///
+    /// The default refuses. A provider must never satisfy this by running as
+    /// its administrative user, which is the thing the caller is avoiding.
+    fn query_in_instance_stdin_command_as(
+        &self,
+        sql: &str,
+        database: Option<&str>,
+        login: &RoleLogin<'_>,
+    ) -> std::result::Result<StdinCommand, ProviderError> {
+        let _ = (sql, database, login);
+        Err(ProviderError::UnsupportedFormat(
+            "query_in_instance as a role".into(),
+        ))
+    }
+
     /// Compute definition used for provisioning (image, env, ports, data dir, etc.).
     fn definition(&self) -> ComputeDefinition;
 
@@ -733,6 +843,15 @@ pub trait ContainerProvider: Send + Sync {
     ) -> Vec<DatabaseProviderArg> {
         let _ = params;
         Vec::new()
+    }
+
+    /// Engine settings derived from the resources a database is provisioned
+    /// with (its performance class). Explicit `[compute.params]` override them.
+    ///
+    /// Default: nothing (the engine's own defaults apply).
+    fn params_for_resources(&self, resources: &ComputeResources) -> BTreeMap<String, String> {
+        let _ = resources;
+        BTreeMap::new()
     }
 
     /// [`definition`](Self::definition) with `params` rendered and appended to
@@ -765,6 +884,23 @@ pub trait ContainerProvider: Send + Sync {
     /// The compute runtime runs these commands in the container before taking the snapshot.
     fn prepare_for_snapshot(&self, params: &ConnectionParams) -> Result<Vec<String>>;
 
+    /// Adjust `definition` to the resources it declares, once
+    /// `definition.resources` is set: settings the engine cannot derive from
+    /// its cgroup itself, such as a fixed JVM heap. Called wherever a
+    /// definition is (re)built, so a rebuild re-derives them from the record.
+    ///
+    /// Default: nothing.
+    fn fit_to_resources(&self, _definition: &mut ComputeDefinition) {}
+
+    /// Least memory, in MiB, this engine can run with under a memory limit.
+    /// Init refuses a declaration below it rather than provision a database
+    /// that cannot boot.
+    ///
+    /// Default: `None` (no floor).
+    fn minimum_memory_mb(&self) -> Option<u32> {
+        None
+    }
+
     /// Return the user/group that should own files under the provider's `definition().data_dir`
     /// inside the container (for example `"postgres:postgres"`).
     ///
@@ -794,8 +930,14 @@ pub trait ContainerProvider: Send + Sync {
         &[]
     }
 
+    /// Probe attempts, 500 ms apart, before startup is reported as failed.
+    ///
+    /// Default: 360, at least 3 min with each exec. A first start initialises
+    /// the data directory before the database listens: MySQL 8.0 took 67-99 s
+    /// to accept TCP on a loaded Linux host, and initdb on Windows Docker
+    /// Desktop's 9P layer is slow too.
     fn container_startup_probe_attempts(&self) -> u32 {
-        120
+        360
     }
 
     /// Describe how to export data in the given format as a sidecar task.
@@ -830,6 +972,28 @@ pub trait ContainerProvider: Send + Sync {
         _input_filename: &str,
     ) -> std::result::Result<ImportSpec, ProviderError> {
         Err(ProviderError::UnsupportedFormat(format.to_string()))
+    }
+
+    /// Import run inside the database's own container, for a runtime that
+    /// cannot hand a file to a task container. `None` when this provider has
+    /// no such path, and the sidecar of [`ContainerProvider::import_spec`] is
+    /// the only one. `input_filename` is the basename of the user's file, for
+    /// providers whose handling depends on it (compression, a table name).
+    fn import_in_instance(
+        &self,
+        _format: &str,
+        _input_filename: &str,
+    ) -> std::result::Result<Option<InInstanceImport>, ProviderError> {
+        Ok(None)
+    }
+
+    /// Export run inside the database's own container; see
+    /// [`ContainerProvider::import_in_instance`].
+    fn export_in_instance(
+        &self,
+        _format: &str,
+    ) -> std::result::Result<Option<InInstanceExport>, ProviderError> {
+        Ok(None)
     }
 
     /// Return a sidecar spec for schema extraction, or `None` if not supported.
@@ -885,6 +1049,38 @@ pub trait ContainerProvider: Send + Sync {
 pub struct StdinCommand {
     pub command: String,
     pub stdin: String,
+}
+
+/// Spawns `cmd` with `input` written to its stdin, then waits for it.
+///
+/// The stdout and stderr the caller configured are kept: inherited ones stay
+/// on the terminal, piped ones are returned in the [`std::process::Output`].
+/// The input is written from its own thread, so a client that answers before
+/// it has read everything cannot deadlock against a full output pipe.
+pub fn run_with_stdin(
+    cmd: &mut std::process::Command,
+    input: &str,
+) -> std::io::Result<std::process::Output> {
+    use std::io::Write;
+
+    let mut child = cmd.stdin(std::process::Stdio::piped()).spawn()?;
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| std::io::Error::other("the client's stdin is not piped"))?;
+    let input = input.to_owned();
+    let writer = std::thread::spawn(move || stdin.write_all(input.as_bytes()));
+    let output = child.wait_with_output()?;
+    let written = writer
+        .join()
+        .map_err(|_| std::io::Error::other("writing the client's stdin panicked"))?;
+    match written {
+        // The client stopped reading, e.g. after a failed login: its exit
+        // status already says what went wrong.
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(output),
+        Err(e) => Err(e),
+        Ok(()) => Ok(output),
+    }
 }
 
 impl std::fmt::Debug for StdinCommand {
@@ -995,6 +1191,32 @@ pub fn embedded_provider_name(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn run_with_stdin_feeds_the_child_and_survives_input_larger_than_a_pipe() {
+        // Far more than a pipe buffer each way: writing it all before reading
+        // the echo would block forever.
+        let input = "x".repeat(1 << 20);
+        let output = super::run_with_stdin(
+            std::process::Command::new("cat").stdout(std::process::Stdio::piped()),
+            &input,
+        )
+        .expect("cat runs");
+        assert!(output.status.success());
+        assert_eq!(output.stdout.len(), input.len());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_with_stdin_reports_the_status_of_a_client_that_stops_reading() {
+        let output = super::run_with_stdin(
+            std::process::Command::new("sh").args(["-c", "exit 7"]),
+            &"x".repeat(1 << 20),
+        )
+        .expect("a closed stdin is not an error of its own");
+        assert_eq!(output.status.code(), Some(7));
+    }
+
     use super::*;
 
     use std::path::PathBuf;
@@ -1119,6 +1341,80 @@ mod tests {
     }
 
     #[test]
+    fn a_provider_that_cannot_run_as_a_role_refuses_instead_of_using_its_admin() {
+        let provider = TestProvider {
+            name: "test".into(),
+        };
+        let login = RoleLogin {
+            username: "owner",
+            password: "s3cret",
+        };
+        let error = provider
+            .query_in_instance_stdin_command_as("select 1", None, &login)
+            .expect_err("the default refuses");
+        assert!(
+            matches!(error, ProviderError::UnsupportedFormat(_)),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_role_login_refuses_an_empty_username_and_keeps_its_password_out_of_debug() {
+        let empty = RoleLogin {
+            username: "  ",
+            password: "s3cret",
+        };
+        assert!(matches!(
+            empty.validated_username(),
+            Err(ProviderError::InvalidParams(_))
+        ));
+        let login = RoleLogin {
+            username: " owner ",
+            password: "s3cret",
+        };
+        assert_eq!(login.validated_username().unwrap(), "owner");
+        assert!(!format!("{login:?}").contains("s3cret"));
+    }
+
+    #[test]
+    fn a_role_login_puts_its_password_on_the_first_stdin_line_and_quotes_only_the_username() {
+        let login = RoleLogin {
+            username: "o'wner",
+            password: "pa'ss word",
+        };
+        assert_eq!(
+            login.stdin_with("select 1;\nselect 2;").unwrap(),
+            "pa'ss word\nselect 1;\nselect 2;"
+        );
+        assert_eq!(login.shell_quoted_username().unwrap(), r#"'o'\''wner'"#);
+    }
+
+    #[test]
+    fn a_role_login_refuses_a_password_its_first_stdin_line_cannot_carry() {
+        for password in ["two\nlines", "carriage\rreturn", "nul\0byte"] {
+            let login = RoleLogin {
+                username: "owner",
+                password,
+            };
+            assert!(
+                matches!(
+                    login.stdin_with("select 1"),
+                    Err(ProviderError::InvalidParams(_))
+                ),
+                "{password:?}"
+            );
+        }
+        let login = RoleLogin {
+            username: "owner",
+            password: "s3cret",
+        };
+        assert!(matches!(
+            login.stdin_with("  "),
+            Err(ProviderError::InvalidParams(_))
+        ));
+    }
+
+    #[test]
     fn test_provider_version_from_image() {
         let provider = TestProvider {
             name: "test".into(),
@@ -1189,12 +1485,12 @@ mod tests {
     }
 
     #[test]
-    fn test_provider_default_startup_probe_attempts_is_a_minute() {
+    fn test_provider_default_startup_probe_attempts_is_three_minutes() {
         let provider = TestProvider {
             name: "test".into(),
         };
 
-        assert_eq!(provider.container_startup_probe_attempts(), 120);
+        assert_eq!(provider.container_startup_probe_attempts(), 360);
     }
 
     #[test]

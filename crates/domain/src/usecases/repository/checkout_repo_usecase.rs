@@ -6,14 +6,13 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
 
 use thiserror::Error;
 
+use super::startup_probes::wait_until_healthy;
 use crate::model::config::RuntimeConfig;
 use crate::ports::compute::{
-    Compute, ComputeCapabilities, ComputeDefinition, ComputeError, InstanceId, InstanceState,
-    RuntimeDescriptor,
+    Compute, ComputeDefinition, ComputeError, InstanceId, InstanceState, RuntimeDescriptor,
 };
 use crate::ports::database_provider::{
     ConnectionParams, DatabaseProviderRegistry, ProviderError, SnapshotGuard,
@@ -43,6 +42,14 @@ pub enum CheckoutRepoError {
     )]
     WorkspaceDirty(String),
 
+    /// The commit records a file list, but it cannot be read, so whether the
+    /// workspace holds uncommitted work is unknown. Not reported as clean.
+    #[error(
+        "cannot tell whether the workspace has uncommitted changes: {0}. \
+         Pass --force to check out anyway, discarding anything uncommitted"
+    )]
+    WorkspaceUnverifiable(String),
+
     #[error("{0}")]
     Busy(String),
 }
@@ -56,6 +63,58 @@ pub const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(120);
 // ---------------------------------------------------------------------------
 // Use case
 // ---------------------------------------------------------------------------
+
+/// Run the provider's snapshot preparation in the repository's database, if
+/// it is running, ignoring failure.
+///
+/// Used before the database is stopped, as well as before a comparison: what
+/// the preparation writes into the data directory (MySQL's catalog record) is
+/// what a later checkout needs to compare that workspace once its server has
+/// started again.
+pub async fn prepare_running_database<R: DatabaseProviderRegistry + ?Sized>(
+    compute: &dyn Compute,
+    registry: &R,
+    path: &Path,
+) {
+    let Ok(Some(environment)) = repo_layout::get_environment_config(path) else {
+        return;
+    };
+    let Ok(Some(runtime)) = repo_layout::get_runtime_config(path) else {
+        return;
+    };
+    let Some(provider) = registry.get(&environment.database_provider) else {
+        return;
+    };
+    let Ok(container) = provider.require_container() else {
+        return;
+    };
+    let instance_id = InstanceId(runtime.container_name.clone());
+    if !matches!(
+        compute.status(&instance_id).await,
+        Ok(status) if status.state == InstanceState::Running
+    ) {
+        return;
+    }
+    let Ok(conn_info) = compute
+        .get_task_connection_info(&instance_id, container.default_port())
+        .await
+    else {
+        return;
+    };
+    let params = ConnectionParams {
+        host: conn_info.host,
+        port: conn_info.port,
+        env: conn_info.env,
+    };
+    if let Ok(commands) = container.prepare_for_snapshot(&params)
+        && let Err(e) = compute.prepare_for_snapshot(&instance_id, &commands).await
+    {
+        tracing::debug!(
+            error = %e,
+            "could not prepare the database; its data directory is used as it stands"
+        );
+    }
+}
 
 /// Use case for checking out a branch or commit.
 ///
@@ -115,6 +174,10 @@ impl<R: DatabaseProviderRegistry> CheckoutRepoUseCase<R> {
     /// revision (a branch about to be created), no commits yet, or a commit
     /// that predates file lists. Checkout then proceeds and reports its own
     /// error, rather than refusing on a fact this does not have.
+    ///
+    /// A commit that does record a file list which then cannot be read is
+    /// different: the list is damaged, and proceeding would overwrite whatever
+    /// the workspace holds unchecked. That refuses, as `WorkspaceUnverifiable`.
     async fn uncommitted_changes(
         &self,
         path: &Path,
@@ -129,8 +192,18 @@ impl<R: DatabaseProviderRegistry> CheckoutRepoUseCase<R> {
         let Ok(commit) = repo_layout::get_commit_from_hash(path, &commit_hash) else {
             return Ok(None);
         };
-        let Ok(Some(baseline)) = repo_layout::get_file_entries_for_commit(path, &commit) else {
-            return Ok(None);
+        let baseline = match repo_layout::get_file_entries_for_commit(path, &commit) {
+            Ok(Some(baseline)) => baseline,
+            Ok(None) => return Ok(None),
+            // A recorded list that cannot be read is no evidence of "clean";
+            // refuse unless there is no workspace that could hold any work.
+            Err(_) if matches!(workspace.try_exists(), Ok(false)) => return Ok(None),
+            Err(e) => {
+                return Err(CheckoutRepoError::WorkspaceUnverifiable(format!(
+                    "the file list of commit {} cannot be read ({e})",
+                    repo_layout::format_commit_hash(&commit_hash, false)
+                )));
+            }
         };
         // The provider says which files it maintains for itself; an unknown or
         // absent one yields nothing, which keeps the conservative behaviour.
@@ -152,6 +225,7 @@ impl<R: DatabaseProviderRegistry> CheckoutRepoUseCase<R> {
         // The provider compares such a file against the commit's own copy.
         if let Some(provider) = &provider
             && commit.snapshot_hash.len() > 2
+            && commit.snapshot_hash.is_char_boundary(2)
         {
             let snapshot = repo_layout::snapshot_path(path, &commit.snapshot_hash);
             changed.retain(|file| {
@@ -178,49 +252,7 @@ impl<R: DatabaseProviderRegistry> CheckoutRepoUseCase<R> {
     /// See the call site for why this precedes the dirty comparison and why it
     /// does not fail the checkout.
     async fn flush_before_comparing(&self, path: &Path) {
-        let Ok(Some(environment)) = repo_layout::get_environment_config(path) else {
-            return;
-        };
-        let Ok(Some(runtime)) = repo_layout::get_runtime_config(path) else {
-            return;
-        };
-        let Some(provider) = self.registry.get(&environment.database_provider) else {
-            return;
-        };
-        let Ok(container) = provider.require_container() else {
-            return;
-        };
-        let instance_id = InstanceId(runtime.container_name.clone());
-        if !matches!(
-            self.compute.status(&instance_id).await,
-            Ok(status) if status.state == InstanceState::Running
-        ) {
-            return;
-        }
-        let Ok(conn_info) = self
-            .compute
-            .get_task_connection_info(&instance_id, container.default_port())
-            .await
-        else {
-            return;
-        };
-        let params = ConnectionParams {
-            host: conn_info.host,
-            port: conn_info.port,
-            env: conn_info.env,
-        };
-        if let Ok(commands) = container.prepare_for_snapshot(&params)
-            && let Err(e) = self
-                .compute
-                .prepare_for_snapshot(&instance_id, &commands)
-                .await
-        {
-            tracing::debug!(
-                error = %e,
-                "could not flush the database before comparing the workspace; \
-                 comparing it as it stands"
-            );
-        }
+        prepare_running_database(self.compute.as_ref(), self.registry.as_ref(), path).await;
     }
 
     /// Check out `revision` (branch name or full 64-char commit hash) at `path`.
@@ -266,9 +298,13 @@ impl<R: DatabaseProviderRegistry> CheckoutRepoUseCase<R> {
         //
         // Best effort: a stopped database has already flushed on shutdown, and
         // one that cannot be reached is not writing either.
-        if !self.force && create_branch.is_none() {
-            self.flush_before_comparing(&path).await;
-        }
+        //
+        // Also when nothing is compared (a new branch, --force): the database
+        // is stopped below, and the preparation is also what lets a later
+        // checkout compare the workspace left here. MySQL records its catalog
+        // in it, without which that workspace reads as changed once its
+        // server has started.
+        self.flush_before_comparing(&path).await;
 
         let _repo_lock = RepoLock::acquire_waiting(&path, LOCK_WAIT).map_err(|e| match e {
             // "another operation", not "a commit": a second checkout holds this
@@ -305,7 +341,17 @@ impl<R: DatabaseProviderRegistry> CheckoutRepoUseCase<R> {
                     RepositoryError::RevisionNotFound("(empty branch name)".to_string()),
                 ));
             }
-            Some(_) => {
+            Some(branch_name) => {
+                // Here as well as in `create_branch`, because that runs after the
+                // compute is stopped: refused only there, a bad name would leave
+                // the database offline.
+                crate::repo_utils::branch_name::validate_branch_name(branch_name.trim()).map_err(
+                    |e| {
+                        CheckoutRepoError::Repository(RepositoryError::InvalidBranchName(
+                            e.to_string(),
+                        ))
+                    },
+                )?;
                 let start_rev = if revision.is_empty() {
                     "HEAD"
                 } else {
@@ -478,10 +524,17 @@ impl<R: DatabaseProviderRegistry> CheckoutRepoUseCase<R> {
             .require_container()
             .map_err(|e| CheckoutRepoError::Compute(ComputeError::Internal(e.to_string())))?;
         let mut definition = container.definition_with_overrides(&params);
-        let recorded_image = crate::model::config::GfsConfig::load(path)
-            .ok()
-            .and_then(|config| config.compute_image());
-        if let Some(image) = recorded_image {
+        let recorded = crate::model::config::GfsConfig::load(path).ok();
+        // Re-apply the recorded resource profile on checkout re-provision, mirroring
+        // the k8s adapter (compute-kubernetes/checkout.rs): the repository is the
+        // authoritative copy, so a Docker rebuild from the provider default does not
+        // silently drop the limits. compute-docker turns this into HostConfig.memory.
+        definition.resources = recorded.as_ref().and_then(|c| c.compute_resources());
+        container.fit_to_resources(&mut definition);
+        definition.profile.extension = recorded
+            .as_ref()
+            .and_then(|config| config.compute_extension());
+        if let Some(image) = recorded.and_then(|config| config.compute_image()) {
             definition.image = image;
         } else if !environment.database_version.is_empty() {
             let base = definition
@@ -514,10 +567,7 @@ impl<R: DatabaseProviderRegistry> CheckoutRepoUseCase<R> {
             }
         }
         let compute_data_path = definition.data_dir.to_string_lossy().into_owned();
-        let repair_target = definition
-            .user
-            .clone()
-            .or_else(|| container.data_dir_owner().map(str::to_string));
+        let repair_target = repair_owner(definition.user.as_deref(), container.data_dir_owner());
         let startup_probes = container.container_startup_probes();
         let probe_attempts = container.container_startup_probe_attempts();
 
@@ -557,8 +607,9 @@ impl<R: DatabaseProviderRegistry> CheckoutRepoUseCase<R> {
                         repair_target.as_deref(),
                     )
                     .await;
-                    self.assert_container_healthy(instance_id, startup_probes, probe_attempts)
-                        .await?;
+                    wait_until_healthy(&*self.compute, instance_id, startup_probes, probe_attempts)
+                        .await
+                        .map_err(CheckoutRepoError::Compute)?;
                     return Ok(());
                 }
                 Err(ComputeError::NotFound(_)) => {
@@ -597,8 +648,9 @@ impl<R: DatabaseProviderRegistry> CheckoutRepoUseCase<R> {
             .await;
         }
         let _ = self.compute.start(&new_id, Default::default()).await?;
-        self.assert_container_healthy(&new_id, startup_probes, probe_attempts)
-            .await?;
+        wait_until_healthy(&*self.compute, &new_id, startup_probes, probe_attempts)
+            .await
+            .map_err(CheckoutRepoError::Compute)?;
         let runtime = self
             .compute
             .describe_runtime()
@@ -617,88 +669,6 @@ impl<R: DatabaseProviderRegistry> CheckoutRepoUseCase<R> {
                 },
             )
             .await?;
-        Ok(())
-    }
-
-    async fn assert_container_healthy(
-        &self,
-        instance_id: &InstanceId,
-        startup_probes: &[&'static str],
-        probe_attempts: u32,
-    ) -> std::result::Result<(), CheckoutRepoError> {
-        if startup_probes.is_empty() {
-            return Ok(());
-        }
-
-        let caps = self
-            .compute
-            .capabilities()
-            .await
-            .unwrap_or(ComputeCapabilities {
-                supports_stream_snapshot: false,
-                supports_exec_as_root: false,
-                db_live_during_snapshot: false,
-            });
-        // Startup probes are connectivity checks (pg_isready, mysqladmin ping) that do
-        // not require root. When exec-as-root is unavailable, run as the container's
-        // default user so health is still verified — do not skip entirely.
-        let exec_user = if caps.supports_exec_as_root {
-            Some("0:0")
-        } else {
-            tracing::warn!(
-                instance = %instance_id,
-                "compute runtime cannot exec as root; running startup probes as default container user"
-            );
-            None
-        };
-
-        // Postgres cold-start on Windows Docker Desktop / WSL2 routinely
-        // exceeds 3 s — bind-mount + initdb on the 9P layer is slow. Probe
-        // for up to ~60 s so first-time checkouts after a snapshot land
-        // before failing. Tests use a tiny budget to stay fast.
-        #[cfg(not(test))]
-        let probe_attempts_budget = probe_attempts;
-        #[cfg(test)]
-        let probe_attempts_budget = probe_attempts.min(15);
-        #[cfg(not(test))]
-        const PROBE_SLEEP_MS: u64 = 500;
-        #[cfg(test)]
-        const PROBE_SLEEP_MS: u64 = 10;
-
-        for probe in startup_probes {
-            let cmd = probe.trim();
-            if cmd.is_empty() {
-                continue;
-            }
-            let mut last_out = None;
-            let mut ok = false;
-            for attempt in 0..probe_attempts_budget {
-                if attempt > 0 {
-                    tokio::time::sleep(Duration::from_millis(PROBE_SLEEP_MS)).await;
-                }
-                let out = self
-                    .compute
-                    .exec(instance_id, cmd, exec_user)
-                    .await
-                    .map_err(CheckoutRepoError::Compute)?;
-                if out.exit_code == 0 {
-                    ok = true;
-                    break;
-                }
-                last_out = Some(out);
-            }
-            if !ok {
-                let out = last_out.unwrap();
-                return Err(CheckoutRepoError::Compute(ComputeError::Internal(format!(
-                    "database startup probe failed after {} attempts (exit {}): {}\nstdout: {}\nstderr: {}",
-                    probe_attempts_budget,
-                    out.exit_code,
-                    cmd,
-                    out.stdout.trim(),
-                    out.stderr.trim()
-                ))));
-            }
-        }
         Ok(())
     }
 
@@ -786,6 +756,25 @@ impl<R: DatabaseProviderRegistry> CheckoutRepoUseCase<R> {
     }
 }
 
+/// Who a restored workspace is handed to before the database starts.
+///
+/// The container runs as the host user, so a restore made by that user is
+/// readable by the database. Except root: the image's entrypoint drops from
+/// root to its own database user, and a workspace handed to root is then
+/// unreadable. Measured on Linux with gfs run as root: checking out the
+/// current branch left the files root:root 0700, and Postgres panicked on
+/// "global/pg_control: Permission denied" (exit 133). Root gets the provider's
+/// own data owner instead.
+fn repair_owner(container_user: Option<&str>, data_dir_owner: Option<&str>) -> Option<String> {
+    let is_root = |u: &str| u.split(':').next().map(str::trim) == Some("0");
+    match container_user.filter(|u| !u.trim().is_empty()) {
+        Some(user) if !is_root(user) => Some(user.to_string()),
+        user => data_dir_owner
+            .map(str::to_string)
+            .or(user.map(str::to_string)),
+    }
+}
+
 fn paths_differ(active: &str, current_bind: &str) -> bool {
     let a = std::path::Path::new(active);
     let b = std::path::Path::new(current_bind);
@@ -802,6 +791,31 @@ fn paths_differ(active: &str, current_bind: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ports::compute::ComputeCapabilities;
+
+    #[test]
+    fn a_restore_is_handed_to_the_host_user_unless_that_user_is_root() {
+        let pg = Some("postgres:postgres");
+        assert_eq!(
+            repair_owner(Some("1000:1000"), pg).as_deref(),
+            Some("1000:1000")
+        );
+        assert_eq!(
+            repair_owner(Some("0:0"), pg).as_deref(),
+            Some("postgres:postgres")
+        );
+        assert_eq!(
+            repair_owner(Some("0"), pg).as_deref(),
+            Some("postgres:postgres")
+        );
+        assert_eq!(repair_owner(None, pg).as_deref(), Some("postgres:postgres"));
+        assert_eq!(
+            repair_owner(Some(" "), pg).as_deref(),
+            Some("postgres:postgres")
+        );
+        // A provider without its own owner keeps the old behaviour.
+        assert_eq!(repair_owner(Some("0:0"), None).as_deref(), Some("0:0"));
+    }
 
     use std::path::PathBuf;
     use std::sync::Arc;
@@ -1184,6 +1198,93 @@ mod tests {
         }
     }
 
+    /// A repository with one real commit on `main` whose file list is recorded,
+    /// and a populated `main` workspace. Returns the commit's object path.
+    async fn repo_with_a_recorded_file_list(repo: &Path) -> PathBuf {
+        use crate::adapters::gfs_repository::GfsRepository;
+        use crate::model::commit::NewCommit;
+        repo_layout::init_repo_layout(repo, None).unwrap();
+        let snap = "ab".to_string() + &"c".repeat(62);
+        let snap_dir = repo_layout::ensure_snapshot_path(repo, &snap).unwrap();
+        std::fs::create_dir_all(&snap_dir).unwrap();
+        std::fs::write(snap_dir.join("data.txt"), "committed\n").unwrap();
+        let new_commit = NewCommit::new(
+            "first".into(),
+            "t".into(),
+            None,
+            "t".into(),
+            None,
+            snap,
+            None,
+        );
+        let hash = GfsRepository::new().commit(repo, new_commit).await.unwrap();
+        let (_, workspace) = repo_layout::checkout_target(repo, "main").unwrap();
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::write(workspace.join("data.txt"), "uncommitted\n").unwrap();
+        let (dir, file) = hash.split_at(2);
+        repo.join(".gfs/objects").join(dir).join(file)
+    }
+
+    fn real_repo_usecase() -> CheckoutRepoUseCase<MockRegistry> {
+        CheckoutRepoUseCase::new(
+            Arc::new(crate::adapters::gfs_repository::GfsRepository::new()),
+            Arc::new(MockCompute),
+            Arc::new(MockRegistry),
+        )
+    }
+
+    /// A recorded file list that cannot be read used to read as "clean", so
+    /// checkout overwrote the workspace without asking. Both ways it happens on
+    /// disk: the list's object is missing, or it is there and does not decode.
+    #[tokio::test]
+    async fn an_unreadable_file_list_refuses_checkout_instead_of_reading_as_clean() {
+        for damage in ["missing", "undecodable"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let repo = tmp.path().canonicalize().unwrap();
+            let object = repo_with_a_recorded_file_list(&repo).await;
+            let mut commit: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&object).unwrap()).unwrap();
+            let files_ref = commit["files_ref"].as_str().unwrap().to_string();
+            if damage == "missing" {
+                commit["files_ref"] = serde_json::Value::from("f".repeat(64));
+                std::fs::write(&object, serde_json::to_vec(&commit).unwrap()).unwrap();
+            } else {
+                let (dir, file) = files_ref.split_at(2);
+                std::fs::write(repo.join(".gfs/objects").join(dir).join(file), b"\xff\xff")
+                    .unwrap();
+            }
+
+            match real_repo_usecase()
+                .run(repo.clone(), "main".into(), None)
+                .await
+            {
+                Err(CheckoutRepoError::WorkspaceUnverifiable(msg)) => {
+                    assert!(msg.contains("cannot be read"), "{damage}: {msg}")
+                }
+                other => panic!("{damage}: expected a refusal, got {other:?}"),
+            }
+            let forced = real_repo_usecase()
+                .with_force(true)
+                .run(repo.clone(), "main".into(), None)
+                .await;
+            assert!(
+                forced.is_ok(),
+                "{damage}: --force must go through, got {forced:?}"
+            );
+
+            // No workspace, nothing to lose: not refused.
+            let (_, workspace) = repo_layout::checkout_target(&repo, "main").unwrap();
+            std::fs::remove_dir_all(&workspace).unwrap();
+            let r = real_repo_usecase()
+                .run(repo.clone(), "main".into(), None)
+                .await;
+            assert!(
+                !matches!(r, Err(CheckoutRepoError::WorkspaceUnverifiable(_))),
+                "{damage}: refused with no workspace to protect: {r:?}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn checkout_revision() {
         let repo = MockRepository {
@@ -1235,6 +1336,133 @@ mod tests {
             .run(dir.path().to_path_buf(), "main".into(), Some("".into()))
             .await;
         assert!(matches!(result, Err(CheckoutRepoError::Repository(_))));
+    }
+
+    /// A compute that fails the test if it is ever touched. Only the methods the
+    /// trait leaves without a default are written out.
+    struct ComputeMustNotBeTouched;
+
+    #[async_trait]
+    impl Compute for ComputeMustNotBeTouched {
+        async fn provision(
+            &self,
+            _: &ComputeDefinition,
+        ) -> crate::ports::compute::Result<InstanceId> {
+            unimplemented!("provision")
+        }
+        async fn start(
+            &self,
+            _: &InstanceId,
+            _: StartOptions,
+        ) -> crate::ports::compute::Result<InstanceStatus> {
+            unimplemented!("start")
+        }
+        async fn stop(&self, _: &InstanceId) -> crate::ports::compute::Result<InstanceStatus> {
+            panic!("compute stopped before the branch name was checked")
+        }
+        async fn restart(&self, _: &InstanceId) -> crate::ports::compute::Result<InstanceStatus> {
+            unimplemented!("restart")
+        }
+        async fn status(&self, _: &InstanceId) -> crate::ports::compute::Result<InstanceStatus> {
+            unimplemented!("status")
+        }
+        async fn prepare_for_snapshot(
+            &self,
+            _: &InstanceId,
+            _: &[String],
+        ) -> crate::ports::compute::Result<()> {
+            unimplemented!("prepare_for_snapshot")
+        }
+        async fn logs(
+            &self,
+            _: &InstanceId,
+            _: crate::ports::compute::LogsOptions,
+        ) -> crate::ports::compute::Result<Vec<crate::ports::compute::LogEntry>> {
+            unimplemented!("logs")
+        }
+        async fn pause(&self, _: &InstanceId) -> crate::ports::compute::Result<InstanceStatus> {
+            unimplemented!("pause")
+        }
+        async fn unpause(&self, _: &InstanceId) -> crate::ports::compute::Result<InstanceStatus> {
+            unimplemented!("unpause")
+        }
+        async fn get_connection_info(
+            &self,
+            _: &InstanceId,
+            _: u16,
+        ) -> crate::ports::compute::Result<crate::ports::compute::InstanceConnectionInfo> {
+            unimplemented!("get_connection_info")
+        }
+        async fn get_instance_data_mount_host_path(
+            &self,
+            _: &InstanceId,
+            _: &str,
+        ) -> crate::ports::compute::Result<Option<PathBuf>> {
+            unimplemented!("get_instance_data_mount_host_path")
+        }
+        async fn remove_instance(&self, _: &InstanceId) -> crate::ports::compute::Result<()> {
+            unimplemented!("remove_instance")
+        }
+        async fn get_task_connection_info(
+            &self,
+            _: &InstanceId,
+            _: u16,
+        ) -> crate::ports::compute::Result<crate::ports::compute::InstanceConnectionInfo> {
+            unimplemented!("get_task_connection_info")
+        }
+        async fn run_task(
+            &self,
+            _: &ComputeDefinition,
+            _: &str,
+            _: Option<&InstanceId>,
+        ) -> crate::ports::compute::Result<crate::ports::compute::ExecOutput> {
+            unimplemented!("run_task")
+        }
+    }
+
+    /// The MCP checkout tool and the data plane's local checkout call `run`
+    /// directly, without the CLI's check. A refused name must be refused here,
+    /// and before the compute is stopped, so a bad request never takes the
+    /// database offline. `MockRepository::create_branch` accepts anything, so
+    /// the refusal can only come from `run` itself.
+    #[tokio::test]
+    async fn checkout_create_branch_refuses_reserved_names_before_stopping_compute() {
+        for name in [
+            "detached",
+            "Detached",
+            "detached/x",
+            "x.lock",
+            "-x",
+            ".hidden",
+            "a b",
+            "a//b",
+        ] {
+            let usecase = CheckoutRepoUseCase::new(
+                Arc::new(MockRepository {
+                    current_commit: "abc123".into(),
+                    runtime_config: Some(RuntimeConfig {
+                        runtime_provider: "docker".into(),
+                        runtime_version: "24".into(),
+                        container_name: "container-1".into(),
+                    }),
+                }),
+                Arc::new(ComputeMustNotBeTouched),
+                Arc::new(MockRegistry),
+            );
+            let dir = tempfile::tempdir().unwrap();
+            let result = usecase
+                .run(dir.path().to_path_buf(), "main".into(), Some(name.into()))
+                .await;
+            assert!(
+                matches!(
+                    result,
+                    Err(CheckoutRepoError::Repository(
+                        RepositoryError::InvalidBranchName(_)
+                    ))
+                ),
+                "{name:?} should be refused as an invalid branch name, got {result:?}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -1803,7 +2031,7 @@ mod tests {
         }
     }
 
-    /// Provider that exposes one startup probe so `assert_container_healthy` is exercised.
+    /// Provider that exposes one startup probe so `wait_until_healthy` is exercised.
     struct MockProviderWithProbe {
         probe_attempts: u32,
     }

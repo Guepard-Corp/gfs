@@ -82,7 +82,7 @@ GFS makes agent-driven database work safe by default:
 
 ## Supported Databases
 
-- **PostgreSQL** (versions 13-18)
+- **PostgreSQL** (versions 14-18)
 - **MySQL** (versions 8.0-8.1)
 - **SQLite** (version 3) — embedded, so no container runtime is required
 
@@ -134,6 +134,9 @@ gfs init --database-provider postgres --database-version 17
 ```
 
 This creates a `.gfs` directory and starts a PostgreSQL database in a Docker container.
+The first run pulls the `ghcr.io/guepard-corp/gfs-postgres:<version>-<gfs version>` image, which ships the gfs
+extension; a `gfs-postgres:<version>` image you built yourself is used instead when it exists. If init fails, it
+removes what it created, so you can run it again.
 
 ### 4. Check status
 
@@ -308,12 +311,32 @@ Initialize a new GFS repository.
 gfs init --database-provider <provider> --database-version <version>
 ```
 
+### `gfs clone <source> <target>`
+
+Copy a database from one of its commits into a new, independent database.
+
+```bash
+gfs clone ./shop ./shop-copy                       # the latest commit
+gfs clone ./shop ./shop-copy --snapshot <commit>   # a given commit
+gfs clone ./shop ./shop-copy --branch <name>       # the tip of a branch
+```
+
+The copy keeps the source's engine, version, image, settings and credentials, and starts
+with a single commit naming its source. `<source>` and `<target>` are paths to GFS
+repositories; changes made since the source's last commit are not copied.
+
 ### `gfs lazy clone` (experimental)
 
-Everything specific to lazy clones lives under `gfs lazy`: `clone`, `status`, `pull`,
-`source` and `freeze`. They used to be top-level (`gfs clone --from`, `gfs fetch`,
-`gfs pull`, `gfs remote`, `gfs freeze`); those spellings still work for one release
-and print a warning naming the new one.
+Everything specific to lazy clones is grouped under `gfs lazy`. Each command also has a
+top-level form, and both are supported:
+
+| Grouped | Top-level |
+| --- | --- |
+| `gfs lazy clone <url> [PATH] [--freeze]` | `gfs clone --from <url> [PATH] [--snapshot]` |
+| `gfs lazy status` | `gfs fetch` |
+| `gfs lazy pull` | `gfs pull` |
+| `gfs lazy source` | `gfs remote` |
+| `gfs lazy freeze` | `gfs freeze` |
 
 Lazily clone a remote PostgreSQL database (copy-on-read). Only the schema is
 mirrored up front; reads are served live from the remote until rows are written

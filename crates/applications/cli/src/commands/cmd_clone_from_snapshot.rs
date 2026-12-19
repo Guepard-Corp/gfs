@@ -25,6 +25,7 @@ use serde_json::json;
 
 use super::cmd_commit;
 use crate::output::{cyan, dimmed, green, yellow};
+use crate::println_safe;
 
 pub struct CloneFromSnapshotArgs {
     pub source: PathBuf,
@@ -125,7 +126,7 @@ pub async fn clone_from_snapshot(mut args: CloneFromSnapshotArgs, json_output: b
     let source_is_lazy = is_lazy_clone(&args.source);
 
     if json_output {
-        println!(
+        println_safe!(
             "{}",
             serde_json::to_string_pretty(&json!({
                 "path": args.target.display().to_string(),
@@ -137,9 +138,9 @@ pub async fn clone_from_snapshot(mut args: CloneFromSnapshotArgs, json_output: b
                 "connection_string": connection_string,
                 "lazy": source_is_lazy,
             }))?
-        );
+        )?;
     } else {
-        println!(
+        println_safe!(
             "  {} cloned {} @ {} into {} ({} {})",
             green("✓"),
             cyan(args.source.display().to_string()),
@@ -147,9 +148,9 @@ pub async fn clone_from_snapshot(mut args: CloneFromSnapshotArgs, json_output: b
             cyan(args.target.display().to_string()),
             cloned.database_provider,
             cloned.database_version
-        );
+        )?;
         if let Some(ref c) = connection_string {
-            println!("    {:<16} {}", dimmed("Connection"), cyan(c));
+            println_safe!("    {:<16} {}", dimmed("Connection"), cyan(c))?;
         }
     }
     if source_is_lazy {

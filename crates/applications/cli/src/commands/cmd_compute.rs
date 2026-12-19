@@ -13,6 +13,7 @@ use gfs_domain::ports::database_provider::{
     DatabaseProviderRegistry, InMemoryDatabaseProviderRegistry,
 };
 use gfs_domain::repo_utils::repo_layout;
+use gfs_domain::usecases::repository::startup_probes;
 #[cfg(unix)]
 use gfs_domain::utils::current_user;
 use gfs_domain::utils::data_dir;
@@ -100,7 +101,21 @@ pub async fn run(path: Option<PathBuf>, action: ComputeAction, json_output: bool
     let repository: Arc<dyn gfs_domain::ports::repository::Repository> =
         Arc::new(gfs_domain::adapters::gfs_repository::GfsRepository::new());
     let compute = compute_for_repo(&repository, &repo_path).await?;
-    let id = resolve_id(Some(repo_path), &action)?;
+    let id = resolve_id(Some(repo_path.clone()), &action)?;
+    if matches!(action, ComputeAction::Stop { .. }) {
+        // What the preparation leaves in the data directory (MySQL's catalog
+        // record) lets the next checkout compare this workspace once its server
+        // has started again; a checkout prepares the same way before it stops one.
+        let registry = InMemoryDatabaseProviderRegistry::new();
+        if containers::register_all(&registry).is_ok() {
+            gfs_domain::usecases::repository::checkout_repo_usecase::prepare_running_database(
+                compute.as_ref(),
+                &registry,
+                &repo_path,
+            )
+            .await;
+        }
+    }
     dispatch_dyn(compute.as_ref(), &id, action, path, json_output).await
 }
 
@@ -147,6 +162,20 @@ fn handle_config(path: Option<PathBuf>, key: &str, value: &str, json_output: boo
 // Dispatch
 // ---------------------------------------------------------------------------
 
+/// Started is not ready: return only once the repository's database answers its
+/// provider's startup probes, so a command that follows does not meet it starting up.
+async fn wait_until_answering(
+    compute: &dyn Compute,
+    instance_id: &InstanceId,
+    repo_path: &std::path::Path,
+) -> Result<()> {
+    let registry = InMemoryDatabaseProviderRegistry::new();
+    containers::register_all(&registry).context("register providers")?;
+    startup_probes::wait_until_repo_database_answers(compute, instance_id, repo_path, &registry)
+        .await?;
+    Ok(())
+}
+
 async fn dispatch_dyn(
     compute: &dyn Compute,
     id: &str,
@@ -172,8 +201,9 @@ async fn dispatch_dyn(
         }
 
         ComputeAction::Start { .. } => {
-            let _repo_path = path.clone().unwrap_or_else(get_repo_dir);
+            let repo_path = path.clone().unwrap_or_else(get_repo_dir);
             let status = compute.start(&instance_id, Default::default()).await?;
+            wait_until_answering(compute, &instance_id, &repo_path).await?;
             let data_dir: Option<&str> = None;
             if json_output {
                 print_status_json(&status, data_dir, path.as_ref(), Some("start"))?;
@@ -198,6 +228,8 @@ async fn dispatch_dyn(
 
         ComputeAction::Restart { .. } => {
             let status = compute.restart(&instance_id).await?;
+            let repo_path = path.clone().unwrap_or_else(get_repo_dir);
+            wait_until_answering(compute, &instance_id, &repo_path).await?;
             let data_dir: Option<&str> = None;
             if json_output {
                 print_status_json(&status, data_dir, path.as_ref(), Some("restart"))?;

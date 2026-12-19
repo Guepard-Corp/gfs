@@ -17,7 +17,7 @@ use crate::ports::database_provider::DatabaseProviderRegistry;
 use crate::ports::repository::{Repository, RepositoryError};
 use crate::repo_utils::repo_layout;
 use crate::usecases::repository::init_repo_usecase::{
-    DatabaseCredentials, InitRepoError, InitRepositoryUseCase, ProvisionSpec,
+    DataSeed, DatabaseCredentials, InitRepoError, InitRepositoryUseCase, ProvisionSpec,
 };
 
 #[derive(Debug, Error)]
@@ -59,8 +59,7 @@ pub struct CloneFromSnapshotRequest {
     /// `None` = the source's latest snapshot (HEAD).
     pub revision: Option<String>,
     pub database_port: Option<u16>,
-    /// A source started from a custom image (an extension the default image
-    /// lacks) needs the same image; gfs does not record which one it was.
+    /// `None` = the image the source records, else its provider's default.
     pub image: Option<String>,
     /// Credentials to start with. `None` = the source's saved credentials,
     /// which are the ones the copied data was initialised with.
@@ -129,7 +128,7 @@ impl<R: DatabaseProviderRegistry> CloneFromSnapshotUseCase<R> {
         // instance's volume is created from it; elsewhere it is a directory under
         // .gfs/snapshots, copied into the new workspace.
         let seed = match kubernetes_instance(source) {
-            Some(source_instance) => Seed::Volume(VolumeSeed {
+            Some(source_instance) => DataSeed::Volume(VolumeSeed {
                 source_instance,
                 snapshot_hash: commit.snapshot_hash.clone(),
             }),
@@ -141,7 +140,7 @@ impl<R: DatabaseProviderRegistry> CloneFromSnapshotUseCase<R> {
                         path: display(&dir),
                     });
                 }
-                Seed::Directory(dir)
+                DataSeed::Workspace(dir)
             }
         };
 
@@ -154,51 +153,30 @@ impl<R: DatabaseProviderRegistry> CloneFromSnapshotUseCase<R> {
             }
         });
 
-        let target = request.target.as_path();
+        let source_config =
+            GfsConfig::load(source).map_err(|e| RepositoryError::Internal(e.to_string()))?;
+        let mut provision = request.provision;
+        let mut params = source_config.compute_params();
+        params.extend(provision.params);
+        provision.params = params;
+        provision.resources = provision
+            .resources
+            .or_else(|| source_config.compute_resources());
+        provision.seed = Some(seed);
+
         self.init
-            .create_repository(
-                target,
+            .run(
+                request.target,
                 None,
-                Some(&environment.database_provider),
-                Some(&environment.database_version),
+                Some(environment.database_provider.clone()),
+                Some(environment.database_version.clone()),
+                request.database_port,
+                credentials,
+                environment.display_name.clone(),
+                request.image.or_else(|| source_config.compute_image()),
+                provision,
             )
             .await?;
-        copy_compute_params(source, target);
-        let provider = environment.database_provider.clone();
-        let version = Some(environment.database_version.clone());
-        let display_name = environment.display_name.clone();
-        match &seed {
-            Seed::Directory(dir) => {
-                self.repository.seed_head_workspace(target, dir).await?;
-                self.init
-                    .start_database(
-                        target,
-                        provider,
-                        version,
-                        request.database_port,
-                        credentials,
-                        display_name,
-                        request.image.clone(),
-                        request.provision.clone(),
-                    )
-                    .await?;
-            }
-            Seed::Volume(volume) => {
-                self.init
-                    .start_database_seeded(
-                        target,
-                        provider,
-                        version,
-                        request.database_port,
-                        credentials,
-                        display_name,
-                        request.image.clone(),
-                        request.provision.clone(),
-                        volume,
-                    )
-                    .await?;
-            }
-        }
 
         Ok(ClonedDatabase {
             source_commit: commit_hash,
@@ -206,25 +184,6 @@ impl<R: DatabaseProviderRegistry> CloneFromSnapshotUseCase<R> {
             database_version: environment.database_version,
         })
     }
-}
-
-/// The source's database settings (`[compute].params`) carry over: the copied
-/// data was written under them. Best effort, like the other config records init
-/// keeps -- a clone without them still starts, on the provider's defaults.
-fn copy_compute_params(source: &Path, target: &Path) {
-    let params = GfsConfig::load_compute_params(source);
-    if params.is_empty() {
-        return;
-    }
-    if let Ok(mut config) = GfsConfig::load(target) {
-        config.compute.get_or_insert_with(Default::default).params = params;
-        let _ = config.save(target);
-    }
-}
-
-enum Seed {
-    Directory(PathBuf),
-    Volume(VolumeSeed),
 }
 
 /// The source's instance name when it runs on Kubernetes.
