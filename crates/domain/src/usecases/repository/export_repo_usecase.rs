@@ -246,7 +246,14 @@ impl<R: DatabaseProviderRegistry> ExportRepoUseCase<R> {
         // 5. Point the sidecar volume mount at the host output directory.
         std::fs::create_dir_all(&output_dir)
             .map_err(|e| ExportRepoError::Config(format!("cannot create output dir: {e}")))?;
-        spec.definition.host_data_dir = Some(output_dir.clone());
+        let staging = output_dir.join(format!(
+            ".export.{}.partial",
+            crate::utils::credential_env::generate_password()
+                .map_err(|e| ExportRepoError::Config(format!("cannot name a directory: {e}")))?
+        ));
+        std::fs::create_dir(&staging)
+            .map_err(|e| ExportRepoError::Config(format!("cannot create output dir: {e}")))?;
+        spec.definition.host_data_dir = Some(staging.clone());
         // Channel the sidecar image to the database's configured version rather
         // than the provider's hardcoded default tag.
         spec.definition.image = crate::usecases::repository::task_image::task_image_for_version(
@@ -258,7 +265,21 @@ impl<R: DatabaseProviderRegistry> ExportRepoUseCase<R> {
         let output = self
             .compute
             .run_task(&spec.definition, &spec.command, Some(&instance_id))
-            .await?;
+            .await;
+        let published = match &output {
+            Ok(o) if o.exit_code == 0 => move_files(&staging, &output_dir),
+            _ => Ok(()),
+        };
+        if let Err(e) = std::fs::remove_dir_all(&staging) {
+            tracing::warn!(error = %e, "could not remove {}", staging.display());
+        }
+        let output = output?;
+        published.map_err(|e| {
+            ExportRepoError::Config(format!(
+                "cannot move the finished export to {}: {e}",
+                output_dir.display()
+            ))
+        })?;
 
         // 7. Check exit code. A Kubernetes task returns its pod log as stdout,
         // so stdout stands in when stderr is empty.
@@ -281,6 +302,14 @@ impl<R: DatabaseProviderRegistry> ExportRepoUseCase<R> {
             stderr: output.stderr,
         })
     }
+}
+
+fn move_files(from: &Path, to: &Path) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        std::fs::rename(entry.path(), to.join(entry.file_name()))?;
+    }
+    Ok(())
 }
 
 fn resolves_within(path: &Path, root: &Path) -> bool {
@@ -472,10 +501,13 @@ mod tests {
         }
         async fn run_task(
             &self,
-            _: &ComputeDefinition,
+            definition: &ComputeDefinition,
             _: &str,
             _: Option<&InstanceId>,
         ) -> crate::ports::compute::Result<crate::ports::compute::ExecOutput> {
+            if let Some(dir) = &definition.host_data_dir {
+                std::fs::write(dir.join("export.sql"), &self.stream_stdout).unwrap();
+            }
             self.ran_task
                 .store(true, std::sync::atomic::Ordering::SeqCst);
             Ok(crate::ports::compute::ExecOutput {
@@ -719,6 +751,30 @@ mod tests {
             1,
             "nothing partial is left"
         );
+    }
+
+    #[tokio::test]
+    async fn a_sidecar_export_replaces_the_previous_file_only_when_it_succeeds() {
+        let dir = tempfile::tempdir().unwrap();
+        repo_on_kubernetes(dir.path());
+        let out = dir.path().join("out");
+        std::fs::create_dir(&out).unwrap();
+        std::fs::write(out.join("export.sql"), "last good dump").unwrap();
+        for (exit_code, expected) in [(1, "last good dump"), (0, "new dump")] {
+            let compute = Arc::new(MockCompute {
+                exit_code,
+                stream_stdout: b"new dump".to_vec(),
+                ..Default::default()
+            });
+            let usecase = ExportRepoUseCase::new(compute, Arc::new(MockRegistry));
+            let result = usecase.run(dir.path(), Some(out.clone()), "sql").await;
+            assert_eq!(result.is_ok(), exit_code == 0);
+            assert_eq!(
+                std::fs::read_to_string(out.join("export.sql")).unwrap(),
+                expected
+            );
+            assert_eq!(std::fs::read_dir(&out).unwrap().count(), 1);
+        }
     }
 
     #[tokio::test]
