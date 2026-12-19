@@ -474,7 +474,8 @@ impl ContainerProvider for ElasticsearchProvider {
             command: IMPORT_SCRIPT
                 .replace("@BULK@", BULK_AWK.trim_end())
                 .replace("@BASE_URL@", &shell_single_quote(IN_INSTANCE_BASE_URL))
-                .replace("@READ_INPUT@", read_input),
+                .replace("@READ_INPUT@", read_input)
+                .replace("@BULK_BYTES@", &BULK_REQUEST_BYTES.to_string()),
         }))
     }
 
@@ -562,6 +563,33 @@ mod tests {
         assert!(!export.command.contains("/data/"), "{}", export.command);
         assert_eq!(export.output_filename, DUMP_FILENAME);
         assert!(p.import_in_instance("csv", "a.csv").is_err());
+    }
+
+    #[test]
+    fn no_script_keeps_a_placeholder() {
+        let p = ElasticsearchProvider::new();
+        let import = |name| p.import_in_instance("ndjson", name).unwrap().unwrap();
+        for command in [
+            p.import_spec(&params(), "ndjson", "a.ndjson")
+                .unwrap()
+                .command,
+            p.export_spec(&params(), "ndjson").unwrap().command,
+            import("a.ndjson").command,
+            import("a.ndjson.gz").command,
+            p.export_in_instance("ndjson").unwrap().unwrap().command,
+            p.schema_extraction_spec(&params())
+                .unwrap()
+                .unwrap()
+                .command,
+        ] {
+            let left: Vec<_> = command
+                .split('@')
+                .filter(|name| {
+                    !name.is_empty() && name.chars().all(|c| c.is_ascii_uppercase() || c == '_')
+                })
+                .collect();
+            assert!(left.is_empty(), "{left:?} left in {command}");
+        }
     }
 
     #[test]
