@@ -6,8 +6,8 @@ use gfs_domain::ports::compute::{
 };
 use gfs_domain::ports::database_provider::{
     ConnectionParams, ContainerProvider, DataFormat, DatabaseProvider, DatabaseProviderArg,
-    DatabaseProviderRegistry, ExportSpec, ImportSpec, ProviderError, Result, SIGTERM,
-    SchemaExtractionSpec, StdinCommand, SupportedFeature,
+    DatabaseProviderRegistry, ExportSpec, ImportSpec, InInstanceExport, InInstanceImport,
+    ProviderError, Result, SIGTERM, SchemaExtractionSpec, StdinCommand, SupportedFeature,
 };
 use gfs_domain::utils::shell::shell_single_quote;
 
@@ -19,12 +19,26 @@ const DEFAULT_PORT: u16 = 9200;
 const CONTAINER_DATA_DIR: &str = "/usr/share/elasticsearch/data";
 
 const ENV_PASSWORD: &str = "ELASTIC_PASSWORD";
+const ENV_JAVA_OPTS: &str = "ES_JAVA_OPTS";
+/// Heap when nothing is declared, kept as it always was.
+const DEFAULT_HEAP_MB: u32 = 512;
+/// Above ~32 GiB the JVM loses compressed object pointers.
+const MAX_HEAP_MB: u32 = 31 * 1024;
+/// What the node needs beside its heap at idle, measured under a no-swap
+/// limit: heap plus 520-580 MiB, rounded up for load.
+const OFF_HEAP_MB: u32 = 800;
+const MIN_HEAP_MB: u32 = 256;
+/// Below this no heap left the node enough to boot under a no-swap limit.
+const MIN_MEMORY_MB: u32 = 1024;
 const USER: &str = "elastic";
 const NAME_PREFIX: &str = "gfs-elasticsearch";
 const ELASTICSEARCH_UID: i64 = 1000;
 const ROOT_GROUP: i64 = 0;
 
 const BULK_FORMAT: &str = "ndjson";
+/// Bytes per bulk request on import: half of Elasticsearch's default
+/// http.max_content_length (100mb), which refuses a larger request whole.
+const BULK_REQUEST_BYTES: usize = 50_000_000;
 const DUMP_FILENAME: &str = "dump.ndjson.gz";
 
 const STARTUP_PROBE_ATTEMPTS: u32 = 480;
@@ -86,7 +100,7 @@ impl ElasticsearchProvider {
                 env("xpack.security.enabled", "true"),
                 env("xpack.security.http.ssl.enabled", "false"),
                 env("discovery.type", "single-node"),
-                env("ES_JAVA_OPTS", "-Xms512m -Xmx512m"),
+                env(ENV_JAVA_OPTS, &heap_opts(DEFAULT_HEAP_MB)),
             ],
             ports: vec![PortMapping {
                 compute_port: DEFAULT_PORT,
@@ -106,6 +120,7 @@ impl ElasticsearchProvider {
                 }),
                 readiness_command: Some(READINESS_PROBE.to_string()),
                 host_user_group: Some(ROOT_GROUP),
+                ..InstanceProfile::default()
             },
         }
     }
@@ -300,6 +315,10 @@ impl DatabaseProvider for ElasticsearchProvider {
     }
 }
 
+fn heap_opts(heap_mb: u32) -> String {
+    format!("-Xms{heap_mb}m -Xmx{heap_mb}m")
+}
+
 impl ContainerProvider for ElasticsearchProvider {
     fn definition(&self) -> ComputeDefinition {
         Self::definition_impl()
@@ -323,6 +342,34 @@ impl ContainerProvider for ElasticsearchProvider {
 
     fn data_dir_owner(&self) -> Option<&'static str> {
         Some("1000:0")
+    }
+
+    /// Heap sized to fit under the container's memory limit: what is left
+    /// after the off-heap share, at least 256m, at most half (Elastic's
+    /// ceiling). A fixed 512m heap was OOM-killed at boot under a 1 GiB
+    /// no-swap limit.
+    fn fit_to_resources(&self, definition: &mut ComputeDefinition) {
+        let Some(declared) = definition.resources.filter(|r| r.memory_mb > 0) else {
+            return;
+        };
+        let memory = declared.memory_mb;
+        let heap = memory
+            .saturating_sub(OFF_HEAP_MB)
+            .max(MIN_HEAP_MB)
+            .min(memory / 2)
+            .min(MAX_HEAP_MB);
+        let heap = heap_opts(heap);
+        for variable in definition
+            .env
+            .iter_mut()
+            .filter(|v| v.name == ENV_JAVA_OPTS)
+        {
+            variable.default = Some(heap.clone());
+        }
+    }
+
+    fn minimum_memory_mb(&self) -> Option<u32> {
+        Some(MIN_MEMORY_MB)
     }
 
     fn container_startup_probes(&self) -> &'static [&'static str] {
@@ -399,12 +446,50 @@ impl ContainerProvider for ElasticsearchProvider {
         let command = IMPORT_SCRIPT
             .replace("@BULK@", BULK_AWK.trim_end())
             .replace("@BASE_URL@", &Self::base_url(params))
-            .replace("@READ_INPUT@", &read_input);
+            .replace("@READ_INPUT@", &read_input)
+            .replace("@BULK_BYTES@", &BULK_REQUEST_BYTES.to_string());
         Ok(ImportSpec {
             definition: Self::tool_sidecar(params)?,
             command,
             input_filename: input_filename.to_string(),
+            atomic: false,
         })
+    }
+
+    fn import_in_instance(
+        &self,
+        format: &str,
+        input_filename: &str,
+    ) -> std::result::Result<Option<InInstanceImport>, ProviderError> {
+        Self::require_bulk_format(format)?;
+        // The sidecar's script, reading the file from standard input and
+        // reaching the node over loopback with the container's own password.
+        let read_input = if input_filename.ends_with(".gz") {
+            "gzip -dc"
+        } else {
+            "cat"
+        };
+        Ok(Some(InInstanceImport {
+            atomic: false,
+            command: IMPORT_SCRIPT
+                .replace("@BULK@", BULK_AWK.trim_end())
+                .replace("@BASE_URL@", &shell_single_quote(IN_INSTANCE_BASE_URL))
+                .replace("@READ_INPUT@", read_input),
+        }))
+    }
+
+    fn export_in_instance(
+        &self,
+        format: &str,
+    ) -> std::result::Result<Option<InInstanceExport>, ProviderError> {
+        Self::require_bulk_format(format)?;
+        Ok(Some(InInstanceExport {
+            command: EXPORT_SCRIPT
+                .replace("@HITS@", HITS_AWK.trim_end())
+                .replace("@BASE_URL@", &shell_single_quote(IN_INSTANCE_BASE_URL))
+                .replace("@OUTPUT@", "/dev/stdout"),
+            output_filename: DUMP_FILENAME.into(),
+        }))
     }
 
     fn schema_extraction_spec(
@@ -439,6 +524,46 @@ mod tests {
         }
     }
 
+    /// Inside the node's container: loopback, the bulk file on stdin, the dump
+    /// on stdout, and nothing of it under /data.
+    #[test]
+    fn in_instance_commands_use_loopback_and_the_standard_streams() {
+        let p = ElasticsearchProvider::new();
+        let import = p
+            .import_in_instance("ndjson", "dump.ndjson.gz")
+            .unwrap()
+            .unwrap();
+        assert!(
+            import.command.contains("base='http://127.0.0.1:9200'"),
+            "{}",
+            import.command
+        );
+        assert!(
+            import.command.contains("gzip -dc > \"$work/dump.ndjson\""),
+            "{}",
+            import.command
+        );
+        assert!(!import.command.contains("/data/"), "{}", import.command);
+        let plain = p
+            .import_in_instance("ndjson", "dump.ndjson")
+            .unwrap()
+            .unwrap();
+        assert!(plain.command.contains("cat > \"$work/dump.ndjson\""));
+
+        let export = p.export_in_instance("ndjson").unwrap().unwrap();
+        assert!(export.command.contains("base='http://127.0.0.1:9200'"));
+        assert!(
+            export
+                .command
+                .contains("gzip -c \"$work/dump.ndjson\" > /dev/stdout"),
+            "{}",
+            export.command
+        );
+        assert!(!export.command.contains("/data/"), "{}", export.command);
+        assert_eq!(export.output_filename, DUMP_FILENAME);
+        assert!(p.import_in_instance("csv", "a.csv").is_err());
+    }
+
     #[test]
     fn the_definition_matches_the_contract_image_security_and_single_node_settings() {
         let definition = ElasticsearchProvider::new().definition();
@@ -470,6 +595,33 @@ mod tests {
             Some("-Xms512m -Xmx512m")
         );
         assert_eq!(value_of("ELASTIC_PASSWORD"), None);
+    }
+
+    fn java_opts_for(memory_mb: Option<u32>) -> Option<String> {
+        let provider = ElasticsearchProvider::new();
+        let mut definition = provider.definition();
+        definition.resources = memory_mb
+            .map(|mb| gfs_domain::ports::compute::ComputeResources::try_new(250, mb).unwrap());
+        provider.fit_to_resources(&mut definition);
+        definition
+            .env
+            .iter()
+            .find(|variable| variable.name == "ES_JAVA_OPTS")
+            .and_then(|variable| variable.default.clone())
+    }
+
+    #[test]
+    fn the_heap_leaves_room_off_heap_and_never_exceeds_half() {
+        let heap = |mb| java_opts_for(Some(mb));
+        assert_eq!(heap(1024).as_deref(), Some("-Xms256m -Xmx256m"));
+        assert_eq!(heap(2048).as_deref(), Some("-Xms1024m -Xmx1024m"));
+        assert_eq!(heap(4096).as_deref(), Some("-Xms2048m -Xmx2048m"));
+        assert_eq!(heap(128 * 1024).as_deref(), Some("-Xms31744m -Xmx31744m"));
+    }
+
+    #[test]
+    fn without_a_declaration_the_heap_stays_512m() {
+        assert_eq!(java_opts_for(None).as_deref(), Some("-Xms512m -Xmx512m"));
     }
 
     #[test]
@@ -714,10 +866,20 @@ mod tests {
         status: std::process::ExitStatus,
         requests: String,
         bulk: String,
+        stderr: String,
     }
 
     #[cfg(unix)]
-    fn import_with_fake_curl(dump: &str, existing: &str) -> ImportRun {
+    fn import_with_fake_curl(dump: &str, env: &[(&str, &str)]) -> ImportRun {
+        import_with_fake_curl_and_limit(dump, env, BULK_REQUEST_BYTES)
+    }
+
+    #[cfg(unix)]
+    fn import_with_fake_curl_and_limit(
+        dump: &str,
+        env: &[(&str, &str)],
+        bytes: usize,
+    ) -> ImportRun {
         use std::os::unix::fs::PermissionsExt;
         let directory = tempfile::tempdir().unwrap();
         let dump_path = directory.path().join("dump.ndjson");
@@ -738,12 +900,12 @@ while [ $# -gt 0 ]; do
   shift
 done
 if [ "$head" = yes ]; then
-  case " $EXISTING " in *" ${url##*/} "*) printf 200 ;; *) printf 404 ;; esac
+  case " $EXISTING " in *" ${url##*/} "*) printf 200 ;; *) printf "${MISSING_STATUS:-404}" ;; esac
   exit 0
 fi
 echo "$method ${url#http://db.example.com:19200}" >> "$REQUESTS"
 case "$url" in *_bulk*) cat "${data#@}" >> "$BULK" ;; esac
-printf '{"errors":false}'
+printf '{"errors":%s}' "${BULK_ERRORS:-false}"
 "#,
         )
         .unwrap();
@@ -752,10 +914,14 @@ printf '{"errors":false}'
             .import_spec(&params(), "ndjson", "dump.ndjson")
             .unwrap()
             .command
-            .replace("/data/dump.ndjson", &dump_path.display().to_string());
+            .replace("/data/dump.ndjson", &dump_path.display().to_string())
+            .replace(
+                &format!("-v limit={BULK_REQUEST_BYTES}"),
+                &format!("-v limit={bytes}"),
+            );
         let requests = directory.path().join("requests");
         let bulk = directory.path().join("bulk");
-        let status = std::process::Command::new("sh")
+        let output = std::process::Command::new("sh")
             .arg("-c")
             .arg(command)
             .env(
@@ -767,22 +933,22 @@ printf '{"errors":false}'
                 ),
             )
             .env("ELASTIC_PASSWORD", "s3cret")
-            .env("EXISTING", existing)
+            .envs(env.iter().copied())
             .env("REQUESTS", &requests)
             .env("BULK", &bulk)
-            .status()
+            .output()
             .unwrap();
         ImportRun {
-            status,
+            status: output.status,
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
             requests: std::fs::read_to_string(requests).unwrap_or_default(),
             bulk: std::fs::read_to_string(bulk).unwrap_or_default(),
         }
     }
 
     #[cfg(unix)]
-    #[test]
-    fn an_import_loads_only_the_documents_of_the_indices_it_created() {
-        let dump = [
+    fn tickets_fresh_and_an_undeclared_index() -> String {
+        [
             r#"{"gfs_index":"tickets","mappings":{}}"#,
             r#"{"index":{"_index":"tickets","_id":"t1"}}"#,
             r#"{"subject":"newer in the target"}"#,
@@ -793,16 +959,100 @@ printf '{"errors":false}'
             r#"{"n":2}"#,
             "",
         ]
-        .join("\n");
+        .join("\n")
+    }
 
-        let run = import_with_fake_curl(&dump, "tickets");
+    #[cfg(unix)]
+    #[test]
+    fn an_import_loads_the_documents_of_the_indices_the_file_declares() {
+        let run = import_with_fake_curl(&tickets_fresh_and_an_undeclared_index(), &[]);
 
-        assert!(run.status.success());
-        assert_eq!(run.requests, "PUT /fresh\nPOST /_bulk?refresh=wait_for\n");
+        assert!(run.status.success(), "{}", run.stderr);
+        assert_eq!(
+            run.requests,
+            "PUT /tickets\nPUT /fresh\nPOST /_bulk?refresh=wait_for\n"
+        );
         assert_eq!(
             run.bulk,
-            "{\"index\":{\"_index\":\"fresh\",\"_id\":\"f1\"}}\n{\"gfs_index\":\"looks like a header\",\"n\":1}\n"
+            "{\"index\":{\"_index\":\"tickets\",\"_id\":\"t1\"}}\n{\"subject\":\"newer in the target\"}\n\
+             {\"index\":{\"_index\":\"fresh\",\"_id\":\"f1\"}}\n{\"gfs_index\":\"looks like a header\",\"n\":1}\n"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_import_into_a_cluster_holding_any_of_its_indices_fails_and_loads_nothing() {
+        let dump = [
+            r#"{"gfs_index":"logs","mappings":{}}"#,
+            &tickets_fresh_and_an_undeclared_index(),
+        ]
+        .join("\n");
+
+        let run = import_with_fake_curl(&dump, &[("EXISTING", "tickets logs")]);
+
+        assert!(!run.status.success());
+        assert_eq!(run.requests, "");
+        assert_eq!(run.bulk, "");
+        assert!(
+            run.stderr
+                .contains("these indices already exist: logs tickets; nothing was imported"),
+            "{}",
+            run.stderr
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_import_that_cannot_check_an_index_fails_and_loads_nothing() {
+        let run = import_with_fake_curl(
+            &tickets_fresh_and_an_undeclared_index(),
+            &[("MISSING_STATUS", "401")],
+        );
+
+        assert!(!run.status.success());
+        assert_eq!(run.requests, "");
+        assert!(run.stderr.contains("(HTTP 401)"), "{}", run.stderr);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_bulk_load_deletes_the_indices_the_import_created() {
+        let run = import_with_fake_curl(
+            &tickets_fresh_and_an_undeclared_index(),
+            &[("BULK_ERRORS", "true")],
+        );
+
+        assert!(!run.status.success());
+        assert_eq!(
+            run.requests,
+            "PUT /tickets\nPUT /fresh\nPOST /_bulk?refresh=wait_for\nDELETE /tickets\nDELETE /fresh\n"
+        );
+    }
+
+    /// A request is capped in bytes as well as in documents, and never splits
+    /// an action from its document.
+    #[cfg(unix)]
+    #[test]
+    fn an_import_splits_its_bulk_requests_by_size() {
+        let mut dump = String::from("{\"gfs_index\":\"big\",\"mappings\":{}}\n");
+        let mut pairs = String::new();
+        for id in 1..=4 {
+            pairs.push_str(&format!(
+                "{{\"index\":{{\"_index\":\"big\",\"_id\":\"{id}\"}}}}\n"
+            ));
+            pairs.push_str(&format!("{{\"s\":\"{}\"}}\n", "x".repeat(150)));
+        }
+        dump.push_str(&pairs);
+
+        // Two pairs (about 400 bytes) fit under 450; a third does not.
+        let run = import_with_fake_curl_and_limit(&dump, &[], 450);
+
+        assert!(run.status.success());
+        assert_eq!(
+            run.requests,
+            "PUT /big\nPOST /_bulk?refresh=wait_for\nPOST /_bulk?refresh=wait_for\n"
+        );
+        assert_eq!(run.bulk, pairs);
     }
 
     #[cfg(unix)]
@@ -810,7 +1060,7 @@ printf '{"errors":false}'
     fn an_import_refuses_an_index_name_that_would_address_another_api_path() {
         let dump = "{\"gfs_index\":\"_security/user/eve\",\"mappings\":{}}\n";
 
-        let run = import_with_fake_curl(dump, "");
+        let run = import_with_fake_curl(dump, &[]);
 
         assert!(!run.status.success());
         assert_eq!(run.requests, "");
@@ -819,7 +1069,7 @@ printf '{"errors":false}'
     #[cfg(unix)]
     #[test]
     fn an_import_refuses_a_line_that_is_neither_header_nor_action() {
-        let run = import_with_fake_curl("{\"hello\":1}\n", "");
+        let run = import_with_fake_curl("{\"hello\":1}\n", &[]);
 
         assert!(!run.status.success());
         assert_eq!(run.requests, "");
@@ -940,6 +1190,13 @@ printf '{"errors":false}'
         assert!(spec.command.contains("base='http://db.example.com:19200'"));
         assert!(spec.command.contains("/_mapping"));
         assert!(spec.command.contains("scroll=2m"));
+        for reader in ["sed -n '1{", "awk -v index_name="] {
+            assert!(
+                spec.command
+                    .contains(&format!("fold -b -w 8388608 \"$work/page\" | {reader}")),
+                "{reader} reads the page unfolded"
+            );
+        }
         assert!(
             spec.command
                 .contains("gzip -c \"$work/dump.ndjson\" > /data/dump.ndjson.gz")
@@ -1004,19 +1261,26 @@ printf '{"errors":false}'
         let program = directory.path().join("hits.awk");
         let input = directory.path().join("page.json");
         std::fs::write(&program, HITS_AWK).unwrap();
-        std::fs::write(&input, page).unwrap();
+        let expected = "{\"index\":{\"_index\":\"tickets\",\"_id\":\"t\\\"1\"}}\n{\"a\":\"x}\",\"b\":[1,{\"c\":2}]}\n";
 
-        let output = std::process::Command::new("awk")
-            .args(["-v", "index_name=tickets", "-f"])
-            .arg(&program)
-            .arg(&input)
-            .output()
-            .unwrap();
+        // The export folds a page into short lines; wherever they break, the
+        // output must be the one of the page read whole.
+        let folded: Vec<String> = page
+            .as_bytes()
+            .chunks(5)
+            .map(|chunk| String::from_utf8(chunk.to_vec()).unwrap())
+            .collect();
+        for input_text in [page.to_string(), folded.join("\n")] {
+            std::fs::write(&input, input_text).unwrap();
+            let output = std::process::Command::new("awk")
+                .args(["-v", "index_name=tickets", "-f"])
+                .arg(&program)
+                .arg(&input)
+                .output()
+                .unwrap();
 
-        assert_eq!(
-            String::from_utf8(output.stdout).unwrap(),
-            "{\"index\":{\"_index\":\"tickets\",\"_id\":\"t\\\"1\"}}\n{\"a\":\"x}\",\"b\":[1,{\"c\":2}]}\n"
-        );
+            assert_eq!(String::from_utf8(output.stdout).unwrap(), expected);
+        }
     }
 
     #[test]

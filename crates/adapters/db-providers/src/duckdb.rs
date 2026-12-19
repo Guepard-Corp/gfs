@@ -37,7 +37,7 @@ use gfs_domain::ports::database_provider::{
 use crate::duckdb_schema::{
     COLUMNS_QUERY, DDL_QUERY, SCHEMAS_QUERY, TABLES_QUERY, VERSION_QUERY, schema_queries,
 };
-use crate::embedded_file::{FileLayout, Located};
+use crate::embedded_file::{FileLayout, Located, resolved};
 
 const NAME: &str = "duckdb";
 
@@ -86,6 +86,10 @@ fn is_duckdb_database(path: &Path) -> bool {
     use std::io::Read;
     if !path.is_file() {
         return false;
+    }
+    // Closing a file drops every POSIX lock this process holds on it.
+    if held_connections().contains_key(&resolved(path)) {
+        return true;
     }
     let Ok(mut f) = std::fs::File::open(path) else {
         return false;
@@ -181,10 +185,11 @@ impl DatabaseProvider for DuckdbProvider {
         // `gfs query` is the only thing that needs a host `duckdb` CLI.
         // Everything GFS does on its own behalf runs through the linked engine.
         let mut cmd = std::process::Command::new("duckdb");
-        cmd.arg(Self::db_path(params)?);
-        if let Some(q) = query {
-            cmd.arg("-c").arg(q);
+        // A script on stdin otherwise runs on past a failing statement.
+        if query.is_some() {
+            cmd.arg("-bail");
         }
+        cmd.arg(Self::db_path(params)?);
         Ok(cmd)
     }
 }
@@ -209,7 +214,13 @@ impl LocalEngine for DuckdbProvider {
                 "",
             ));
         };
-        let conn = Self::open(&path, true).map_err(|e| open_failure(&path, e))?;
+        // A second open of a guarded file would drop the guard's lock on close.
+        let guarded = held_connections()
+            .get(&resolved(&path))
+            .map(duckdb::Connection::try_clone);
+        let conn = guarded
+            .unwrap_or_else(|| Self::open(&path, true))
+            .map_err(|e| open_failure(&path, e))?;
         let q = |sql: &str| Self::scalar(&conn, sql);
         Ok(render_sections(
             &q(VERSION_QUERY)?,
@@ -294,7 +305,9 @@ impl LocalEngine for DuckdbProvider {
                 path.display()
             ))
         })?;
-        Ok(Some(Box::new(DuckdbSnapshotGuard { _conn: conn })))
+        let database = resolved(&path);
+        held_connections().insert(database.clone(), conn);
+        Ok(Some(Box::new(DuckdbSnapshotGuard { database })))
     }
 }
 
@@ -309,7 +322,21 @@ fn engine_version() -> std::result::Result<String, ProviderError> {
 /// processes, for the duration of a storage snapshot. Dropping it closes the
 /// connection, which releases the lock.
 struct DuckdbSnapshotGuard {
-    _conn: duckdb::Connection,
+    database: PathBuf,
+}
+
+impl Drop for DuckdbSnapshotGuard {
+    fn drop(&mut self) {
+        held_connections().remove(&self.database);
+    }
+}
+
+type HeldConnections = std::collections::HashMap<PathBuf, duckdb::Connection>;
+
+fn held_connections() -> std::sync::MutexGuard<'static, HeldConnections> {
+    static HELD: std::sync::LazyLock<std::sync::Mutex<HeldConnections>> =
+        std::sync::LazyLock::new(Default::default);
+    HELD.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 impl SnapshotGuard for DuckdbSnapshotGuard {
@@ -853,6 +880,40 @@ mod tests {
         drop(guard);
         let released = child(&db, "try").status().unwrap();
         assert_eq!(released.code(), Some(0), "the lock outlived the guard");
+    }
+
+    #[test]
+    fn looking_at_the_database_again_keeps_the_guards_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("app.duckdb");
+        exec(&db, "CREATE TABLE t(i INTEGER)");
+        let p = DuckdbProvider::new();
+        let params = params_for_dir(dir.path());
+        let locked_out = || child(&db, "try").status().unwrap().code() == Some(3);
+
+        let guard = p.prepare_for_snapshot(&params).unwrap().unwrap();
+        DuckdbProvider::resolve(&params).unwrap();
+        assert!(locked_out(), "finding the file again dropped the lock");
+        p.extract_schema(&params).unwrap();
+        assert!(locked_out(), "reading the schema dropped the lock");
+
+        drop(guard);
+        assert!(!locked_out(), "the lock outlived the guard");
+    }
+
+    #[test]
+    fn a_query_is_read_from_stdin_and_stops_at_its_first_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let params = params_for_dir(dir.path());
+        let args = |query| -> Vec<_> {
+            let cmd = DuckdbProvider::new()
+                .query_client_command(&params, query)
+                .unwrap();
+            cmd.get_args().map(ToOwned::to_owned).collect()
+        };
+        let db = dir.path().join(DB_FILENAME).into_os_string();
+        assert_eq!(args(None), [db.clone()]);
+        assert_eq!(args(Some("SELECT 1")), ["-bail".into(), db]);
     }
 
     /// Commit holds the guard across schema extraction (`commit_repo_usecase`),

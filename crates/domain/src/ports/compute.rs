@@ -416,6 +416,38 @@ pub struct InstanceProfile {
     pub readiness_command: Option<String>,
     #[serde(default)]
     pub host_user_group: Option<i64>,
+    /// Size of the instance's data volume in bytes, on a runtime that sizes one
+    /// (Kubernetes: the PVC request). `None` is the runtime's default.
+    #[serde(default)]
+    pub volume_bytes: Option<u64>,
+    #[serde(default)]
+    pub instance_name: Option<String>,
+    #[serde(default)]
+    pub extension: Option<super::instance_extension::InstanceExtension>,
+    #[serde(default)]
+    pub published_image: Option<PublishedImage>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublishedImage {
+    pub local_repository: String,
+    pub registry_repository: String,
+    pub tag_suffix: String,
+}
+
+impl PublishedImage {
+    pub fn reference_for(&self, image: &str) -> Option<String> {
+        let tag = image
+            .strip_prefix(self.local_repository.as_str())?
+            .strip_prefix(':')?;
+        if tag.is_empty() || tag.contains(['@', ':', '/']) {
+            return None;
+        }
+        Some(format!(
+            "{}:{tag}{}",
+            self.registry_repository, self.tag_suffix
+        ))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -437,12 +469,37 @@ pub struct PortMapping {
 // Port
 // ---------------------------------------------------------------------------
 
+/// Where a new instance's data volume comes from instead of starting empty: a
+/// snapshot that another instance's commit recorded.
+#[derive(Debug, Clone)]
+pub struct VolumeSeed {
+    /// The instance the snapshot was taken from; the data carries its credentials.
+    pub source_instance: String,
+    /// The snapshot hash the source commit recorded.
+    pub snapshot_hash: String,
+}
+
 /// Port that abstracts lifecycle management of a compute instance (container,
 /// VM, process, …).
 #[async_trait]
 pub trait Compute: Send + Sync {
     /// Create and configure an instance from a definition. Returns the new instance id.
     async fn provision(&self, definition: &ComputeDefinition) -> Result<InstanceId>;
+
+    /// Provision an instance whose data volume is created from `seed` rather
+    /// than empty, so the database never starts blank and nothing is swapped
+    /// underneath it. Runtimes that keep data on the host filesystem seed the
+    /// workspace before provisioning instead, and keep this default, which refuses.
+    async fn provision_seeded(
+        &self,
+        definition: &ComputeDefinition,
+        seed: &VolumeSeed,
+    ) -> Result<InstanceId> {
+        let _ = (definition, seed);
+        Err(ComputeError::NotAvailable(
+            "this runtime cannot provision an instance from a snapshot volume".into(),
+        ))
+    }
 
     /// What the scheduler still has free where this runtime places instances.
     ///
@@ -562,6 +619,31 @@ pub trait Compute: Send + Sync {
             id.0,
             output.stderr.trim()
         )))
+    }
+
+    /// Whether [`Compute::exec_streaming`] is implemented.
+    fn supports_exec_streaming(&self) -> bool {
+        false
+    }
+
+    /// Run `command` inside the instance's database container with the local
+    /// file `stdin_from` as its standard input, and its standard output written
+    /// to the local file `stdout_to` byte for byte, so binary output survives.
+    /// Standard error is captured in [`ExecOutput::stderr`];
+    /// [`ExecOutput::stdout`] holds the output only when `stdout_to` is `None`.
+    ///
+    /// A runtime whose task containers share no filesystem with this host
+    /// (Kubernetes) needs this to move a file into or out of a database.
+    async fn exec_streaming(
+        &self,
+        _id: &InstanceId,
+        _command: &str,
+        _stdin_from: Option<&Path>,
+        _stdout_to: Option<&Path>,
+    ) -> Result<ExecOutput> {
+        Err(ComputeError::Internal(
+            "streaming exec not supported by this compute runtime".into(),
+        ))
     }
 
     /// Node-local deploy-time credential env vars (`name → value`) for an
@@ -921,6 +1003,8 @@ mod tests {
         InstanceId("local".into())
     }
 
+    // `LocalShell` runs the script through /bin/sh, as the Linux instance does.
+    #[cfg(unix)]
     #[tokio::test]
     async fn put_file_writes_the_file_in_a_new_directory_while_stdin_stays_open() {
         let root = tempfile::tempdir().unwrap();
@@ -939,6 +1023,8 @@ mod tests {
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
     }
 
+    // `LocalShell` runs the script through /bin/sh, as the Linux instance does.
+    #[cfg(unix)]
     #[tokio::test]
     async fn put_file_replaces_an_existing_file_and_writes_an_empty_one() {
         let root = tempfile::tempdir().unwrap();
@@ -960,6 +1046,8 @@ mod tests {
         assert_eq!(std::fs::read(root.path().join("empty")).unwrap(), b"");
     }
 
+    // `LocalShell` runs the script through /bin/sh, as the Linux instance does.
+    #[cfg(unix)]
     #[tokio::test]
     async fn put_file_reports_the_command_that_failed_in_the_instance() {
         let failed = LocalShell
@@ -1167,5 +1255,56 @@ mod tests {
             serde_json::from_str(r#"{"cpu_millicores":0,"memory_mb":0}"#).unwrap();
         assert_eq!(zeroed.cpu_millicores, 0);
         assert_eq!(zeroed.memory_mb, 0);
+    }
+
+    fn gfs_postgres_published_on_ghcr() -> PublishedImage {
+        PublishedImage {
+            local_repository: "gfs-postgres".into(),
+            registry_repository: "ghcr.io/guepard-corp/gfs-postgres".into(),
+            tag_suffix: "-0.7.3".into(),
+        }
+    }
+
+    #[test]
+    fn a_local_image_name_resolves_to_its_published_reference() {
+        assert_eq!(
+            gfs_postgres_published_on_ghcr().reference_for("gfs-postgres:17"),
+            Some("ghcr.io/guepard-corp/gfs-postgres:17-0.7.3".to_string())
+        );
+    }
+
+    #[test]
+    fn an_image_from_another_repository_has_no_published_reference() {
+        let published = gfs_postgres_published_on_ghcr();
+
+        assert_eq!(published.reference_for("pgvector/pgvector:pg17"), None);
+        assert_eq!(published.reference_for("gfs-postgres-dev:17"), None);
+        assert_eq!(
+            published.reference_for("registry.lan:5000/gfs-postgres:17"),
+            None
+        );
+    }
+
+    #[test]
+    fn an_untagged_or_digest_pinned_image_has_no_published_reference() {
+        let published = gfs_postgres_published_on_ghcr();
+
+        assert_eq!(published.reference_for("gfs-postgres"), None);
+        assert_eq!(published.reference_for("gfs-postgres:"), None);
+        assert_eq!(
+            published.reference_for("gfs-postgres@sha256:41e8195b"),
+            None
+        );
+        assert_eq!(
+            published.reference_for("gfs-postgres:17@sha256:41e8195b"),
+            None
+        );
+    }
+
+    #[test]
+    fn a_definition_serialised_before_published_images_existed_still_loads() {
+        let profile: InstanceProfile = serde_json::from_str(r#"{"name_prefix":null}"#).unwrap();
+
+        assert_eq!(profile.published_image, None);
     }
 }

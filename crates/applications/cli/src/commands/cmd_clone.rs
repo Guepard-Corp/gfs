@@ -108,6 +108,8 @@ pub async fn clone(
         // A clone always provisions postgres; DuckDB's create-time block size
         // does not apply.
         None,
+        None,
+        Default::default(),
     )
     .await?;
 

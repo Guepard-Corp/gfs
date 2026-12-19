@@ -77,6 +77,13 @@ pub(crate) fn resolved(p: &Path) -> PathBuf {
     lexical
 }
 
+pub(crate) fn locked_databases()
+-> std::sync::MutexGuard<'static, std::collections::HashSet<PathBuf>> {
+    static LOCKED: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<PathBuf>>> =
+        std::sync::LazyLock::new(Default::default);
+    LOCKED.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// Whether `candidate` lies inside `root`.
 ///
 /// Both sides go through [`resolved`], so `..`, a symlinked workspace, a

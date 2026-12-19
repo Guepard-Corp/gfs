@@ -1,4 +1,5 @@
 pub mod checkout_repo_usecase;
+pub mod clone_from_snapshot_usecase;
 pub mod clone_repo_usecase;
 pub mod commit_repo_usecase;
 pub mod execute_query_usecase;
@@ -9,5 +10,6 @@ pub mod init_repo_usecase;
 pub mod instance_definition;
 pub mod log_repo_usecase;
 pub mod manage_users_usecase;
+pub mod startup_probes;
 pub mod status_repo_usecase;
 mod task_image;

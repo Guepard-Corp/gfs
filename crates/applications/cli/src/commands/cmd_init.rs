@@ -34,6 +34,8 @@ pub async fn init(
     platform: Option<String>,
     labels: std::collections::BTreeMap<String, String>,
     duckdb_block_size: Option<u64>,
+    volume_bytes: Option<u64>,
+    params: std::collections::BTreeMap<String, String>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     tracing::trace!("Initializing Guepard environment at: {:?}", path);
 
@@ -46,6 +48,15 @@ pub async fn init(
         .unwrap_or_else(|_| "docker".to_string())
         .trim()
         .to_ascii_lowercase();
+
+    if volume_bytes.is_some()
+        && !(has_provider && gfs_domain::model::config::is_kubernetes_provider(&runtime_provider))
+    {
+        return Err("--size sizes the database's data volume, so it needs \
+                    --database-provider and the Kubernetes runtime \
+                    (GFS_RUNTIME_PROVIDER=kubernetes)"
+            .into());
+    }
 
     let registry = Arc::new(InMemoryDatabaseProviderRegistry::new());
     containers::register_all(registry.as_ref())?;
@@ -135,6 +146,9 @@ pub async fn init(
                 // nothing to size them from. A caller that knows what a database
                 // should get passes a declaration through the port instead.
                 resources: None,
+                volume_bytes,
+                params,
+                ..ProvisionSpec::default()
             },
         )
         .await?;

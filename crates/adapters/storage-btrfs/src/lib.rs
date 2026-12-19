@@ -4,6 +4,10 @@
 //! subvolumes. Compression is applied through
 //! `btrfs property set <path> compression <algo>` when configured.
 
+// Btrfs exists only on Linux: elsewhere the adapter compiles to stubs that
+// refuse, so its Linux helpers and imports are unused there by design.
+#![cfg_attr(not(target_os = "linux"), allow(dead_code, unused_imports))]
+
 use std::path::{Path, PathBuf};
 use std::process::Command as StdCommand;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -748,6 +752,13 @@ impl StoragePort for BtrfsStorage {
         }
     }
 
+    async fn set_quota(&self, _id: &VolumeId, _limit_bytes: u64) -> Result<Quota> {
+        Err(StorageError::Unsupported {
+            backend: "btrfs".into(),
+            operation: "setting a volume quota (a qgroup limit needs quotas enabled on the whole filesystem, which gfs does not do)".into(),
+        })
+    }
+
     #[instrument(skip(self))]
     async fn quota(&self, id: &VolumeId) -> Result<Quota> {
         #[cfg(target_os = "linux")]
@@ -894,6 +905,7 @@ mod tests {
         let storage = BtrfsStorage::from_storage_config(Some(&StorageConfig {
             compression: Some("zstd".into()),
             enable_reflink: false,
+            recordsize: None,
         }));
 
         assert_eq!(storage.compression.as_deref(), Some("zstd"));

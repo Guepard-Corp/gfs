@@ -1,6 +1,7 @@
 pub mod cmd_branch;
 pub mod cmd_checkout;
 pub mod cmd_clone;
+pub mod cmd_clone_from_snapshot;
 pub mod cmd_commit;
 pub mod cmd_compute;
 pub mod cmd_config;
@@ -19,6 +20,7 @@ pub mod cmd_schema;
 pub mod cmd_source;
 pub mod cmd_status;
 pub mod cmd_storage_reclaim;
+pub mod cmd_storage_zfs_workspace;
 pub mod cmd_user;
 pub mod cmd_version;
 mod compute_support;

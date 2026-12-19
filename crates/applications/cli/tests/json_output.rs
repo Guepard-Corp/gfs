@@ -795,6 +795,51 @@ fn fsck_plan_writes_exactly_one_artefact() {
     assert!(v.get("report").is_some(), "plan must carry the marked set");
 }
 
+#[test]
+fn lazy_commands_answer_under_both_names() {
+    let tmp = TempDir::new().unwrap();
+    assert_eq!(run_gfs(tmp.path(), &["init", "."]).0, 0, "init");
+
+    let (_, top_help, _) = run_gfs(tmp.path(), &["--help"]);
+    assert!(top_help.contains("lazy"), "gfs lazy is listed: {top_help}");
+    for short in ["fetch", "pull", "remote", "freeze"] {
+        assert!(
+            top_help
+                .lines()
+                .any(|line| line.trim_start().starts_with(&format!("{short} "))),
+            "`{short}` is listed: {top_help}"
+        );
+    }
+    let (_, lazy_help, _) = run_gfs(tmp.path(), &["lazy", "--help"]);
+    for sub in ["clone", "status", "pull", "source", "freeze"] {
+        assert!(
+            lazy_help
+                .lines()
+                .any(|line| line.trim_start().starts_with(&format!("{sub} "))),
+            "`gfs lazy {sub}` is listed: {lazy_help}"
+        );
+    }
+
+    for (short, grouped) in [
+        (vec!["fetch"], vec!["lazy", "status"]),
+        (vec!["--json", "fetch"], vec!["--json", "lazy", "status"]),
+        (vec!["pull"], vec!["lazy", "pull"]),
+        (vec!["remote"], vec!["lazy", "source"]),
+        (vec!["--json", "remote"], vec!["--json", "lazy", "source"]),
+        (vec!["freeze"], vec!["lazy", "freeze"]),
+        (
+            vec!["clone", "--from", "not-a-database-url", "copy"],
+            vec!["lazy", "clone", "not-a-database-url", "copy"],
+        ),
+    ] {
+        assert_eq!(
+            run_gfs(tmp.path(), &short),
+            run_gfs(tmp.path(), &grouped),
+            "{short:?} behaves like {grouped:?}"
+        );
+    }
+}
+
 /// Runs gfs with raw argument bytes, and optionally a raw argv[0].
 #[cfg(unix)]
 fn run_gfs_raw(cwd: &Path, arg0: Option<&[u8]>, args: &[&[u8]]) -> (i32, String, String) {
@@ -925,7 +970,7 @@ fn a_closed_reader_keeps_the_verdict_of_every_command() {
         (vec!["--help"], 0),
         (vec!["--version"], 0),
         // A non-zero verdict, so a closed reader cannot pass by exiting 0.
-        (vec!["schema", "diff", "HEAD~1", "HEAD"], 2),
+        (vec!["schema", "diff", "HEAD", "HEAD~1"], 2),
     ] {
         let (open, stdout, _) = run_gfs(repo, &args);
         assert_eq!(open, verdict, "precondition: {args:?} exits {verdict}");

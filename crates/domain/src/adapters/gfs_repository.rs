@@ -319,11 +319,296 @@ fn ensure_workspace_subvolume(path: &Path) -> std::io::Result<()> {
     create_btrfs_subvolume(path)
 }
 
+// ---------------------------------------------------------------------------
+// ZFS workspace copy-on-write (parity with the btrfs path above)
+//
+// A ZFS host clones a checkout/branch workspace with `zfs snapshot` + `zfs clone`
+// instead of a full copy, exactly as the storage-zfs commit adapter does — but
+// shelling `zfs` directly here, like the btrfs code above, not through the
+// adapter.
+//
+// DESTROY SAFETY: the only `zfs destroy` here rolls back a snapshot this code
+// just created, and it is always plain — never `-R`/`-r`/`-f`.
+// ---------------------------------------------------------------------------
+
+#[cfg(target_os = "linux")]
+const ZFS_COMPRESSION: &str = "lz4";
+#[cfg(target_os = "linux")]
+const ZFS_RECORDSIZE: &str = "16K";
+
+#[cfg(target_os = "linux")]
+fn is_zfs(path: &Path) -> bool {
+    Command::new("stat")
+        .args(["-f", "-c", "%T"])
+        .arg(path)
+        .output()
+        .ok()
+        .is_some_and(|output| {
+            output.status.success() && String::from_utf8_lossy(&output.stdout).trim() == "zfs"
+        })
+}
+
+#[cfg(target_os = "linux")]
+fn run_zfs(args: &[&str]) -> std::io::Result<std::process::Output> {
+    Command::new("zfs").args(args).env("LANG", "C").output()
+}
+
+#[cfg(target_os = "linux")]
+fn zfs_ok(args: &[&str]) -> std::io::Result<()> {
+    let output = run_zfs(args)?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(command_error("zfs command failed", &output))
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn zfs_unique_token() -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("{}-{}", std::process::id(), nanos)
+}
+
+/// The dataset whose mountpoint IS `path` (so `path` is a dataset root), or
+/// `None` when `path` is merely inside a larger dataset, is not on ZFS, or ZFS
+/// cannot be queried (e.g. no privilege). The distinction matters: snapshotting
+/// the *containing* dataset would clone the whole repository, not this one
+/// workspace/snapshot.
+#[cfg(target_os = "linux")]
+fn zfs_dataset_rooted_at(path: &Path) -> Option<String> {
+    let output = run_zfs(&[
+        "list",
+        "-H",
+        "-o",
+        "name,mountpoint",
+        &path.to_string_lossy(),
+    ])
+    .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let line = String::from_utf8_lossy(&output.stdout);
+    let (name, mountpoint) = line.trim().split_once('\t')?;
+    let same = fs::canonicalize(mountpoint).ok()? == fs::canonicalize(path).ok()?;
+    same.then(|| name.to_string())
+}
+
+/// The dataset that contains `path`'s nearest existing ancestor.
+#[cfg(target_os = "linux")]
+fn zfs_containing_dataset(path: &Path) -> Option<String> {
+    let probe = existing_probe_path(path);
+    let output = run_zfs(&["list", "-H", "-o", "name", &probe.to_string_lossy()]).ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let name = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    (!name.is_empty()).then_some(name)
+}
+
+/// Resolve the ZFS recordsize for datasets created under `path`: find the repo
+/// root (nearest ancestor containing a `.gfs` directory), read its config, and
+/// apply the provider-aware default from `zfs_recordsize_for` (an explicit
+/// `[storage].recordsize`, else 128K for DuckDB / 16K for Postgres and others).
+/// Falls back to [`ZFS_RECORDSIZE`] when no repository or config is found.
+#[cfg(target_os = "linux")]
+fn zfs_recordsize_for_path(path: &Path) -> String {
+    let mut cur = Some(path);
+    while let Some(dir) = cur {
+        if dir.join(GFS_DIR).is_dir() {
+            if let Ok(cfg) = GfsConfig::load(dir) {
+                return crate::model::config::zfs_recordsize_for(&cfg);
+            }
+            break;
+        }
+        cur = dir.parent();
+    }
+    ZFS_RECORDSIZE.to_string()
+}
+
+/// Copy-on-write `source_ds` to a new dataset mounted at `workspace_path`:
+/// `zfs snapshot` + `zfs clone`, with compression and recordsize set EXPLICITLY
+/// (a clone inherits them from its dataset-tree parent, not from the origin
+/// snapshot — the documented trap). recordsize follows the repo's config /
+/// per-provider default via [`zfs_recordsize_for_path`].
+#[cfg(target_os = "linux")]
+fn zfs_clone_dataset(source_ds: &str, workspace_path: &Path) -> std::io::Result<()> {
+    refuse_zfs_unless_root()?;
+    if let Some(parent) = workspace_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let token = zfs_unique_token();
+    let snap = format!("{source_ds}@gfsco-{token}");
+    let clone_ds = match source_ds.rsplit_once('/') {
+        Some((parent, _)) => format!("{parent}/gfsco-{token}"),
+        None => format!("{source_ds}/gfsco-{token}"),
+    };
+    zfs_ok(&["snapshot", &snap])?;
+
+    let compression = format!("compression={ZFS_COMPRESSION}");
+    let recordsize = format!("recordsize={}", zfs_recordsize_for_path(workspace_path));
+    let mountpoint = format!("mountpoint={}", workspace_path.to_string_lossy());
+    let clone_res = zfs_ok(&[
+        "clone",
+        "-o",
+        &compression,
+        "-o",
+        &recordsize,
+        "-o",
+        &mountpoint,
+        &snap,
+        &clone_ds,
+    ]);
+    if clone_res.is_err() {
+        // Roll back the snapshot we just took — plain destroy, never -R.
+        let _ = zfs_ok(&["destroy", &snap]);
+    }
+    clone_res
+}
+
+/// A dataset created without root stays unmounted, and a later root mount
+/// (e.g. at boot) would cover the workspace and hide the database, so nothing
+/// is created unless gfs runs as root.
+#[cfg(target_os = "linux")]
+fn refuse_zfs_unless_root() -> std::io::Result<()> {
+    if crate::utils::current_user::is_root() {
+        Ok(())
+    } else {
+        Err(std::io::Error::other(
+            crate::utils::current_user::ZFS_NEEDS_ROOT,
+        ))
+    }
+}
+
+/// Make `path` its own ZFS dataset, so the commit adapter later snapshots
+/// exactly this workspace rather than the dataset that contains it. Mirrors
+/// `ensure_workspace_subvolume` for btrfs; no-op when `path` is already a
+/// dataset root.
+#[cfg(target_os = "linux")]
+fn ensure_workspace_dataset(path: &Path) -> std::io::Result<()> {
+    if zfs_dataset_rooted_at(path).is_some() {
+        return Ok(());
+    }
+    refuse_zfs_unless_root()?;
+    if path.exists() && path.read_dir()?.next().is_some() {
+        return Err(std::io::Error::other(format!(
+            "cannot convert non-empty workspace directory '{}' into a zfs dataset",
+            path.display()
+        )));
+    }
+    let parent_ds = zfs_containing_dataset(path).ok_or_else(|| {
+        std::io::Error::other(format!(
+            "cannot resolve the ZFS dataset that would contain '{}'",
+            path.display()
+        ))
+    })?;
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let new_ds = format!("{parent_ds}/gfsws-{}", zfs_unique_token());
+    let compression = format!("compression={ZFS_COMPRESSION}");
+    let recordsize = format!("recordsize={}", zfs_recordsize_for_path(path));
+    let mountpoint = format!("mountpoint={}", path.to_string_lossy());
+    zfs_ok(&[
+        "create",
+        "-o",
+        &compression,
+        "-o",
+        &recordsize,
+        "-o",
+        &mountpoint,
+        &new_ds,
+    ])
+}
+
+/// Move the active workspace of the repository at `repo_path` onto its own
+/// ZFS dataset, so its commits become ZFS snapshots and branches made from
+/// them get datasets too. The database must be stopped.
+///
+/// The data is copied into a new dataset mounted beside the workspace and the
+/// two trees are compared (path, size, owner, group, mode, mtime) before the
+/// swap. The old directory is never deleted: it is kept as `<data>.pre-zfs`,
+/// whose path is returned.
+#[cfg(target_os = "linux")]
+pub fn move_workspace_onto_zfs_dataset(repo_path: &Path) -> std::io::Result<PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+
+    let ws =
+        repo_layout::get_active_workspace_data_dir(repo_path).map_err(std::io::Error::other)?;
+    if zfs_dataset_rooted_at(&ws).is_some() {
+        return Err(std::io::Error::other(format!(
+            "'{}' is already its own ZFS dataset",
+            ws.display()
+        )));
+    }
+    refuse_zfs_unless_root()?;
+    let staging = ws.with_extension("zfs-new");
+    let kept = ws.with_extension("pre-zfs");
+    if let Some(taken) = [&staging, &kept].into_iter().find(|p| p.exists()) {
+        return Err(std::io::Error::other(format!(
+            "'{}' already exists; move it away first",
+            taken.display()
+        )));
+    }
+    let parent_ds = zfs_containing_dataset(&ws)
+        .ok_or_else(|| std::io::Error::other(format!("'{}' is not on ZFS", ws.display())))?;
+    let new_ds = format!("{parent_ds}/gfsws-{}", zfs_unique_token());
+    zfs_ok(&[
+        "create",
+        "-o",
+        &format!("compression={ZFS_COMPRESSION}"),
+        "-o",
+        &format!("recordsize={}", zfs_recordsize_for_path(&ws)),
+        "-o",
+        &format!("mountpoint={}", staging.display()),
+        &new_ds,
+    ])?;
+    copy_dir_all(&ws, &staging)?;
+    let meta = fs::metadata(&ws)?;
+    fs::set_permissions(&staging, meta.permissions())?;
+    std::os::unix::fs::chown(&staging, Some(meta.uid()), Some(meta.gid()))?;
+    let files =
+        |dir: &Path| repo_layout::collect_file_entries(dir, "").map_err(std::io::Error::other);
+    if files(&ws)? != files(&staging)? {
+        return Err(std::io::Error::other(format!(
+            "the copy in '{}' (dataset {new_ds}) differs from '{}'; nothing was moved",
+            staging.display(),
+            ws.display()
+        )));
+    }
+    fs::rename(&ws, &kept)?;
+    if let Err(e) = zfs_ok(&["set", &format!("mountpoint={}", ws.display()), &new_ds]) {
+        fs::rename(&kept, &ws)?;
+        return Err(e);
+    }
+    Ok(kept)
+}
+
 #[cfg(target_os = "linux")]
 fn populate_workspace_from_snapshot(
     snapshot_dir: &Path,
     workspace_path: &Path,
 ) -> std::io::Result<()> {
+    // ZFS: clone the snapshot's dataset to the workspace (copy-on-write, KiB)
+    // instead of a full copy. Only when the snapshot dir is its OWN dataset —
+    // the commit adapter mounts a clone there, so it is. A failure (e.g. missing
+    // privilege) degrades to the copy below rather than breaking the checkout.
+    if is_zfs(existing_probe_path(snapshot_dir))
+        && let Some(ds) = zfs_dataset_rooted_at(snapshot_dir)
+    {
+        match zfs_clone_dataset(&ds, workspace_path) {
+            Ok(()) => return Ok(()),
+            Err(e) => tracing::warn!(
+                error = %e,
+                snapshot_dir = %snapshot_dir.display(),
+                "zfs clone checkout failed; falling back to a full copy, so commits \
+                 from this workspace are full copies too"
+            ),
+        }
+    }
+
     if is_btrfs(existing_probe_path(snapshot_dir)) && is_btrfs_subvolume(snapshot_dir) {
         return snapshot_btrfs_subvolume(snapshot_dir, workspace_path, false);
     }
@@ -343,6 +628,18 @@ fn populate_workspace_from_snapshot(
 
 #[cfg(target_os = "linux")]
 fn create_empty_workspace(path: &Path) -> std::io::Result<()> {
+    if is_zfs(existing_probe_path(path)) {
+        match ensure_workspace_dataset(path) {
+            Ok(()) => return Ok(()),
+            Err(e) => tracing::warn!(
+                error = %e,
+                path = %path.display(),
+                "could not create a zfs workspace dataset; using a plain directory, \
+                 so commits from here are full copies"
+            ),
+        }
+    }
+
     if is_btrfs(existing_probe_path(path)) {
         return ensure_workspace_subvolume(path);
     }
@@ -383,6 +680,23 @@ fn restore_is_not_filesystem_based(repo: &Path) -> bool {
             )
         })
         .unwrap_or(false)
+}
+
+/// Copy a snapshot into a workspace and leave it ready for a database to start
+/// on: stale Postgres lock files removed, and the pre-start ownership repair
+/// requested. Checkout restores through this; so does seeding a new repository
+/// from another one's snapshot, so the two cannot drift apart.
+fn restore_workspace_from_snapshot(
+    snapshot_dir: &Path,
+    workspace_path: &Path,
+) -> std::io::Result<()> {
+    populate_workspace_from_snapshot(snapshot_dir, workspace_path)?;
+    let _ = fs::remove_file(workspace_path.join("postmaster.pid"));
+    let _ = fs::remove_file(workspace_path.join("postmaster.opts"));
+    if let Some(marker) = repo_layout::repair_marker_path(workspace_path) {
+        let _ = durable_write::write_durable(&marker, b"", None);
+    }
+    Ok(())
 }
 
 fn set_workspace_dir_permissions(path: &Path) -> std::io::Result<()> {
@@ -438,8 +752,32 @@ fn set_workspace_dir_permissions(path: &Path) -> std::io::Result<()> {
         }
     }
     #[cfg(not(unix))]
-    {
-        let _ = path;
+    clear_read_only(path)?;
+    Ok(())
+}
+
+/// Clear the read-only attribute of `path` and of everything under it. A
+/// snapshot is made read-only on Windows (`attrib +R`), and a workspace restored
+/// from one keeps that attribute, so a database could not write to it. Links
+/// are left alone: their target is not part of the workspace.
+#[cfg(not(unix))]
+fn clear_read_only(path: &Path) -> std::io::Result<()> {
+    let metadata = fs::symlink_metadata(path)?;
+    if metadata.file_type().is_symlink() {
+        return Ok(());
+    }
+    if metadata.is_dir() {
+        for entry in fs::read_dir(path)? {
+            clear_read_only(&entry?.path())?;
+        }
+    }
+    let mut permissions = metadata.permissions();
+    if permissions.readonly() {
+        // On Windows this clears the read-only attribute only; it grants no one
+        // a permission, unlike the Unix mode bits the lint warns about.
+        #[allow(clippy::permissions_set_readonly_false)]
+        permissions.set_readonly(false);
+        fs::set_permissions(path, permissions)?;
     }
     Ok(())
 }
@@ -456,13 +794,54 @@ impl GfsRepository {
 
 #[async_trait]
 impl Repository for GfsRepository {
+    async fn seed_head_workspace(&self, repo: &Path, snapshot_dir: &Path) -> Result<()> {
+        if !snapshot_dir.is_dir() {
+            return Err(RepositoryError::Internal(format!(
+                "snapshot '{}' does not exist",
+                snapshot_dir.display()
+            )));
+        }
+        let workspace = repo_layout::get_workspace_data_dir_for_head(repo).map_err(map_err)?;
+        // A new repository's HEAD workspace exists and is empty. Anything in it
+        // would be data this copy is about to mix with, so refuse rather than merge.
+        if workspace.exists() {
+            let occupied = fs::read_dir(&workspace)
+                .map_err(RepositoryError::Io)?
+                .next()
+                .is_some();
+            if occupied {
+                return Err(RepositoryError::Internal(format!(
+                    "workspace '{}' is not empty; a repository can only be seeded before it holds data",
+                    workspace.display()
+                )));
+            }
+            // A btrfs snapshot needs its destination absent.
+            fs::remove_dir(&workspace).map_err(RepositoryError::Io)?;
+        }
+        restore_workspace_from_snapshot(snapshot_dir, &workspace).map_err(RepositoryError::Io)?;
+        set_workspace_dir_permissions(&workspace).map_err(RepositoryError::Io)?;
+        Ok(())
+    }
+
     async fn init(&self, path: &Path, mount_point: Option<String>) -> Result<()> {
         repo_layout::init_repo_layout(path, mount_point).map_err(map_err)?;
 
         #[cfg(target_os = "linux")]
         {
             let gfs_dir = path.join(GFS_DIR);
-            if is_btrfs(&gfs_dir) {
+            if is_zfs(&gfs_dir) {
+                let workspace_data_dir =
+                    repo_layout::get_workspace_data_dir_for_head(path).map_err(map_err)?;
+                // Graceful: without ZFS privilege the workspace stays a plain
+                // directory rather than failing `init`; commits then copy.
+                if let Err(e) = ensure_workspace_dataset(&workspace_data_dir) {
+                    tracing::warn!(
+                        error = %e,
+                        "init: could not create a zfs workspace dataset; commits will be \
+                         full copies"
+                    );
+                }
+            } else if is_btrfs(&gfs_dir) {
                 let workspace_data_dir =
                     repo_layout::get_workspace_data_dir_for_head(path).map_err(map_err)?;
                 ensure_workspace_subvolume(&workspace_data_dir).map_err(RepositoryError::Io)?;
@@ -470,6 +849,10 @@ impl Repository for GfsRepository {
         }
 
         Ok(())
+    }
+
+    async fn discard(&self, path: &Path) -> Result<()> {
+        std::fs::remove_dir_all(path.join(GFS_DIR)).map_err(RepositoryError::Io)
     }
 
     async fn get_workspace_data_dir_for_head(&self, repo: &Path) -> Result<PathBuf> {
@@ -662,20 +1045,24 @@ impl Repository for GfsRepository {
         {
             let commit = repo_layout::get_commit_from_hash(&repo, &commit_hash).map_err(map_err)?;
             let snapshot_hash = &commit.snapshot_hash;
-            if !snapshot_hash.is_empty() && !restore_is_not_filesystem_based(&repo) {
+            if !snapshot_hash.is_empty() {
+                // On every runtime: the Kubernetes one skips the directory check
+                // below, but the restore still splits this hash after the removal.
+                let (prefix, rest) = repo_layout::split_stored_hash("snapshot_hash", snapshot_hash)
+                    .map_err(map_err)?;
                 let snapshot_dir = repo
                     .join(GFS_DIR)
                     .join(SNAPSHOTS_DIR)
-                    .join(&snapshot_hash[..2])
-                    .join(&snapshot_hash[2..]);
-                if !(snapshot_dir.exists() && snapshot_dir.is_dir()) {
+                    .join(prefix)
+                    .join(rest);
+                if !restore_is_not_filesystem_based(&repo) && !snapshot_dir.is_dir() {
                     return Err(RepositoryError::Internal(format!(
                         "commit {} refers to snapshot {} but '{}' does not exist. Its data \
                          cannot be restored, so this checkout would silently hand you an \
                          empty database. The workspace has been left untouched. If the \
                          repository was copied, copy .gfs/snapshots as well",
                         &commit_hash[..7.min(commit_hash.len())],
-                        &snapshot_hash[..7.min(snapshot_hash.len())],
+                        snapshot_hash.chars().take(7).collect::<String>(),
                         snapshot_dir.display()
                     )));
                 }
@@ -691,11 +1078,17 @@ impl Repository for GfsRepository {
         {
             let commit = repo_layout::get_commit_from_hash(&repo, &commit_hash).map_err(map_err)?;
             let snapshot_hash = commit.snapshot_hash;
-            let snapshot_dir = repo
-                .join(GFS_DIR)
-                .join(SNAPSHOTS_DIR)
-                .join(&snapshot_hash[..2])
-                .join(&snapshot_hash[2..]);
+            let snapshot_dir = match repo_layout::split_stored_hash("snapshot_hash", &snapshot_hash)
+            {
+                Ok((prefix, rest)) => repo
+                    .join(GFS_DIR)
+                    .join(SNAPSHOTS_DIR)
+                    .join(prefix)
+                    .join(rest),
+                // Only an empty hash, a commit that records no snapshot, gets here:
+                // any other bad value was refused above, before the removal.
+                Err(_) => PathBuf::new(),
+            };
 
             tracing::info!(
                 "Checkout: snapshot_dir={:?}, exists={}",
@@ -704,16 +1097,9 @@ impl Repository for GfsRepository {
             );
             if snapshot_dir.exists() && snapshot_dir.is_dir() {
                 tracing::info!("Checkout: populating workspace from snapshot...");
-                populate_workspace_from_snapshot(&snapshot_dir, &workspace_path)
+                restore_workspace_from_snapshot(&snapshot_dir, &workspace_path)
                     .map_err(RepositoryError::Io)?;
                 tracing::info!("Checkout: workspace created");
-                // Remove stale Postgres lock files so a new instance can start on this copy.
-                let _ = fs::remove_file(workspace_path.join("postmaster.pid"));
-                let _ = fs::remove_file(workspace_path.join("postmaster.opts"));
-                // Signal that a pre-start ownership repair is required for this workspace.
-                if let Some(marker) = repo_layout::repair_marker_path(&workspace_path) {
-                    let _ = durable_write::write_durable(&marker, b"", None);
-                }
             } else if snapshot_hash.is_empty() || restore_is_not_filesystem_based(&repo) {
                 // Two legitimate cases: a commit that records no snapshot at
                 // all, and the k8s runtime, where the real restore is a PVC
@@ -770,6 +1156,12 @@ impl Repository for GfsRepository {
                 "(empty branch name)".to_string(),
             ));
         }
+        // Every door that creates a branch ends here -- the CLI, the MCP checkout
+        // tool, and the data plane, which calls this directly -- so the name rules
+        // live here too. Checked only in the CLI, `detached` and `x.lock` were
+        // created through every other door.
+        crate::repo_utils::branch_name::validate_branch_name(name)
+            .map_err(|e| RepositoryError::InvalidBranchName(e.to_string()))?;
         let ref_path = repo_layout::branch_ref_path(repo, name).map_err(map_err)?;
         if let Some(parent) = ref_path.parent() {
             fs::create_dir_all(parent).map_err(RepositoryError::Io)?;
@@ -901,6 +1293,34 @@ impl Repository for GfsRepository {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A workspace restored from a read-only snapshot is writable again, files
+    /// and folders at any depth.
+    #[cfg(windows)]
+    #[test]
+    fn a_restored_workspace_is_writable_on_windows() {
+        let workspace = tempfile::tempdir().unwrap();
+        let nested = workspace.path().join("base").join("1");
+        fs::create_dir_all(&nested).unwrap();
+        let file = nested.join("data.db");
+        fs::write(&file, b"rows").unwrap();
+        for path in [&file, &nested, &workspace.path().join("base")] {
+            let mut permissions = fs::metadata(path).unwrap().permissions();
+            permissions.set_readonly(true);
+            fs::set_permissions(path, permissions).unwrap();
+        }
+
+        set_workspace_dir_permissions(workspace.path()).unwrap();
+
+        for path in [&file, &nested, &workspace.path().join("base")] {
+            assert!(
+                !fs::metadata(path).unwrap().permissions().readonly(),
+                "{} is still read-only",
+                path.display()
+            );
+        }
+        fs::write(&file, b"more rows").unwrap();
+    }
 
     use std::fs;
     use tempfile::TempDir;
@@ -1041,6 +1461,117 @@ description = "test"
         assert_eq!(commit.snapshot_hash, "snap-json");
         assert_eq!(commit.author, "alice");
         assert_eq!(commit.hash, Some(hash));
+    }
+
+    /// A commit object is read without checking its content against the hash it
+    /// is stored under, so a damaged `snapshot_hash` reaches checkout as it is.
+    /// `"a"` panicked slicing `[..2]`; it must be an error naming the field.
+    #[tokio::test]
+    async fn checkout_of_a_commit_with_a_damaged_snapshot_hash_is_an_error_not_a_panic() {
+        let tmp = setup_repo();
+        let repo_path = tmp.path();
+        let gfs = GfsRepository::new();
+        let hash = gfs
+            .commit(repo_path, make_new_commit("first", "snap-aabbcc"))
+            .await
+            .unwrap();
+
+        let (dir_part, file_part) = hash.split_at(2);
+        let object = repo_path
+            .join(GFS_DIR)
+            .join(OBJECTS_DIR)
+            .join(dir_part)
+            .join(file_part);
+        // The third splits fine at byte 2 but cut the error message at byte 7.
+        for bad in ["a", "a\u{20ac}", "aaaaaa\u{20ac}"] {
+            let mut commit: serde_json::Value =
+                serde_json::from_slice(&fs::read(&object).unwrap()).unwrap();
+            commit["snapshot_hash"] = serde_json::Value::from(bad);
+            fs::write(&object, serde_json::to_vec(&commit).unwrap()).unwrap();
+
+            match gfs.checkout(repo_path, &hash).await {
+                Err(RepositoryError::Internal(msg)) => {
+                    assert!(msg.contains("snapshot"), "{bad:?}: {msg}")
+                }
+                other => panic!("{bad:?}: expected a damaged-object error, got {other:?}"),
+            }
+        }
+    }
+
+    /// The Kubernetes runtime skips the snapshot-directory check, so a damaged
+    /// `snapshot_hash` reached an unguarded `[..2]` after the workspace had been
+    /// removed. Seen live: a data-plane node on k3s panicked on `"a"`.
+    #[tokio::test]
+    async fn on_kubernetes_a_damaged_snapshot_hash_is_refused_before_the_workspace_is_touched() {
+        let tmp = setup_repo();
+        let repo_path = tmp.path();
+        fs::write(
+            repo_path.join(GFS_DIR).join("config.toml"),
+            "version = \"1\"\n[runtime]\nruntime_provider = \"kubernetes\"\n\
+             runtime_version = \"1\"\ncontainer_name = \"c\"\n",
+        )
+        .unwrap();
+        let gfs = GfsRepository::new();
+        let hash = gfs
+            .commit(repo_path, make_new_commit("first", "snap-aabbcc"))
+            .await
+            .unwrap();
+        let (dir_part, file_part) = hash.split_at(2);
+        let object = repo_path
+            .join(GFS_DIR)
+            .join(OBJECTS_DIR)
+            .join(dir_part)
+            .join(file_part);
+        let (_, workspace) =
+            repo_layout::checkout_target(&repo_path.canonicalize().unwrap(), &hash).unwrap();
+        fs::create_dir_all(&workspace).unwrap();
+        let sentinel = workspace.join("PG_VERSION");
+        fs::write(&sentinel, "17").unwrap();
+
+        for bad in ["a", "a\u{20ac}"] {
+            let mut commit: serde_json::Value =
+                serde_json::from_slice(&fs::read(&object).unwrap()).unwrap();
+            commit["snapshot_hash"] = serde_json::Value::from(bad);
+            fs::write(&object, serde_json::to_vec(&commit).unwrap()).unwrap();
+
+            match gfs.checkout(repo_path, &hash).await {
+                Err(RepositoryError::Internal(msg)) => {
+                    assert!(msg.contains("snapshot_hash"), "{bad:?}: {msg}")
+                }
+                other => panic!("{bad:?}: expected a damaged-object error, got {other:?}"),
+            }
+            assert!(
+                sentinel.exists(),
+                "{bad:?}: the workspace was removed before the refusal"
+            );
+        }
+    }
+
+    /// The restore seeds an empty workspace for a commit object whose
+    /// `snapshot_hash` is empty, but sliced the empty hash first and panicked,
+    /// so that branch was unreachable. `commit` cannot write such an object
+    /// itself; this edits one, as a damaged or foreign-written object would be.
+    #[tokio::test]
+    async fn checkout_of_a_commit_object_with_an_empty_snapshot_hash_does_not_panic() {
+        let tmp = setup_repo();
+        let repo_path = tmp.path();
+        let gfs = GfsRepository::new();
+        let hash = gfs
+            .commit(repo_path, make_new_commit("first", "snap-aabbcc"))
+            .await
+            .unwrap();
+        let (dir_part, file_part) = hash.split_at(2);
+        let object = repo_path
+            .join(GFS_DIR)
+            .join(OBJECTS_DIR)
+            .join(dir_part)
+            .join(file_part);
+        let mut commit: serde_json::Value =
+            serde_json::from_slice(&fs::read(&object).unwrap()).unwrap();
+        commit["snapshot_hash"] = serde_json::Value::from("");
+        fs::write(&object, serde_json::to_vec(&commit).unwrap()).unwrap();
+
+        gfs.checkout(repo_path, &hash).await.unwrap();
     }
 
     /// Needs a ref whose `stat` fails but whose bytes are writable -- the state a
@@ -1695,5 +2226,238 @@ description = "test"
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .collect();
         assert_eq!(names, vec!["feat".to_string()]);
+    }
+
+    /// Without root, a dataset would be created but stay unmounted, so the
+    /// ZFS paths refuse before running any `zfs` command and name the cause.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn zfs_paths_refuse_without_root_and_name_the_cause() {
+        if crate::utils::current_user::is_root() {
+            eprintln!("skipping: runs as root");
+            return;
+        }
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("ws");
+        for err in [
+            ensure_workspace_dataset(&ws).unwrap_err(),
+            zfs_clone_dataset("pool/repo/gfsws-1", &ws).unwrap_err(),
+        ] {
+            assert_eq!(
+                err.to_string(),
+                crate::utils::current_user::ZFS_NEEDS_ROOT,
+                "must refuse before any zfs command"
+            );
+        }
+        assert!(!ws.exists(), "nothing created");
+    }
+
+    /// Live: a plain-directory workspace moves onto its own dataset with its
+    /// files, mode and owner intact, and the old directory is kept. Self-skips
+    /// unless `GFS_ZFS_TEST_POOL` names a scratch pool; must run as root.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn zfs_moves_a_plain_workspace_onto_its_own_dataset() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let Ok(pool) = std::env::var("GFS_ZFS_TEST_POOL") else {
+            eprintln!("skipping: set GFS_ZFS_TEST_POOL=<scratch pool> to run");
+            return;
+        };
+        let repo_ds = format!("{pool}/mig{}", std::process::id());
+        assert!(run_zfs(&["create", &repo_ds]).unwrap().status.success());
+        let repo = PathBuf::from(format!("/{repo_ds}"));
+        let ws = repo.join(".gfs/workspaces/main/0/data");
+        fs::create_dir_all(ws.join("base/1")).unwrap();
+        fs::write(repo.join(".gfs/WORKSPACE"), ".gfs/workspaces/main/0/data").unwrap();
+        fs::write(ws.join("PG_VERSION"), "17\n").unwrap();
+        fs::write(ws.join("base/1/1259"), vec![7u8; 1 << 20]).unwrap();
+        fs::set_permissions(&ws, fs::Permissions::from_mode(0o700)).unwrap();
+        std::os::unix::fs::chown(&ws, Some(999), Some(999)).unwrap();
+
+        let kept = move_workspace_onto_zfs_dataset(&repo).expect("move");
+
+        let ds = zfs_dataset_rooted_at(&ws).expect("workspace is now its own dataset");
+        eprintln!("moved onto {ds}; old directory kept at {}", kept.display());
+        assert!(ds.starts_with(&format!("{repo_ds}/gfsws-")));
+        assert_eq!(
+            fs::read(ws.join("base/1/1259")).unwrap(),
+            vec![7u8; 1 << 20]
+        );
+        assert_eq!(fs::read_to_string(kept.join("PG_VERSION")).unwrap(), "17\n");
+        let meta = fs::metadata(&ws).unwrap();
+        assert_eq!((meta.mode() & 0o777, meta.uid()), (0o700, 999));
+
+        assert!(run_zfs(&["destroy", &ds]).unwrap().status.success());
+        assert!(run_zfs(&["destroy", &repo_ds]).unwrap().status.success());
+    }
+
+    /// Live ZFS checkout copy-on-write, against a real pool. Self-skips unless
+    /// `GFS_ZFS_TEST_POOL` names a scratch pool; must run as root. Exercises the
+    /// real `populate_workspace_from_snapshot` (checkout restore) and
+    /// `create_empty_workspace`.
+    ///
+    /// SAFETY: every dataset created or destroyed is under `<pool>/`, and every
+    /// destroy asserts that prefix and never the pool root.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn zfs_checkout_restore_is_copy_on_write() {
+        let Ok(pool) = std::env::var("GFS_ZFS_TEST_POOL") else {
+            eprintln!("skipping: set GFS_ZFS_TEST_POOL=<scratch pool> to run");
+            return;
+        };
+        assert!(!pool.is_empty());
+        let prefix = format!("{pool}/");
+
+        fn used_bytes(ds: &str, prop: &str) -> u64 {
+            run_zfs(&["get", "-Hp", "-o", "value", prop, ds])
+                .ok()
+                .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse().ok())
+                .unwrap_or(0)
+        }
+        let sync = || {
+            let _ = Command::new("zpool").args(["sync", &pool]).output();
+        };
+        let destroy = |name: &str| {
+            assert!(
+                name.starts_with(&prefix) && name.trim_end_matches('/') != pool,
+                "SAFETY: refusing to destroy '{name}'"
+            );
+            let _ = run_zfs(&["destroy", "-r", name]);
+        };
+
+        // A "snapshot dir" = its own dataset, as the commit adapter leaves one.
+        let pid = std::process::id();
+        let snap_ds = format!("{pool}/co{pid}snap");
+        let snap_dir = format!("/{snap_ds}");
+        let _ = run_zfs(&["destroy", "-r", &snap_ds]);
+        let comp = format!("compression={ZFS_COMPRESSION}");
+        let mp = format!("mountpoint={snap_dir}");
+        assert!(
+            run_zfs(&["create", "-o", &comp, "-o", &mp, &snap_ds])
+                .unwrap()
+                .status
+                .success(),
+            "create snapshot dataset"
+        );
+
+        // Deterministic incompressible payload so `referenced` is real.
+        let payload: Vec<u8> = {
+            let mut x: u64 = 0x1234_5678_9abc_def0;
+            (0..16 * 1024 * 1024)
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    (x & 0xff) as u8
+                })
+                .collect()
+        };
+        let snap_db = Path::new(&snap_dir).join("db.data");
+        fs::write(&snap_db, &payload).unwrap();
+        sync();
+
+        // THE function under test: a checkout/branch workspace restore.
+        let ws = Path::new(&snap_dir)
+            .parent()
+            .unwrap()
+            .join(format!("co{pid}ws"));
+        populate_workspace_from_snapshot(Path::new(&snap_dir), &ws).expect("populate");
+        sync();
+
+        // It is now its own dataset, copy-on-write: used ~0, referenced ~16 MiB.
+        let ws_ds = zfs_dataset_rooted_at(&ws)
+            .expect("checkout workspace must be its own zfs dataset (copy-on-write)");
+        let used = used_bytes(&ws_ds, "used");
+        let referenced = used_bytes(&ws_ds, "referenced");
+        eprintln!("checkout workspace {ws_ds}: used={used} referenced={referenced}");
+        assert!(
+            used < 1024 * 1024,
+            "checkout must cost KiB, not the data size (used={used})"
+        );
+        assert!(
+            referenced > 10 * 1024 * 1024,
+            "workspace references the data (referenced={referenced})"
+        );
+        assert_eq!(
+            fs::read(ws.join("db.data")).unwrap(),
+            payload,
+            "DB bytes round-trip intact"
+        );
+
+        // Writing the workspace leaves the snapshot dir untouched.
+        fs::write(ws.join("db.data"), vec![0xABu8; 4096]).unwrap();
+        sync();
+        assert_eq!(
+            fs::read(&snap_db).unwrap(),
+            payload,
+            "snapshot dir unchanged after workspace write"
+        );
+
+        // A fresh empty workspace also becomes its own dataset.
+        let empty = Path::new(&snap_dir)
+            .parent()
+            .unwrap()
+            .join(format!("co{pid}empty"));
+        create_empty_workspace(&empty).expect("create_empty_workspace");
+        assert!(
+            zfs_dataset_rooted_at(&empty).is_some(),
+            "an empty workspace must be its own dataset"
+        );
+
+        // Teardown (prefix-gated to the scratch pool).
+        if let Some(ds) = zfs_dataset_rooted_at(&ws) {
+            destroy(&ds);
+        }
+        if let Some(ds) = zfs_dataset_rooted_at(&empty) {
+            destroy(&ds);
+        }
+        destroy(&snap_ds);
+    }
+
+    /// The data plane calls `create_branch` directly (Kubernetes checkout and its
+    /// `repo.branch` command), so the name rules must hold here, not only in the
+    /// CLI. A refused name leaves nothing under refs/heads.
+    #[tokio::test]
+    async fn create_branch_refuses_the_names_gfs_branch_refuses() {
+        let temp = setup_repo();
+        let repo = temp.path();
+        let repository = GfsRepository::new();
+        let heads = repo.join(GFS_DIR).join(REFS_DIR).join(HEADS_DIR);
+        let before: Vec<_> = fs::read_dir(&heads)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name())
+            .collect();
+        let tip = "a".repeat(64);
+
+        for name in [
+            "detached",
+            "Detached",
+            "detached/x",
+            "x.lock",
+            "-x",
+            ".hidden",
+            "a b",
+            "a//b",
+        ] {
+            let result = repository.create_branch(repo, name, &tip).await;
+            assert!(
+                matches!(result, Err(RepositoryError::InvalidBranchName(_))),
+                "{name:?} should be refused, got {result:?}"
+            );
+        }
+        let after: Vec<_> = fs::read_dir(&heads)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name())
+            .collect();
+        assert_eq!(before, after, "a refused name must not leave a ref behind");
+
+        for name in ["team/feat", "v1.2", "feature"] {
+            repository
+                .create_branch(repo, name, &tip)
+                .await
+                .unwrap_or_else(|e| panic!("{name:?} should be accepted: {e}"));
+        }
     }
 }
