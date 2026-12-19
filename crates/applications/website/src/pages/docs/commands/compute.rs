@@ -20,6 +20,7 @@ pub fn CommandCompute() -> impl IntoView {
                 <li><code>"pause"</code>" - Pause the container"</li>
                 <li><code>"unpause"</code>" - Unpause the container"</li>
                 <li><code>"logs"</code>" - View container logs"</li>
+                <li><code>"reprovision"</code>" - Bring back a database whose container was lost, on its existing data"</li>
                 <li><code>"config <KEY> <VALUE>"</code>" - Read or write a compute config value"</li>
             </ul>
 
@@ -46,6 +47,10 @@ pub fn CommandCompute() -> impl IntoView {
 
             <h3>"Change the host port and apply it"</h3>
             <CodeBlock code={"gfs compute config db.port 5432\ngfs compute restart"}/>
+
+            <h3>"Recover from a deleted container"</h3>
+            <p>"Rebuilds the container on the data of the current workspace, with the settings the repository recorded. Uncommitted changes are kept."</p>
+            <CodeBlock code="gfs compute reprovision"/>
 
             <h2>"See Also"</h2>
             <ul>
