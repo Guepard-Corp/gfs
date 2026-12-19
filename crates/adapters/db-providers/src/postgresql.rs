@@ -270,6 +270,18 @@ fn published_image_profile() -> InstanceProfile {
     }
 }
 
+const LOAD_CSV_FROM_STDIN: &str = r"-c 'CREATE TABLE IF NOT EXISTS csv_import (id text, name text);' -c '\copy csv_import FROM pstdin WITH (FORMAT csv, HEADER true)'";
+
+fn sidecar_target(params: &ConnectionParams, user: &str, db: &str) -> String {
+    format!(
+        "-h {} -p {} -U {} -d {}",
+        shell_single_quote(&params.host),
+        params.port,
+        shell_single_quote(user),
+        shell_single_quote(db)
+    )
+}
+
 /// Build the ephemeral tool-sidecar `ComputeDefinition` shared by export,
 /// import, schema-extraction, and clone: the database image with `PGPASSWORD`
 /// set and the data exchange directory mounted at `data_dir`.
@@ -1182,14 +1194,8 @@ impl ContainerProvider for PostgresqlProvider {
         Ok(ExportSpec {
             definition: sidecar_definition(self.definition().image, password, SIDECAR_DATA_DIR),
             command: format!(
-                "pg_dump -h {host} -p {port} -U {user} -d {db} --format={fmt}{schema_flag} -f /data/{file}",
-                host = params.host,
-                port = params.port,
-                user = user,
-                db = db,
-                fmt = pg_format,
-                schema_flag = schema_flag,
-                file = filename,
+                "pg_dump {target} --format={pg_format}{schema_flag} -f /data/{filename}",
+                target = sidecar_target(params, user, db),
             ),
             output_filename: filename.to_string(),
         })
@@ -1203,34 +1209,22 @@ impl ContainerProvider for PostgresqlProvider {
     ) -> std::result::Result<ImportSpec, ProviderError> {
         let (user, password, db) = conn_creds(params)?;
 
+        let target = sidecar_target(params, user, db);
+        let file = shell_single_quote(&format!("{SIDECAR_DATA_DIR}/{input_filename}"));
+
         // One transaction, stopping at the first error: a failed or cut import
         // applies nothing and exits non-zero naming the statement. Without
         // this, psql reports every statement's error and exits 0, and
         // pg_restore carries on past errors, keeping whatever succeeded.
         let command = match format {
-            "sql" => format!(
-                "psql -v ON_ERROR_STOP=1 --single-transaction -h {host} -p {port} -U {user} -d {db} -f /data/{file}",
-                host = params.host,
-                port = params.port,
-                user = user,
-                db = db,
-                file = input_filename,
-            ),
-            "custom" => format!(
-                "pg_restore --exit-on-error --single-transaction -h {host} -p {port} -U {user} -d {db} /data/{file}",
-                host = params.host,
-                port = params.port,
-                user = user,
-                db = db,
-                file = input_filename,
-            ),
+            "sql" => {
+                format!("psql -v ON_ERROR_STOP=1 --single-transaction {target} -f {file}")
+            }
+            "custom" => {
+                format!("pg_restore --exit-on-error --single-transaction {target} {file}")
+            }
             "csv" => format!(
-                "printf 'CREATE TABLE IF NOT EXISTS csv_import (id text, name text);\\n\\\\copy csv_import FROM ''/data/{}'' WITH (FORMAT csv, HEADER true);\\n' > /tmp/import.sql && psql -v ON_ERROR_STOP=1 --single-transaction -h {host} -p {port} -U {user} -d {db} -f /tmp/import.sql",
-                input_filename,
-                host = params.host,
-                port = params.port,
-                user = user,
-                db = db,
+                "psql -v ON_ERROR_STOP=1 --single-transaction {target} {LOAD_CSV_FROM_STDIN} < {file}"
             ),
             other => return Err(ProviderError::UnsupportedFormat(other.to_string())),
         };
@@ -1257,9 +1251,7 @@ impl ContainerProvider for PostgresqlProvider {
                 "{MANAGEMENT_PASSWORD_FILE} pg_restore --exit-on-error --single-transaction {IN_INSTANCE_TARGET}"
             ),
             "csv" => format!(
-                "{MANAGEMENT_PASSWORD_FILE} psql -v ON_ERROR_STOP=1 --single-transaction {IN_INSTANCE_TARGET} \
-                 -c 'CREATE TABLE IF NOT EXISTS csv_import (id text, name text);' \
-                 -c '\\copy csv_import FROM pstdin WITH (FORMAT csv, HEADER true)'"
+                "{MANAGEMENT_PASSWORD_FILE} psql -v ON_ERROR_STOP=1 --single-transaction {IN_INSTANCE_TARGET} {LOAD_CSV_FROM_STDIN}"
             ),
             other => return Err(ProviderError::UnsupportedFormat(other.to_string())),
         };
@@ -2346,9 +2338,9 @@ mod tests {
         let spec = provider.export_spec(&params, "sql").unwrap();
         assert!(spec.command.contains("pg_dump"));
         assert!(spec.command.contains("--format=plain"));
-        assert!(spec.command.contains("-h 172.17.0.2"));
-        assert!(spec.command.contains("-U myuser"));
-        assert!(spec.command.contains("-d mydb"));
+        assert!(spec.command.contains("-h '172.17.0.2'"));
+        assert!(spec.command.contains("-U 'myuser'"));
+        assert!(spec.command.contains("-d 'mydb'"));
         assert_eq!(spec.output_filename, "export.sql");
         assert_eq!(spec.definition.data_dir.to_string_lossy(), "/data");
         assert!(spec.definition.host_data_dir.is_none());
@@ -2383,9 +2375,9 @@ mod tests {
         assert!(spec.command.contains("psql"));
         assert!(spec.command.contains("-v ON_ERROR_STOP=1"));
         assert!(spec.command.contains("--single-transaction"));
-        assert!(spec.command.contains("-f /data/import.sql"));
-        assert!(spec.command.contains("-h 172.17.0.2"));
-        assert!(spec.command.contains("-U myuser"));
+        assert!(spec.command.contains("-f '/data/import.sql'"));
+        assert!(spec.command.contains("-h '172.17.0.2'"));
+        assert!(spec.command.contains("-U 'myuser'"));
         assert_eq!(spec.input_filename, "import.sql");
     }
 
@@ -3646,6 +3638,27 @@ mod tests {
             p.import_in_instance("xml", "f.xml"),
             Err(ProviderError::UnsupportedFormat(_))
         ));
+    }
+
+    #[test]
+    fn an_import_file_name_is_only_ever_one_quoted_word_of_the_shell() {
+        let provider = PostgresqlProvider::new();
+        let params = ConnectionParams {
+            host: "localhost".into(),
+            port: 5432,
+            env: vec![("POSTGRES_PASSWORD".to_string(), "secret".to_string())],
+        };
+        for format in ["sql", "custom", "csv"] {
+            let command = provider
+                .import_spec(&params, format, "a b'; touch PWNED; '")
+                .unwrap()
+                .command;
+            assert!(
+                command.ends_with(&shell_single_quote("/data/a b'; touch PWNED; '")),
+                "{command}"
+            );
+            assert_eq!(command.matches("PWNED").count(), 1, "{command}");
+        }
     }
 
     #[test]

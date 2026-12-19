@@ -11,6 +11,7 @@ use gfs_domain::ports::database_provider::{
     ProviderError, Result, RoleLogin, SIGTERM, SchemaExtractionSpec, StdinCommand,
     SupportedFeature,
 };
+use gfs_domain::utils::shell::shell_single_quote;
 
 const NAME: &str = "mysql";
 
@@ -155,6 +156,39 @@ pub struct MysqlProvider;
 impl MysqlProvider {
     pub fn new() -> Self {
         Self
+    }
+
+    fn tool_sidecar(&self, params: &ConnectionParams, data_dir: &str) -> ComputeDefinition {
+        let password = params
+            .get_env(ENV_ROOT_PASSWORD)
+            .unwrap_or(DEFAULT_ROOT_PASSWORD);
+        ComputeDefinition {
+            profile: Default::default(),
+            resources: None,
+            labels: Default::default(),
+            image: self.definition().image,
+            env: vec![EnvVar {
+                name: "MYSQL_PWD".into(),
+                default: Some(password.to_string()),
+            }],
+            ports: vec![],
+            data_dir: PathBuf::from(data_dir),
+            host_data_dir: None,
+            user: None,
+            logs_dir: None,
+            conf_dir: None,
+            args: vec![],
+        }
+    }
+
+    fn sidecar_target(params: &ConnectionParams) -> String {
+        let db = params.get_env(ENV_DATABASE).unwrap_or(DEFAULT_DB);
+        format!(
+            "-h {} -P {} -u root {}",
+            shell_single_quote(&params.host),
+            params.port,
+            shell_single_quote(db)
+        )
     }
 
     fn definition_impl() -> ComputeDefinition {
@@ -626,58 +660,17 @@ impl ContainerProvider for MysqlProvider {
         params: &ConnectionParams,
         format: &str,
     ) -> std::result::Result<ExportSpec, ProviderError> {
-        let password = params
-            .get_env(ENV_ROOT_PASSWORD)
-            .unwrap_or(DEFAULT_ROOT_PASSWORD);
-        let db = params.get_env(ENV_DATABASE).unwrap_or(DEFAULT_DB);
+        let target = Self::sidecar_target(params);
 
         match format {
             "sql" => Ok(ExportSpec {
-                definition: ComputeDefinition {
-                    profile: Default::default(),
-                    resources: None,
-                    labels: Default::default(),
-                    image: self.definition().image,
-                    env: vec![],
-                    ports: vec![],
-                    data_dir: PathBuf::from("/data"),
-                    host_data_dir: None, // set by orchestrator
-                    user: None,
-                    logs_dir: None,
-                    conf_dir: None,
-                    args: vec![],
-                },
-                command: format!(
-                    "mysqldump {DUMP_FITS_SERVER} -h {host} -P {port} -u root -p'{password}' {db} > /data/export.sql",
-                    host = params.host,
-                    port = params.port,
-                    password = password,
-                    db = db,
-                ),
+                definition: self.tool_sidecar(params, "/data"),
+                command: format!("mysqldump {DUMP_FITS_SERVER} {target} > /data/export.sql"),
                 output_filename: "export.sql".into(),
             }),
             "schema" => Ok(ExportSpec {
-                definition: ComputeDefinition {
-                    profile: Default::default(),
-                    resources: None,
-                    labels: Default::default(),
-                    image: self.definition().image,
-                    env: vec![],
-                    ports: vec![],
-                    data_dir: PathBuf::from("/data"),
-                    host_data_dir: None, // set by orchestrator
-                    user: None,
-                    logs_dir: None,
-                    conf_dir: None,
-                    args: vec![],
-                },
-                command: format!(
-                    "mysqldump -h {host} -P {port} -u root -p'{password}' --no-data {db} > /data/schema.sql",
-                    host = params.host,
-                    port = params.port,
-                    password = password,
-                    db = db,
-                ),
+                definition: self.tool_sidecar(params, "/data"),
+                command: format!("mysqldump --no-data {target} > /data/schema.sql"),
                 output_filename: "schema.sql".into(),
             }),
             other => Err(ProviderError::UnsupportedFormat(other.to_string())),
@@ -690,34 +683,14 @@ impl ContainerProvider for MysqlProvider {
         format: &str,
         input_filename: &str,
     ) -> std::result::Result<ImportSpec, ProviderError> {
-        let password = params
-            .get_env(ENV_ROOT_PASSWORD)
-            .unwrap_or(DEFAULT_ROOT_PASSWORD);
-        let db = params.get_env(ENV_DATABASE).unwrap_or(DEFAULT_DB);
+        let target = Self::sidecar_target(params);
 
         match format {
             "sql" => Ok(ImportSpec {
-                definition: ComputeDefinition {
-                    profile: Default::default(),
-                    resources: None,
-                    labels: Default::default(),
-                    image: self.definition().image,
-                    env: vec![],
-                    ports: vec![],
-                    data_dir: PathBuf::from("/data"),
-                    host_data_dir: None, // set by orchestrator
-                    user: None,
-                    logs_dir: None,
-                    conf_dir: None,
-                    args: vec![],
-                },
+                definition: self.tool_sidecar(params, "/data"),
                 command: format!(
-                    "mysql -h {host} -P {port} -u root -p'{password}' {db} < /data/{file}",
-                    host = params.host,
-                    port = params.port,
-                    password = password,
-                    db = db,
-                    file = input_filename,
+                    "mysql {target} < {}",
+                    shell_single_quote(&format!("/data/{input_filename}"))
                 ),
                 input_filename: input_filename.to_string(),
                 atomic: false,
@@ -776,7 +749,7 @@ impl ContainerProvider for MysqlProvider {
             return Err(ProviderError::InvalidParams("empty SQL".into()));
         }
         let db = match database.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(name) => gfs_domain::utils::shell::shell_single_quote(name),
+            Some(name) => shell_single_quote(name),
             None => r#""${MYSQL_DATABASE:-mysql}""#.to_string(),
         };
         Ok(StdinCommand {
@@ -812,10 +785,7 @@ impl ContainerProvider for MysqlProvider {
         &self,
         params: &ConnectionParams,
     ) -> std::result::Result<Option<SchemaExtractionSpec>, ProviderError> {
-        let password = params
-            .get_env(ENV_ROOT_PASSWORD)
-            .unwrap_or(DEFAULT_ROOT_PASSWORD);
-        let db = params.get_env(ENV_DATABASE).unwrap_or(DEFAULT_DB);
+        let target = Self::sidecar_target(params);
         let queries = self.schema_extraction_queries();
         let schemas_q = queries
             .get("schemas")
@@ -833,51 +803,31 @@ impl ContainerProvider for MysqlProvider {
         let command = format!(
             r#"set -e
 echo "GFS_SCHEMA_VERSION"
-MYSQL_PWD="{password}" mysql -h {host} -P {port} -u root -N -e "SELECT version();"
+mysql -N -e "SELECT version();" {target}
 echo "GFS_SCHEMA_SCHEMAS"
-MYSQL_PWD="{password}" mysql -h {host} -P {port} -u root -D {db} -N -e "$(cat <<'SCHEMAS_EOF'
+mysql {target} -N -e "$(cat <<'SCHEMAS_EOF'
 {schemas_query}
 SCHEMAS_EOF
 )"
 echo "GFS_SCHEMA_TABLES"
-MYSQL_PWD="{password}" mysql -h {host} -P {port} -u root -D {db} -N -e "$(cat <<'TABLES_EOF'
+mysql {target} -N -e "$(cat <<'TABLES_EOF'
 {tables_query}
 TABLES_EOF
 )"
 echo "GFS_SCHEMA_COLUMNS"
-MYSQL_PWD="{password}" mysql -h {host} -P {port} -u root -D {db} -N -e "$(cat <<'COLUMNS_EOF'
+mysql {target} -N -e "$(cat <<'COLUMNS_EOF'
 {columns_query}
 COLUMNS_EOF
 )"
 echo "GFS_SCHEMA_DDL"
-MYSQL_PWD="{password}" mysqldump -h {host} -P {port} -u root --no-data --skip-comments --skip-dump-date {db} || true"#,
-            password = password,
-            host = params.host,
-            port = params.port,
-            db = db,
+mysqldump --no-data --skip-comments --skip-dump-date {target} || true"#,
             schemas_query = schemas_q,
             tables_query = tables_q,
             columns_query = columns_q,
         );
 
         Ok(Some(SchemaExtractionSpec {
-            definition: ComputeDefinition {
-                profile: Default::default(),
-                resources: None,
-                labels: Default::default(),
-                image: self.definition().image,
-                env: vec![EnvVar {
-                    name: "MYSQL_PWD".into(),
-                    default: Some(password.to_string()),
-                }],
-                ports: vec![],
-                data_dir: PathBuf::from("/tmp"),
-                host_data_dir: None,
-                user: None,
-                logs_dir: None,
-                conf_dir: None,
-                args: vec![],
-            },
+            definition: self.tool_sidecar(params, "/tmp"),
             command,
         }))
     }
@@ -903,7 +853,7 @@ fn query_body_and_database(
 /// given, else the container's `MYSQL_DATABASE`.
 fn instance_database_argument(database: Option<&str>) -> String {
     match database.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(name) => gfs_domain::utils::shell::shell_single_quote(name),
+        Some(name) => shell_single_quote(name),
         None => r#""${MYSQL_DATABASE:-mysql}""#.to_string(),
     }
 }
@@ -1396,8 +1346,8 @@ mod tests {
         assert!(spec.command.contains("GFS_SCHEMA_TABLES"));
         assert!(spec.command.contains("GFS_SCHEMA_COLUMNS"));
         assert!(spec.command.contains("mysql"));
-        assert!(spec.command.contains("-h 172.17.0.3"));
-        assert!(spec.command.contains("-D mydb"));
+        assert!(spec.command.contains("-h '172.17.0.3'"));
+        assert!(spec.command.contains("-u root 'mydb' -N -e"));
     }
 
     #[test]
@@ -1419,9 +1369,9 @@ mod tests {
             spec.command
         );
         assert!(spec.command.contains("mysqldump"));
-        assert!(spec.command.contains("-h 172.17.0.3"));
+        assert!(spec.command.contains("-h '172.17.0.3'"));
         assert!(spec.command.contains("-P 3306"));
-        assert!(spec.command.contains("-p'secret'"));
+        assert!(!spec.command.contains("secret"), "{}", spec.command);
         assert!(spec.command.contains("mydb"));
         assert_eq!(spec.output_filename, "export.sql");
     }
@@ -1440,8 +1390,42 @@ mod tests {
         let spec = provider.import_spec(&params, "sql", "import.sql").unwrap();
         assert!(spec.command.contains("mysql"));
         assert!(!spec.command.contains("mysqldump"));
-        assert!(spec.command.contains("< /data/import.sql"));
+        assert!(spec.command.contains("< '/data/import.sql'"));
         assert_eq!(spec.input_filename, "import.sql");
+    }
+
+    #[test]
+    fn sidecars_quote_the_file_name_and_keep_the_password_off_the_command_line() {
+        let provider = MysqlProvider::new();
+        let password = "p'w; touch PWNED; '";
+        let params = ConnectionParams {
+            host: "172.17.0.3".into(),
+            port: 3306,
+            env: vec![("MYSQL_ROOT_PASSWORD".into(), password.into())],
+        };
+        let import = provider
+            .import_spec(&params, "sql", "a b; touch PWNED; 'c'.sql")
+            .unwrap();
+        assert!(
+            import
+                .command
+                .ends_with(r"< '/data/a b; touch PWNED; '\''c'\''.sql'"),
+            "{}",
+            import.command
+        );
+        let sql = provider.export_spec(&params, "sql").unwrap();
+        let ddl = provider.export_spec(&params, "schema").unwrap();
+        let schema = provider.schema_extraction_spec(&params).unwrap().unwrap();
+        for (command, definition) in [
+            (import.command, import.definition),
+            (sql.command, sql.definition),
+            (ddl.command, ddl.definition),
+            (schema.command, schema.definition),
+        ] {
+            assert!(!command.contains("p'w"), "{command}");
+            assert_eq!(definition.env[0].name, "MYSQL_PWD");
+            assert_eq!(definition.env[0].default.as_deref(), Some(password));
+        }
     }
 
     #[test]
