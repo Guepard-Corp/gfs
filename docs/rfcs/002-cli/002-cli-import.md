@@ -106,6 +106,10 @@ error: import failed: unsupported import format: 'unknown'
 error: import failed: import task failed (exit 1): <stderr>
 ```
 
+A failed import says what it left in the database. PostgreSQL loads a file as one transaction, so a failure applies nothing, unless an SQL file has a `COMMIT` of its own. MySQL, ClickHouse and MongoDB keep what was loaded before the failure. Elasticsearch deletes the indices the import created.
+
+A PostgreSQL dump names the owners and grantees of its objects but does not create them. Importing it into a database without those roles fails, names the role, and applies nothing: create the role first (`gfs user create <role>`), or make the dump with `pg_dump --no-owner --no-privileges` to load the data without them. `gfs import` never drops owners or grants on its own.
+
 ---
 
 ## Data sources

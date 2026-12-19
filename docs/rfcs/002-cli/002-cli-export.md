@@ -18,7 +18,7 @@ gfs export --output-dir <dir> --format <fmt> [--path <dir>] [--id <name-or-id>]
 
 | Flag | Required | Description |
 |------|----------|-------------|
-| `--output-dir` | **yes** | Directory where the export file will be written. Created if absent. |
+| `--output-dir` | **yes** | Directory where the export file will be written. Created if absent. Must be inside the repository; a path with `..` after a directory that does not exist is refused. |
 | `--format` | **yes** | Export format identifier. For PostgreSQL: `sql` (plain-text SQL dump) or `custom` (binary dump). |
 | `--path` | no | Path to the GFS repository root (directory that contains `.gfs/`). Defaults to the current working directory. |
 | `--id` | no | Container name or id override. Defaults to `runtime.container_name` from the repo config. Reserved for future use. |

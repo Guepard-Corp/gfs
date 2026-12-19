@@ -359,8 +359,28 @@ fn task_failed(
     };
     ImportRepoError::TaskFailed {
         exit_code,
-        stderr: format!("{}\n{}", said.trim_end(), on_failure.describe()),
+        stderr: format!(
+            "{}\n{}{}",
+            said.trim_end(),
+            on_failure.describe(),
+            missing_role_advice(said).unwrap_or_default()
+        ),
     }
+}
+
+fn missing_role_advice(said: &str) -> Option<String> {
+    let role = said.lines().find_map(|line| {
+        let (_, rest) = line.split_once("role \"")?;
+        let (role, _) = rest.split_once("\" does not exist")?;
+        Some(role)
+    })?;
+    Some(format!(
+        "\nThe file gives ownership or privileges to the role \"{role}\", which this database \
+         does not have. Create it first (gfs user create \"{role}\") and import again. To load \
+         the data without its owners and grants instead, make the dump with pg_dump --no-owner \
+         --no-privileges, or convert a custom dump with pg_restore --no-owner --no-privileges \
+         -f plain.sql."
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -991,6 +1011,22 @@ mod tests {
             assert!(message.contains(says), "{message}");
             assert!(!message.contains("remains: this database"), "{message}");
         }
+    }
+
+    #[test]
+    fn a_dump_naming_a_missing_role_says_how_to_load_it() {
+        let failed =
+            |said: &str| task_failed(3, "", said, FailedImport::AppliesNothing).to_string();
+        let message = failed("psql:/data/a.sql:8: ERROR:  role \"app_owner\" does not exist");
+        for part in [
+            "none of the file was applied",
+            "gfs user create \"app_owner\"",
+            "--no-owner --no-privileges",
+        ] {
+            assert!(message.contains(part), "{part}: {message}");
+        }
+        let other = failed("ERROR:  relation \"x\" does not exist");
+        assert!(!other.contains("gfs user create"), "{other}");
     }
 
     #[tokio::test]
