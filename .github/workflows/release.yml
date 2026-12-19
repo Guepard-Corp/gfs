@@ -173,6 +173,7 @@ jobs:
           body_path: changelog.md
           draft: false
           prerelease: false
+          make_latest: false
 
   build-binaries:
     needs: create-release
@@ -248,6 +249,7 @@ jobs:
         with:
           tag_name: v${{ needs.create-release.outputs.version }}
           files: ./${{ matrix.artifact_name }}.tar.gz
+          make_latest: false
 
   build-binaries-hosted:
     needs: create-release
@@ -296,6 +298,19 @@ jobs:
         with:
           tag_name: v${{ needs.create-release.outputs.version }}
           files: ./gfs-ai-tools-${{ needs.create-release.outputs.version }}.tar.gz
+          make_latest: false
+
+  mark-latest:
+    needs: [create-release, build-binaries, build-binaries-hosted, build-ai-tools]
+    if: ${{ !cancelled() && needs.build-binaries.result == 'success' && needs.build-binaries-hosted.result != 'failure' && needs.build-ai-tools.result == 'success' }}
+    runs-on: ${{ fromJSON(vars.RUNNER_AMD64 || '"ubuntu-24.04"') }}
+    permissions:
+      contents: write
+    steps:
+      - name: Point releases/latest, which the installer downloads from, at this release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release edit "v${{ needs.create-release.outputs.version }}" --repo "$GITHUB_REPOSITORY" --latest
 
   release-images:
     needs: create-release
