@@ -307,3 +307,35 @@ impl FileLayout {
         false
     }
 }
+
+const CONFINED_DOT_COMMANDS: &[&str] = &[
+    ".databases",
+    ".dump",
+    ".headers",
+    ".indexes",
+    ".mode",
+    ".nullvalue",
+    ".schema",
+    ".separator",
+    ".tables",
+    ".width",
+];
+
+pub(crate) fn refuse_unlisted_dot_command(
+    client: &str,
+    query: &str,
+) -> std::result::Result<(), ProviderError> {
+    let unlisted = query
+        .lines()
+        .filter(|line| line.starts_with('.'))
+        .filter_map(|line| line.split_whitespace().next())
+        .find(|command| !CONFINED_DOT_COMMANDS.contains(command));
+    match unlisted {
+        Some(command) => Err(ProviderError::InvalidParams(format!(
+            "the {client} command '{command}' is not available here; a line may start with \
+             SQL or one of {}",
+            CONFINED_DOT_COMMANDS.join(", ")
+        ))),
+        None => Ok(()),
+    }
+}

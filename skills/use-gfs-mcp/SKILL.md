@@ -233,10 +233,11 @@ workspace, with no host or port.
 
 The query runs inside the database's own container or pod, with the client its
 image ships: nothing has to be installed on the host, and client commands in the
-query (`\!`, `system`, mongosh JavaScript) cannot reach it. SQLite has no
-container: its query runs through the host's `sqlite3` (3.37 or later) in safe
-mode, which refuses `ATTACH`, `VACUUM`, `readfile` and every dot-command except
-`.databases`, `.dump`, `.headers`, `.indexes`, `.mode`, `.nullvalue`,
+query (`\!`, `system`, mongosh JavaScript) cannot reach it. SQLite and
+the `duckdb` provider have no container: their queries run through the host's
+`sqlite3` (3.37 or later) or `duckdb` (1.5 or later) in safe mode, which refuses `ATTACH`,
+functions that read or write files, `VACUUM` on SQLite and every dot-command
+except `.databases`, `.dump`, `.headers`, `.indexes`, `.mode`, `.nullvalue`,
 `.schema`, `.separator`, `.tables` and `.width`.
 
 ### 9. Schema Operations

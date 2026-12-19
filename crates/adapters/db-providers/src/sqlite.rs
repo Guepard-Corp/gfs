@@ -33,7 +33,12 @@ use gfs_domain::ports::database_provider::{
     ProviderError, Result, SnapshotGuard, SupportedFeature,
 };
 
-use crate::embedded_file::{FileLayout, Located, locked_databases, resolved};
+use rusqlite::OptionalExtension as _;
+use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+
+use crate::embedded_file::{
+    FileLayout, Located, locked_databases, refuse_unlisted_dot_command, resolved,
+};
 
 const NAME: &str = "sqlite";
 
@@ -495,19 +500,6 @@ fn is_sqlite_database(path: &Path) -> bool {
     f.read_exact(&mut header).is_ok() && &header == b"SQLite format 3\0"
 }
 
-const CONFINED_DOT_COMMANDS: &[&str] = &[
-    ".databases",
-    ".dump",
-    ".headers",
-    ".indexes",
-    ".mode",
-    ".nullvalue",
-    ".schema",
-    ".separator",
-    ".tables",
-    ".width",
-];
-
 /// SQLite database provider. Implements [`DatabaseProvider`] without requiring
 /// a compute instance.
 #[derive(Debug, Clone)]
@@ -699,18 +691,17 @@ impl DatabaseProvider for SqliteProvider {
         query: &str,
     ) -> std::result::Result<std::process::Command, ProviderError> {
         // `-safe` alone is not enough: `.trace FILE` still writes the file.
-        if let Some(command) = query
-            .lines()
-            .filter(|line| line.starts_with('.'))
-            .filter_map(|line| line.split_whitespace().next())
-            .find(|command| !CONFINED_DOT_COMMANDS.contains(command))
+        refuse_unlisted_dot_command("sqlite3", query)?;
+        let lowercase = query.to_ascii_lowercase();
+        if let Some(reader) = ["fsdir", "zipfile"]
+            .iter()
+            .find(|reader| lowercase.contains(*reader))
         {
             return Err(ProviderError::InvalidParams(format!(
-                "the sqlite3 command '{command}' is not available here; a line may start with \
-                 SQL or one of {}",
-                CONFINED_DOT_COMMANDS.join(", ")
+                "'{reader}' reads files of this host and is not available here"
             )));
         }
+        refuse_tables_backed_by_host_files(params)?;
         let mut cmd = std::process::Command::new("sqlite3");
         cmd.args(["-safe", "-bail"]).arg(Self::db_path(params)?);
         Ok(cmd)
@@ -1121,7 +1112,9 @@ impl LocalEngine for SqliteProvider {
         // Absent is fine: replaying a dump into a workspace with no database
         // yet is exactly how a restore starts.
         let path = Self::resolve(params)?.into_path();
-        let conn = Self::open(&path)?;
+        let mut conn = Self::open(&path)?;
+        conn.authorizer(Some(refuse_other_database_files))
+            .map_err(|e| ProviderError::InvalidParams(format!("cannot guard the import: {e}")))?;
         if let Err(e) = conn.execute_batch(&script) {
             // A script that opened its own transaction (gfs's own dumps do) is
             // still inside it, and closing the connection rolls it back.
@@ -1137,6 +1130,45 @@ impl LocalEngine for SqliteProvider {
             )));
         }
         Ok(())
+    }
+}
+
+fn refuse_tables_backed_by_host_files(
+    params: &ConnectionParams,
+) -> std::result::Result<(), ProviderError> {
+    let path = SqliteProvider::resolve(params)?.into_path();
+    if !path.exists() {
+        return Ok(());
+    }
+    let unreadable =
+        |e: rusqlite::Error| ProviderError::InvalidParams(format!("cannot read the schema: {e}"));
+    let found: Option<String> = SqliteProvider::open(&path)?
+        .query_row(
+            "SELECT name FROM sqlite_schema WHERE sql LIKE 'CREATE%VIRTUAL%' \
+             AND (sql LIKE '%zipfile%' OR sql LIKE '%fsdir%') LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(unreadable)?;
+    match found {
+        Some(table) => Err(ProviderError::InvalidParams(format!(
+            "the table '{table}' reads files of this host, so this database cannot be queried here"
+        ))),
+        None => Ok(()),
+    }
+}
+
+fn refuse_other_database_files(context: AuthContext<'_>) -> Authorization {
+    match context.action {
+        // VACUUM attaches a temporary database that has no name.
+        AuthAction::Attach { filename: "" } => Authorization::Allow,
+        AuthAction::Attach { .. } => Authorization::Deny,
+        // An ATTACH whose name is an expression arrives without one.
+        AuthAction::Unknown { code, .. } if code == rusqlite::ffi::SQLITE_ATTACH => {
+            Authorization::Deny
+        }
+        _ => Authorization::Allow,
     }
 }
 
@@ -1440,6 +1472,8 @@ mod tests {
             ".trace /tmp/x",
             ".tr /tmp/x",
             "SELECT 1;\n.output /tmp/x\nSELECT 2;",
+            "SELECT data FROM FsDir('/etc')",
+            "SELECT * FROM \"zipfile\"('/tmp/x.zip')",
         ] {
             let refused = p.confined_query_client_command(&params, escape);
             assert!(
@@ -3066,6 +3100,73 @@ mod tests {
             .to_string();
         assert!(err.contains("no such table: no_such_table"), "{err}");
         (dir, err)
+    }
+
+    #[test]
+    fn a_database_whose_table_reads_a_host_file_refuses_confined_queries() {
+        let dir = tempfile::tempdir().unwrap();
+        let params = params_for_dir(dir.path());
+        let db = dir.path().join(DB_FILENAME);
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch("CREATE TABLE uploads(zipfile_name TEXT)")
+            .unwrap();
+        let provider = SqliteProvider::new();
+        provider
+            .confined_query_client_command(&params, "SELECT * FROM uploads")
+            .unwrap();
+
+        conn.execute_batch("PRAGMA writable_schema=ON").unwrap();
+        for (kind, root_page) in [("table", 0), ("table", 2), ("TABLE", 0), ("view", 0)] {
+            conn.execute(
+                "INSERT INTO sqlite_schema VALUES(?1,'docs','docs',?2,\
+                 'create virtual table docs using zipfile(''/srv/private.zip'')')",
+                (kind, root_page),
+            )
+            .unwrap();
+            assert!(
+                matches!(
+                    provider.confined_query_client_command(&params, "SELECT * FROM docs"),
+                    Err(ProviderError::InvalidParams(_))
+                ),
+                "{kind} {root_page}"
+            );
+            conn.execute("DELETE FROM sqlite_schema WHERE name='docs'", [])
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn an_imported_script_cannot_open_another_database_file() {
+        let outside = tempfile::tempdir().unwrap();
+        let target = outside.path().join("other.db");
+        for script in [
+            format!("ATTACH '{}' AS o; CREATE TABLE o.t(a);", target.display()),
+            format!(
+                "ATTACH '{}' || '' AS o; CREATE TABLE o.t(a);",
+                target.display()
+            ),
+            format!("VACUUM INTO '{}';", target.display()),
+            format!("VACUUM INTO '{}' || '';", target.display()),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let file = dir.path().join("crafted.sql");
+            std::fs::write(&file, &script).unwrap();
+            SqliteProvider::new()
+                .import(&params_for_dir(dir.path()), "sql", &file)
+                .expect_err(&script);
+            assert!(!target.exists(), "{script}");
+        }
+    }
+
+    #[test]
+    fn an_imported_script_may_compact_its_own_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let params = seeded_db(dir.path());
+        let script = dir.path().join("compact.sql");
+        std::fs::write(&script, "VACUUM;").unwrap();
+        SqliteProvider::new()
+            .import(&params, "sql", &script)
+            .unwrap();
     }
 
     /// Without a transaction of its own, a script's statements before the

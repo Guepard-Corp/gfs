@@ -37,7 +37,7 @@ use gfs_domain::ports::database_provider::{
 use crate::duckdb_schema::{
     COLUMNS_QUERY, DDL_QUERY, SCHEMAS_QUERY, TABLES_QUERY, VERSION_QUERY, schema_queries,
 };
-use crate::embedded_file::{FileLayout, Located, resolved};
+use crate::embedded_file::{FileLayout, Located, refuse_unlisted_dot_command, resolved};
 
 const NAME: &str = "duckdb";
 
@@ -192,6 +192,40 @@ impl DatabaseProvider for DuckdbProvider {
         cmd.arg(Self::db_path(params)?);
         Ok(cmd)
     }
+
+    fn confined_query_client_command(
+        &self,
+        params: &ConnectionParams,
+        query: &str,
+    ) -> std::result::Result<std::process::Command, ProviderError> {
+        refuse_unlisted_dot_command("duckdb", query)?;
+        if let Ok(version) = std::process::Command::new("duckdb")
+            .arg("--version")
+            .output()
+        {
+            let version = String::from_utf8_lossy(&version.stdout);
+            if !safe_mode_locks_the_configuration(&version) {
+                return Err(ProviderError::InvalidParams(format!(
+                    "queries here need the duckdb client 1.5 or later, whose safe mode cannot \
+                     write files; this host has {}",
+                    version.trim()
+                )));
+            }
+        }
+        let mut cmd = std::process::Command::new("duckdb");
+        cmd.args(["-safe", "-bail"]).arg(Self::db_path(params)?);
+        Ok(cmd)
+    }
+}
+
+fn safe_mode_locks_the_configuration(version: &str) -> bool {
+    let mut parts = version
+        .trim()
+        .trim_start_matches('v')
+        .split(|c: char| !c.is_ascii_digit())
+        .map(|part| part.parse::<u32>().unwrap_or(0));
+    let version = (parts.next().unwrap_or(0), parts.next().unwrap_or(0));
+    version >= (1, 5)
 }
 
 /// In-process execution against the linked DuckDB engine.
@@ -473,6 +507,38 @@ mod tests {
         .env(CHILD_DB, db)
         .env(CHILD_MODE, mode);
         cmd
+    }
+
+    #[test]
+    fn a_confined_query_is_refused_dot_commands_that_reach_the_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let params = params_for_dir(dir.path());
+        for escape in [".shell id", "SELECT 1;\n.output /tmp/x"] {
+            let refused = DuckdbProvider::new().confined_query_client_command(&params, escape);
+            assert!(
+                matches!(refused, Err(ProviderError::InvalidParams(_))),
+                "{escape}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_clients_whose_safe_mode_cannot_write_files_are_accepted() {
+        for (version, accepted) in [
+            ("v1.2.2 7c039464e4", false),
+            ("v1.4.4 (Andium) 6ddac802ff", false),
+            ("v1.5.0 (Variegata) 3a3967aa81", true),
+            ("v1.5.6 (Variegata) 069cc9f9b5\n", true),
+            ("v1.10.0", true),
+            ("v2.0.0 (Name) 0123456789", true),
+            ("", false),
+        ] {
+            assert_eq!(
+                safe_mode_locks_the_configuration(version),
+                accepted,
+                "{version}"
+            );
+        }
     }
 
     /// Not a test: the other process for the lock tests. `try` exits 0 if it
