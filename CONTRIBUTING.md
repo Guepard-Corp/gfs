@@ -45,5 +45,23 @@ cargo clippy --locked -p gfs-domain --all-targets --target x86_64-pc-windows-msv
 
 **Line endings.** `.gitattributes` checks text files out with LF on every platform, because SQL files are compiled into the binary with `include_str!`. A checkout made before it with `core.autocrlf=true` keeps its CRLF files until they are written again: `git read-tree --empty && git reset --hard HEAD` does that, and discards uncommitted changes.
 
+## Releases
+
+Merged changes accumulate on `main` and ship together, about every four weeks. A merged pull request does not get a release of its own.
+
+**Grouped release.** Run the `Release` workflow on `main`:
+
+1. With `candidate` ticked. It publishes `X.Y.0-rc.1`: binaries, images and a GitHub pre-release. The installer keeps serving the current release, and the version on `main` does not change.
+2. Download the candidate from its release page and test it. Merge only fixes until the release; after a fix, publish the next candidate.
+3. With `candidate` unticked. It publishes `X.Y.0` from `main`, and the installer serves it once its binaries are uploaded. The run summary lists what changed since the last candidate. The workflow refuses a major or minor release that had no candidate.
+
+**Urgent fix.** Only a security flaw, data loss or a broken installation ships outside this rhythm, as a patch release that contains nothing but the fix:
+
+1. Create `release/X.Y` from the last tag, `vX.Y.Z`.
+2. Open a pull request with the fix against `release/X.Y`, and another against `main`.
+3. Run the `Release` workflow on `release/X.Y` with `patch`.
+
+A workflow run uses the files of its branch. A branch made from `v0.8.1` or earlier first needs the current ones: `git checkout origin/main -- .github`.
+
 ## A good starting point for contributing to open source projects
 - [first-contributions](https://github.com/firstcontributions/first-contributions): is a hands-on tutorial that walks you through contributions workflow on GitHub.
