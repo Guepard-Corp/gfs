@@ -12,7 +12,7 @@ use super::startup_probes::wait_until_healthy;
 use crate::model::config::{EnvironmentConfig, GfsConfig, RuntimeConfig};
 use crate::ports::compute::{
     Compute, ComputeDefinition, ComputeError, ComputeResources, InstanceId, RuntimeDescriptor,
-    StartOptions,
+    StartOptions, VolumeSeed,
 };
 use crate::ports::database_provider::DatabaseProviderRegistry;
 use crate::ports::repository::{Repository, RepositoryError};
@@ -143,6 +143,15 @@ pub struct ProvisionSpec {
     pub params: std::collections::BTreeMap<String, String>,
     pub instance_name: Option<String>,
     pub extension: Option<crate::ports::instance_extension::InstanceExtension>,
+    /// Data the database starts with; `None` starts it empty.
+    pub seed: Option<DataSeed>,
+}
+
+/// A snapshot taken in another repository, in place before the first start.
+#[derive(Debug, Clone)]
+pub enum DataSeed {
+    Workspace(std::path::PathBuf),
+    Volume(VolumeSeed),
 }
 
 impl<R: DatabaseProviderRegistry> InitRepositoryUseCase<R> {
@@ -333,6 +342,15 @@ impl<R: DatabaseProviderRegistry> InitRepositoryUseCase<R> {
         }
 
         self.repository.init(&path, mount_point).await?;
+
+        if let Some(DataSeed::Workspace(snapshot_dir)) = &provision.seed
+            && let Err(e) = self
+                .repository
+                .seed_head_workspace(&path, snapshot_dir)
+                .await
+        {
+            return Err(self.roll_back(&path, None, e.into()).await);
+        }
 
         let Some(provider) = database_provider else {
             return Ok(());
@@ -631,7 +649,10 @@ impl<R: DatabaseProviderRegistry> InitRepositoryUseCase<R> {
             }
         }
 
-        let id = compute.provision(&definition).await?;
+        let id = match &provision.seed {
+            Some(DataSeed::Volume(volume)) => compute.provision_seeded(&definition, volume).await?,
+            Some(DataSeed::Workspace(_)) | None => compute.provision(&definition).await?,
+        };
         *provisioned = Some(id.clone());
         let runtime = compute
             .describe_runtime()
@@ -927,6 +948,13 @@ mod tests {
             *self.provisioned_args.lock().unwrap() = definition.args.clone();
             *self.provisioned_profile.lock().unwrap() = Some(definition.profile.clone());
             Ok(InstanceId("mock".into()))
+        }
+        async fn provision_seeded(
+            &self,
+            _: &ComputeDefinition,
+            _: &VolumeSeed,
+        ) -> crate::ports::compute::Result<InstanceId> {
+            Ok(InstanceId("mock-seeded".into()))
         }
         async fn start(
             &self,
@@ -1630,6 +1658,84 @@ mod tests {
             Some("mock".to_string()),
             "the provisioned instance is not recorded"
         );
+    }
+
+    #[tokio::test]
+    async fn a_volume_seed_is_provisioned_from_the_snapshot_and_rolled_back_when_the_start_fails() {
+        for start_fails in [false, true] {
+            let repository = Arc::new(MockRepository::default());
+            let compute = Arc::new(MockCompute {
+                start_fails,
+                ..Default::default()
+            });
+            let usecase = InitRepositoryUseCase::new(
+                repository.clone(),
+                Some(compute.clone()),
+                Arc::new(MockRegistry { probes: &[] }),
+            );
+            let dir = tempfile::tempdir().unwrap();
+
+            let result = usecase
+                .run(
+                    dir.path().to_path_buf(),
+                    None,
+                    Some("postgres".into()),
+                    Some("17".into()),
+                    None,
+                    DatabaseCredentials::default(),
+                    None,
+                    None,
+                    ProvisionSpec {
+                        seed: Some(DataSeed::Volume(VolumeSeed {
+                            source_instance: "source".into(),
+                            snapshot_hash: "abc".into(),
+                        })),
+                        ..Default::default()
+                    },
+                )
+                .await;
+
+            assert_eq!(result.is_err(), start_fails);
+            let recorded = repository.runtime.lock().unwrap().clone();
+            assert_eq!(
+                recorded.map(|runtime| runtime.container_name),
+                Some("mock-seeded".to_string())
+            );
+            let removed = compute.removed.lock().unwrap().clone();
+            assert_eq!(removed.is_empty(), !start_fails, "removed: {removed:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_workspace_that_cannot_be_seeded_leaves_no_repository() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("copy");
+        std::fs::create_dir(&target).unwrap();
+        let usecase = InitRepositoryUseCase::new(
+            Arc::new(GfsRepository::new()),
+            Some(Arc::new(MockCompute::default())),
+            Arc::new(MockRegistry { probes: &[] }),
+        );
+
+        let result = usecase
+            .run(
+                target.clone(),
+                None,
+                Some("postgres".into()),
+                Some("17".into()),
+                None,
+                DatabaseCredentials::default(),
+                None,
+                None,
+                ProvisionSpec {
+                    seed: Some(DataSeed::Workspace(dir.path().join("missing-snapshot"))),
+                    ..Default::default()
+                },
+            )
+            .await;
+
+        assert!(result.is_err());
+        assert!(!target.join(".gfs").exists());
     }
 
     #[tokio::test]
