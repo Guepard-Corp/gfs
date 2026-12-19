@@ -131,6 +131,17 @@ SQLite starts nothing — it is a file this process opens:
 gfs init --database-provider sqlite --database-version 3
 ```
 
+`duckdb-server` can start from a copy of an existing DuckDB file, 1.x or 2.0:
+
+```shell
+gfs init --database-provider duckdb-server --database-version 2.0 --from mydb.duckdb
+```
+
+Close the file in every other program first. On Linux and macOS gfs refuses a file
+that another program is writing to, but it cannot see a program inside a virtual
+machine, such as a Docker Desktop container. The original is left unchanged: from
+then on, applications connect to the server instead of opening the file.
+
 ### 3. Check status
 
 ```shell

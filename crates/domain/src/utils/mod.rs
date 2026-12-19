@@ -1,6 +1,7 @@
 pub mod credential_env;
 pub mod current_user;
 pub mod data_dir;
+pub mod database_file;
 pub mod hash;
 pub mod mounts;
 pub mod pg_hba;

@@ -372,6 +372,11 @@ enum TopLevel {
         #[arg(long)]
         database_name: Option<String>,
 
+        /// Start from a copy of this database file, left unchanged (duckdb-server).
+        /// Close it in every other program first.
+        #[arg(long, value_name = "FILE", requires = "database_provider")]
+        from: Option<PathBuf>,
+
         /// Size of the database's data volume on the Kubernetes runtime (e.g.
         /// 20Gi). Default: GFS_K8S_PVC_SIZE_GI. It can be raised later with
         /// `gfs storage set-quota`.
@@ -1034,6 +1039,7 @@ where
                 database_user,
                 database_password,
                 database_name,
+                from,
                 size,
                 params,
             } => {
@@ -1055,6 +1061,7 @@ where
                     Default::default(),
                     size,
                     params.into_iter().collect(),
+                    from,
                 )
                 .await
                 .map_err(|e| anyhow::anyhow!("{}", e))?;
