@@ -52,6 +52,12 @@ pub enum CheckoutRepoError {
 
     #[error("{0}")]
     Busy(String),
+
+    #[error(
+        "the workspace '{0}' holds no data, so a rebuilt instance would start as a new, \
+         empty database. Restore a commit into it with `gfs checkout --force <branch>`"
+    )]
+    WorkspaceEmpty(String),
 }
 
 /// How long a checkout waits for a running commit before giving up.
@@ -415,6 +421,54 @@ impl<R: DatabaseProviderRegistry> CheckoutRepoUseCase<R> {
         Ok(commit_hash)
     }
 
+    /// Put the repository's database instance back on its current workspace:
+    /// started if it still exists, rebuilt from the recorded configuration if it
+    /// was lost. The data is used as it stands; nothing is restored.
+    pub async fn reprovision(
+        &self,
+        path: &Path,
+    ) -> std::result::Result<InstanceId, CheckoutRepoError> {
+        let _repo_lock = RepoLock::acquire_waiting(path, LOCK_WAIT).map_err(|e| match e {
+            LockError::Busy(_) => CheckoutRepoError::Busy(format!(
+                "another operation has held this repository's lock for over {} seconds; \
+                 retry once it finishes",
+                LOCK_WAIT.as_secs()
+            )),
+            LockError::Io(e) => CheckoutRepoError::Repository(RepositoryError::Io(e)),
+        })?;
+        let lost = self.recorded_instance(path).await?;
+
+        // The engine would initialise an empty directory as a new, blank database.
+        let workspace = self.repository.get_active_workspace_data_dir(path).await?;
+        let has_data = std::fs::read_dir(&workspace).is_ok_and(|mut dir| dir.next().is_some());
+        if !has_data {
+            return Err(CheckoutRepoError::WorkspaceEmpty(
+                workspace.display().to_string(),
+            ));
+        }
+
+        self.ensure_compute_started_after_checkout(path, &lost)
+            .await?;
+        self.recorded_instance(path).await
+    }
+
+    async fn recorded_instance(
+        &self,
+        path: &Path,
+    ) -> std::result::Result<InstanceId, CheckoutRepoError> {
+        self.repository
+            .get_runtime_config(path)
+            .await?
+            .map(|runtime| runtime.container_name.trim().to_string())
+            .filter(|name| !name.is_empty())
+            .map(InstanceId)
+            .ok_or_else(|| {
+                CheckoutRepoError::Compute(ComputeError::NotAvailable(
+                    "this repository records no database instance".into(),
+                ))
+            })
+    }
+
     /// Hold an embedded database still across a checkout, or refuse.
     ///
     /// Only genuine contention is refused. A database that cannot be opened at
@@ -534,6 +588,17 @@ impl<R: DatabaseProviderRegistry> CheckoutRepoUseCase<R> {
         definition.profile.extension = recorded
             .as_ref()
             .and_then(|config| config.compute_extension());
+        definition.labels = recorded
+            .as_ref()
+            .map(|config| config.compute_labels())
+            .unwrap_or_default();
+        if environment.database_port.is_some() {
+            for mapping in &mut definition.ports {
+                if mapping.compute_port == container.default_port() {
+                    mapping.host_port = environment.database_port;
+                }
+            }
+        }
         if let Some(image) = recorded.and_then(|config| config.compute_image()) {
             definition.image = image;
         } else if !environment.database_version.is_empty() {
@@ -629,6 +694,25 @@ impl<R: DatabaseProviderRegistry> CheckoutRepoUseCase<R> {
             Err(e) => return Err(CheckoutRepoError::Compute(e)),
         }
         let new_id = self.compute.provision(&definition).await?;
+        // Recorded before the start, so a start that fails leaves no unnamed instance.
+        let runtime = self
+            .compute
+            .describe_runtime()
+            .await
+            .unwrap_or_else(|_| RuntimeDescriptor {
+                provider: "docker".to_string(),
+                version: "24".to_string(),
+            });
+        self.repository
+            .update_runtime_config(
+                path,
+                RuntimeConfig {
+                    runtime_provider: runtime.provider,
+                    runtime_version: runtime.version,
+                    container_name: new_id.0.clone(),
+                },
+            )
+            .await?;
         // Repair ownership/mode only when a filesystem snapshot was just copied
         // into this workspace (the `.needs-repair` marker). A read-only snapshot
         // restore leaves the tree 0400/0500, which the DB process can't write, so
@@ -651,24 +735,6 @@ impl<R: DatabaseProviderRegistry> CheckoutRepoUseCase<R> {
         wait_until_healthy(&*self.compute, &new_id, startup_probes, probe_attempts)
             .await
             .map_err(CheckoutRepoError::Compute)?;
-        let runtime = self
-            .compute
-            .describe_runtime()
-            .await
-            .unwrap_or_else(|_| RuntimeDescriptor {
-                provider: "docker".to_string(),
-                version: "24".to_string(),
-            });
-        self.repository
-            .update_runtime_config(
-                path,
-                RuntimeConfig {
-                    runtime_provider: runtime.provider,
-                    runtime_version: runtime.version,
-                    container_name: new_id.0.clone(),
-                },
-            )
-            .await?;
         Ok(())
     }
 
@@ -1154,7 +1220,10 @@ mod tests {
                 labels: Default::default(),
                 image: "postgres:17".into(),
                 env: vec![],
-                ports: vec![],
+                ports: vec![crate::ports::compute::PortMapping {
+                    compute_port: 5432,
+                    host_port: None,
+                }],
                 data_dir: PathBuf::from("/data"),
                 host_data_dir: None,
                 user: None,
@@ -1493,6 +1562,8 @@ mod tests {
     #[derive(Default)]
     struct MockComputeRemoved {
         provisioned_image: std::sync::Mutex<Option<String>>,
+        provisioned: std::sync::Mutex<Option<ComputeDefinition>>,
+        refuses_to_start: bool,
     }
 
     #[async_trait]
@@ -1502,6 +1573,7 @@ mod tests {
             definition: &ComputeDefinition,
         ) -> crate::ports::compute::Result<InstanceId> {
             *self.provisioned_image.lock().unwrap() = Some(definition.image.clone());
+            *self.provisioned.lock().unwrap() = Some(definition.clone());
             Ok(InstanceId("new-container".into()))
         }
         async fn start(
@@ -1509,6 +1581,9 @@ mod tests {
             id: &InstanceId,
             _: StartOptions,
         ) -> crate::ports::compute::Result<InstanceStatus> {
+            if self.refuses_to_start {
+                return Err(ComputeError::Internal("port already in use".into()));
+            }
             Ok(InstanceStatus {
                 id: id.clone(),
                 state: InstanceState::Running,
@@ -1864,6 +1939,119 @@ mod tests {
             compute.provisioned_image.lock().unwrap().as_deref(),
             Some(mirrored)
         );
+    }
+
+    fn repository_whose_instance_is_lost(workspace_file: Option<&str>) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join(".gfs/workspaces/main/0/data");
+        std::fs::create_dir_all(&workspace).unwrap();
+        if let Some(name) = workspace_file {
+            std::fs::write(workspace.join(name), "kept").unwrap();
+        }
+        repo_layout::set_active_workspace_data_dir(dir.path(), &workspace).unwrap();
+        crate::model::config::GfsConfig {
+            mount_point: None,
+            version: "1".into(),
+            description: String::new(),
+            user: None,
+            environment: Some(EnvironmentConfig {
+                database_provider: "postgres".into(),
+                database_version: "16".into(),
+                database_port: Some(55432),
+                display_name: None,
+            }),
+            runtime: Some(RuntimeConfig {
+                runtime_provider: "docker".into(),
+                runtime_version: "24".into(),
+                container_name: "lost".into(),
+            }),
+            storage: None,
+            compute: Some(crate::model::config::ComputeConfig {
+                labels: [("team".to_string(), "data".to_string())].into(),
+                ..Default::default()
+            }),
+            deleted_branch_retention_days: None,
+        }
+        .save(dir.path())
+        .unwrap();
+        dir
+    }
+
+    fn reprovisioning(compute: Arc<MockComputeRemoved>) -> CheckoutRepoUseCase<MockRegistry> {
+        CheckoutRepoUseCase::new(
+            Arc::new(crate::adapters::gfs_repository::GfsRepository::new()),
+            compute,
+            Arc::new(MockRegistry),
+        )
+    }
+
+    fn recorded_container(repo: &Path) -> String {
+        crate::model::config::GfsConfig::load(repo)
+            .unwrap()
+            .runtime
+            .unwrap()
+            .container_name
+    }
+
+    #[tokio::test]
+    async fn a_lost_instance_is_rebuilt_on_the_current_workspace_with_its_recorded_settings() {
+        let repo = repository_whose_instance_is_lost(Some("rows"));
+        let compute = Arc::new(MockComputeRemoved::default());
+
+        let id = reprovisioning(compute.clone())
+            .reprovision(repo.path())
+            .await
+            .expect("the instance is rebuilt");
+
+        assert_eq!(id.0, "new-container");
+        assert_eq!(recorded_container(repo.path()), "new-container");
+        let definition = compute.provisioned.lock().unwrap().clone().unwrap();
+        let workspace = repo.path().join(".gfs/workspaces/main/0/data");
+        assert_eq!(definition.host_data_dir.as_deref(), Some(&*workspace));
+        assert_eq!(definition.image, "postgres:16");
+        assert_eq!(definition.ports[0].host_port, Some(55432));
+        assert_eq!(
+            definition.labels.get("team").map(String::as_str),
+            Some("data")
+        );
+        assert_eq!(
+            std::fs::read_to_string(workspace.join("rows")).unwrap(),
+            "kept"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_empty_workspace_is_refused_rather_than_started_as_a_blank_database() {
+        let repo = repository_whose_instance_is_lost(None);
+        let compute = Arc::new(MockComputeRemoved::default());
+
+        let error = reprovisioning(compute.clone())
+            .reprovision(repo.path())
+            .await
+            .unwrap_err();
+
+        assert!(
+            matches!(error, CheckoutRepoError::WorkspaceEmpty(_)),
+            "{error}"
+        );
+        assert!(compute.provisioned.lock().unwrap().is_none());
+        assert_eq!(recorded_container(repo.path()), "lost");
+    }
+
+    #[tokio::test]
+    async fn a_rebuilt_instance_that_fails_to_start_is_still_the_recorded_one() {
+        let repo = repository_whose_instance_is_lost(Some("rows"));
+        let compute = Arc::new(MockComputeRemoved {
+            refuses_to_start: true,
+            ..Default::default()
+        });
+
+        reprovisioning(compute)
+            .reprovision(repo.path())
+            .await
+            .unwrap_err();
+
+        assert_eq!(recorded_container(repo.path()), "new-container");
     }
 
     // -----------------------------------------------------------------------
