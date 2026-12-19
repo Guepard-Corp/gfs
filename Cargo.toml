@@ -91,6 +91,13 @@ gfs-compute-kubernetes     = { path = "crates/adapters/compute-kubernetes" }
 gfs-cli                    = { path = "crates/applications/cli" }
 gfs-mcp                    = { path = "crates/applications/mcp" }
 
+# Left to Cargo, this level varies with the command, and each value compiles DuckDB again.
+[profile.dev.build-override]
+debug = false
+
+[profile.dev.package.libduckdb-sys]
+debug = false
+
 [profile.release]
 opt-level     = 3
 lto           = "thin"
