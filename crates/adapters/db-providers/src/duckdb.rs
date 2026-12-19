@@ -305,6 +305,13 @@ impl LocalEngine for DuckdbProvider {
                 path.display()
             ))
         })?;
+        // Open for writing on Windows, DuckDB shares the file with nobody, so the
+        // snapshot could not copy it. Read-only still keeps every writer out.
+        #[cfg(windows)]
+        let conn = {
+            drop(conn);
+            Self::open(&path, true).map_err(|e| open_failure(&path, e))?
+        };
         let database = resolved(&path);
         held_connections().insert(database.clone(), conn);
         Ok(Some(Box::new(DuckdbSnapshotGuard { database })))
@@ -351,11 +358,15 @@ impl SnapshotGuard for DuckdbSnapshotGuard {
 /// Only the first may be snapshotted unquiesced under
 /// `GFS_ALLOW_UNFROZEN_SNAPSHOT`; a corrupt or unreadable file must never be
 /// reported as busy. DuckDB's C API reports both through the same error code,
-/// so the lock conflict is recognised by its message, which has read "Could
-/// not set lock on file" since DuckDB 0.x.
+/// so the lock conflict is recognised by its message: "Could not set lock on
+/// file" since DuckDB 0.x, and "File is already open in" on Windows.
+fn is_held_by_another_process(message: &str) -> bool {
+    message.contains("Could not set lock on file") || message.contains("File is already open in")
+}
+
 fn open_failure(path: &Path, err: duckdb::Error) -> ProviderError {
     let message = err.to_string();
-    if message.contains("Could not set lock on file") {
+    if is_held_by_another_process(&message) {
         ProviderError::Busy(format!(
             "'{}' is open in another process. DuckDB allows one process to open a \
              database for writing, so GFS cannot read or quiesce it until that process \
@@ -477,9 +488,7 @@ mod tests {
         let db = PathBuf::from(db);
         match (mode.as_str(), duckdb::Connection::open(&db)) {
             ("try", Ok(_)) => std::process::exit(0),
-            ("try", Err(e)) if e.to_string().contains("Could not set lock") => {
-                std::process::exit(3)
-            }
+            ("try", Err(e)) if is_held_by_another_process(&e.to_string()) => std::process::exit(3),
             ("hold", Ok(_conn)) => {
                 let marker = |ext: &str| PathBuf::from(format!("{}.{ext}", db.display()));
                 std::fs::write(marker("ready"), "").unwrap();
@@ -667,7 +676,7 @@ mod tests {
         let s = DuckdbProvider::new()
             .connection_string(&params_for_dir(dir.path()))
             .unwrap();
-        assert!(s.ends_with("data/analytics.ddb"), "{s}");
+        assert!(Path::new(&s).ends_with("data/analytics.ddb"), "{s}");
     }
 
     #[test]
@@ -883,6 +892,27 @@ mod tests {
     }
 
     #[test]
+    fn the_guarded_database_can_be_copied_with_every_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join(DB_FILENAME);
+        database_with_pending_wal(&db);
+        let guard = DuckdbProvider::new()
+            .prepare_for_snapshot(&params_for_dir(dir.path()))
+            .unwrap()
+            .unwrap();
+
+        let copy = dir.path().join("copy.db");
+        std::fs::copy(&db, &copy).expect("the snapshot reads the file under the guard");
+        drop(guard);
+
+        let rows: i64 = duckdb::Connection::open(&copy)
+            .unwrap()
+            .query_row("SELECT count(*) FROM t", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rows, 1000);
+    }
+
+    #[test]
     fn looking_at_the_database_again_keeps_the_guards_lock() {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("app.duckdb");
@@ -912,7 +942,7 @@ mod tests {
             cmd.get_args().map(ToOwned::to_owned).collect()
         };
         let db = dir.path().join(DB_FILENAME).into_os_string();
-        assert_eq!(args(None), [db.clone()]);
+        assert_eq!(args(None), std::slice::from_ref(&db));
         assert_eq!(args(Some("SELECT 1")), ["-bail".into(), db]);
     }
 
