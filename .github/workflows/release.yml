@@ -303,3 +303,14 @@ jobs:
     uses: ./.github/workflows/release-images.yml
     with:
       tag: v${{ needs.create-release.outputs.version }}
+
+  release-duckdb-server-image:
+    needs: create-release
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    uses: ./.github/workflows/release-duckdb-server-image.yml
+    with:
+      ref: v${{ needs.create-release.outputs.version }}

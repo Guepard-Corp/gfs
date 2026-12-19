@@ -86,7 +86,7 @@ GFS makes agent-driven database work safe by default:
 - **MySQL** (versions 8.0-8.1)
 - **SQLite** (version 3) — embedded, so no container runtime is required
 - **DuckDB** (versions 1.5 and 2.0) — embedded; files written by DuckDB 1.x stay in the 1.x format
-- **DuckDB server** (`duckdb-server`, version 2.0) — DuckDB 2.0 served over its Quack protocol in a container; build the image first with `docker build -t gfs-duckdb-server:2.0 crates/extensions/duckdb-server`
+- **DuckDB server** (`duckdb-server`, version 2.0) — DuckDB 2.0 served over its Quack protocol in a container
 
 Run `gfs providers` to see all available providers and their supported versions.
 

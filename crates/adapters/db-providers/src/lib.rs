@@ -24,6 +24,20 @@ mod uri;
 
 use gfs_domain::ports::database_provider::{DatabaseProviderRegistry, Result};
 
+pub(crate) fn published_image(
+    local_image: &str,
+    registry_repository: &str,
+) -> gfs_domain::ports::compute::PublishedImage {
+    gfs_domain::ports::compute::PublishedImage {
+        local_repository: local_image
+            .split_once(':')
+            .map_or(local_image, |(repository, _)| repository)
+            .to_string(),
+        registry_repository: registry_repository.to_string(),
+        tag_suffix: format!("-{}", env!("CARGO_PKG_VERSION")),
+    }
+}
+
 /// Registers every built-in database provider into `registry`.
 ///
 /// Call this before looking a provider up by name.

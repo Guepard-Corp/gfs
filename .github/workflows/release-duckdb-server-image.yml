@@ -1,0 +1,190 @@
+name: Release duckdb-server image
+
+on:
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      ref:
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-duckdb-server-image
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    runs-on: ${{ fromJSON(vars.RUNNER_AMD64 || '"ubuntu-24.04"') }}
+    permissions:
+      contents: read
+      packages: read
+    outputs:
+      revision: ${{ steps.plan.outputs.revision }}
+      image: ${{ steps.plan.outputs.image }}
+      tag: ${{ steps.plan.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          persist-credentials: false
+
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - id: plan
+        env:
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          version="$(cargo metadata --locked --no-deps --format-version 1 | jq -er '.packages[] | select(.name == "gfs-db-providers") | .version')"
+          duckdb="$(sed -nE 's#^const DEFAULT_IMAGE: &str = "gfs-duckdb-server:([0-9.]+)";$#\1#p' crates/adapters/db-providers/src/duckdb_server.rs)"
+          if [[ -z "$duckdb" ]]; then
+            echo "::error::the provider's image tag was not found"
+            exit 1
+          fi
+          image="ghcr.io/${OWNER,,}/gfs-duckdb-server"
+          tag="$duckdb-$version"
+          if docker manifest inspect "$image:$tag" > /dev/null 2>&1; then
+            echo "::error::$image:$tag is already published; tags are immutable"
+            exit 1
+          fi
+          {
+            echo "revision=$(git rev-parse HEAD)"
+            echo "image=$image"
+            echo "tag=$tag"
+          } >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: plan
+    strategy:
+      matrix:
+        include:
+          - platform: amd64
+            runner: ubuntu-24.04
+          - platform: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner == 'ubuntu-24.04-arm' && fromJSON(vars.RUNNER_ARM64 || '"ubuntu-24.04-arm"') || fromJSON(vars.RUNNER_AMD64 || '"ubuntu-24.04"') }}
+    permissions:
+      contents: read
+      packages: write
+    env:
+      IMAGE: ${{ needs.plan.outputs.image }}
+      TAG: ${{ needs.plan.outputs.tag }}
+      REVISION: ${{ needs.plan.outputs.revision }}
+      PLATFORM: ${{ matrix.platform }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.plan.outputs.revision }}
+          persist-credentials: false
+
+      - uses: docker/setup-buildx-action@v4
+
+      - name: Check that the server answers
+        run: |
+          docker buildx build --pull --load --platform "linux/$PLATFORM" -t candidate crates/extensions/duckdb-server
+          docker run -d --name candidate -e QUACK_PASSWORD=smoke-test candidate
+          for _ in $(seq 60); do
+            if [[ "$(docker exec candidate gfs-duckdb-sql -list -noheader -c 'SELECT 41 + 1' 2>/dev/null)" == 42 ]]; then
+              exit 0
+            fi
+            sleep 1
+          done
+          docker logs candidate
+          exit 1
+
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Push by digest
+        run: |
+          docker buildx build \
+            --platform "linux/$PLATFORM" \
+            --label "org.opencontainers.image.title=gfs-duckdb-server" \
+            --label "org.opencontainers.image.description=DuckDB served over Quack for gfs" \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.version=$TAG" \
+            --label "org.opencontainers.image.revision=$REVISION" \
+            --sbom=true \
+            --provenance=mode=max \
+            --metadata-file "$RUNNER_TEMP/metadata.json" \
+            --output "type=image,name=$IMAGE,push-by-digest=true,name-canonical=true,push=true" \
+            crates/extensions/duckdb-server
+          digest="$(jq -er '."containerimage.digest"' "$RUNNER_TEMP/metadata.json")"
+          mkdir -p "$RUNNER_TEMP/digests"
+          touch "$RUNNER_TEMP/digests/${digest#sha256:}"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: duckdb-server-digests-${{ matrix.platform }}
+          path: ${{ runner.temp }}/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  merge:
+    needs: [plan, build]
+    runs-on: ${{ fromJSON(vars.RUNNER_AMD64 || '"ubuntu-24.04"') }}
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    env:
+      IMAGE: ${{ needs.plan.outputs.image }}
+      TAG: ${{ needs.plan.outputs.tag }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: duckdb-server-digests-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/digests
+
+      - uses: docker/setup-buildx-action@v4
+
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - id: merge
+        name: Create the multi-arch manifest
+        run: |
+          sources=()
+          for digest_file in "$RUNNER_TEMP"/digests/*; do
+            sources+=("$IMAGE@sha256:$(basename "$digest_file")")
+          done
+          docker buildx imagetools create -t "$IMAGE:$TAG" \
+            --annotation "index:org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            "${sources[@]}"
+          digest="$(docker buildx imagetools inspect "$IMAGE:$TAG" --format '{{json .Manifest}}' | jq -er .digest)"
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          echo "- \`$IMAGE:$TAG\` → \`$digest\`" >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/attest-build-provenance@v4
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.merge.outputs.digest }}
+          push-to-registry: true
+
+  anonymous-pull:
+    needs: [plan, merge]
+    runs-on: ${{ fromJSON(vars.RUNNER_AMD64 || '"ubuntu-24.04"') }}
+    permissions: {}
+    env:
+      REFERENCE: ${{ needs.plan.outputs.image }}:${{ needs.plan.outputs.tag }}
+    steps:
+      - name: Check that a user with no credentials can pull the image
+        run: |
+          if ! docker manifest inspect "$REFERENCE" > /dev/null; then
+            echo "::error::$REFERENCE cannot be pulled without credentials: make the ghcr.io package public"
+            exit 1
+          fi

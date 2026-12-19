@@ -13,7 +13,7 @@ GFS provides an MCP (Model Context Protocol) server for AI agent integration, en
 - MySQL (versions 8.0-8.1)
 - SQLite (version 3) — file-based; needs no container runtime
 - DuckDB (versions 1.5 and 2.0) — file-based; needs no container runtime. `export_database` and `import_database` are not supported for DuckDB
-- DuckDB server (`duckdb-server`, version 2.0) — container-backed, served over Quack; needs the `gfs-duckdb-server:2.0` image built locally
+- DuckDB server (`duckdb-server`, version 2.0) — container-backed, served over Quack
 
 With SQLite, `init`, `commit`, `log`, `status`, `checkout`, `extract_schema`,
 `show_schema`, `diff_schema`, `export_database`, `import_database` and `query`
