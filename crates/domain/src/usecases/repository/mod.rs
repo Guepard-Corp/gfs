@@ -8,6 +8,7 @@ pub mod extract_schema_usecase;
 pub mod import_repo_usecase;
 pub mod init_repo_usecase;
 pub mod instance_definition;
+pub mod instance_ownership;
 pub mod log_repo_usecase;
 pub mod manage_users_usecase;
 pub mod startup_probes;

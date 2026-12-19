@@ -64,6 +64,8 @@ fn tar_link_target_is_safe(target: &Path) -> bool {
 }
 
 const RUN_AS_ENV: &str = "GFS_RUN_AS";
+const MANAGED_LABEL: &str = "gfs.managed";
+const REPO_LABEL: &str = "gfs.repo";
 const RUN_AS_IMAGE_LABEL: &str = "run.guepard.gfs.run_as";
 const ROOT_USER: &str = "0:0";
 
@@ -291,6 +293,32 @@ fn instance_run_dir(host_data_dir: Option<&Path>) -> Result<PathBuf> {
         })
 }
 
+fn refuse_linked_run_files(run_dir: &Path) -> Result<()> {
+    let hba_dir = run_dir.join(HBA_HOST_DIR);
+    for path in [
+        run_dir.to_path_buf(),
+        run_dir.join(PGPASS_HOST_DIR),
+        hba_dir.join(SEALED_HBA_FILE),
+        hba_dir,
+    ] {
+        if path.symlink_metadata().is_ok_and(|m| m.is_symlink()) {
+            return Err(ComputeError::NotAvailable(format!(
+                "'{}' is a symbolic link; refusing to write or mount what it points to",
+                path.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn repo_holding_workspace(data_dir: &Path) -> Option<PathBuf> {
+    data_dir
+        .ancestors()
+        .find(|dir| dir.ends_with(".gfs/workspaces"))
+        .and_then(|workspaces| workspaces.parent()?.parent())
+        .map(Path::to_path_buf)
+}
+
 fn is_host_data_mount(mount: &bollard::models::MountPoint) -> bool {
     let is_engine_volume = mount.typ == Some(bollard::models::MountPointTypeEnum::VOLUME);
     let holds_run_files = mount.source.as_deref().is_some_and(|source| {
@@ -399,7 +427,31 @@ pub struct DockerCompute {
     platform: Option<String>,
 }
 
+fn is_gfs_container(
+    name: &str,
+    labels: Option<&std::collections::HashMap<String, String>>,
+) -> bool {
+    // Containers made before gfs set labels are known by the name it gave them.
+    name.trim_start_matches('/').starts_with("gfs-")
+        || labels.is_some_and(|labels| labels.contains_key(MANAGED_LABEL))
+}
+
 impl DockerCompute {
+    async fn refuse_unmanaged(&self, id: &InstanceId) -> Result<()> {
+        let info = self
+            .docker
+            .inspect_container(&id.0, None)
+            .await
+            .map_err(|e| classify(&id.0, e))?;
+        let labels = info.config.as_ref().and_then(|c| c.labels.as_ref());
+        if is_gfs_container(info.name.as_deref().unwrap_or_default(), labels) {
+            return Ok(());
+        }
+        Err(ComputeError::NotAvailable(format!(
+            "the container '{id}' was not created by gfs; refusing to change it"
+        )))
+    }
+
     /// Set a platform override (e.g. `"linux/amd64"`) applied when pulling and
     /// creating containers. Useful for images lacking a native-arch manifest.
     pub fn with_platform(mut self, platform: Option<String>) -> Self {
@@ -911,6 +963,7 @@ impl Compute for DockerCompute {
         }
         if is_postgres_image(&image) {
             let run_dir = instance_run_dir(definition.host_data_dir.as_deref())?;
+            refuse_linked_run_files(&run_dir)?;
             let password_dir =
                 write_management_password_file(&run_dir, management_password(&definition.env))?;
             binds.push(Self::format_read_only_bind_spec(
@@ -975,11 +1028,11 @@ impl Compute for DockerCompute {
             host_config: Some(host_config),
             user: identity.start_user,
             cmd: if args.is_empty() { None } else { Some(args) },
-            labels: if definition.labels.is_empty() {
-                None
-            } else {
-                Some(definition.labels.clone().into_iter().collect())
-            },
+            labels: Some(
+                std::iter::once((MANAGED_LABEL.to_string(), "true".to_string()))
+                    .chain(definition.labels.clone())
+                    .collect(),
+            ),
             ..Default::default()
         };
 
@@ -1018,6 +1071,7 @@ impl Compute for DockerCompute {
 
     #[instrument(skip(self))]
     async fn stop(&self, id: &InstanceId) -> Result<InstanceStatus> {
+        self.refuse_unmanaged(id).await?;
         self.docker
             .stop_container(&id.0, None)
             .await
@@ -1028,6 +1082,7 @@ impl Compute for DockerCompute {
 
     #[instrument(skip(self))]
     async fn restart(&self, id: &InstanceId) -> Result<InstanceStatus> {
+        self.refuse_unmanaged(id).await?;
         self.docker
             .restart_container(&id.0, None)
             .await
@@ -1277,6 +1332,7 @@ impl Compute for DockerCompute {
 
     #[instrument(skip(self))]
     async fn pause(&self, id: &InstanceId) -> Result<InstanceStatus> {
+        self.refuse_unmanaged(id).await?;
         self.docker
             .pause_container(&id.0)
             .await
@@ -1291,6 +1347,26 @@ impl Compute for DockerCompute {
             .await
             .map_err(|e| classify(&id.0, e))?;
         self.status(id).await
+    }
+
+    async fn repos_using_instance(&self, id: &InstanceId) -> Result<Vec<PathBuf>> {
+        let info = self
+            .docker
+            .inspect_container(&id.0, None)
+            .await
+            .map_err(|e| classify(&id.0, e))?;
+        let labelled = info
+            .config
+            .and_then(|config| config.labels)
+            .and_then(|mut labels| labels.remove(REPO_LABEL))
+            .map(PathBuf::from);
+        let mounted = info
+            .mounts
+            .into_iter()
+            .flatten()
+            .filter_map(|mount| mount.source)
+            .filter_map(|source| repo_holding_workspace(Path::new(&source)));
+        Ok(labelled.into_iter().chain(mounted).collect())
     }
 
     async fn get_instance_data_mount_host_path(
@@ -1326,6 +1402,7 @@ impl Compute for DockerCompute {
     }
 
     async fn remove_instance(&self, id: &InstanceId) -> Result<()> {
+        self.refuse_unmanaged(id).await?;
         let _ = self.docker.stop_container(&id.0, None).await;
         let _ = self.wait_until_not_running(id).await;
         self.docker
@@ -2770,6 +2847,47 @@ mod image_resolution_tests {
 mod memory_limit_tests {
     use super::memory_limit_bytes;
     use gfs_domain::ports::compute::ComputeResources;
+
+    #[test]
+    fn the_repository_of_a_container_is_the_one_its_workspace_lies_in() {
+        use crate::repo_holding_workspace;
+        use std::path::{Path, PathBuf};
+        assert_eq!(
+            repo_holding_workspace(Path::new("/r/shop/.gfs/workspaces/team/x/0/data")),
+            Some(PathBuf::from("/r/shop"))
+        );
+        assert_eq!(repo_holding_workspace(Path::new("/var/lib/db")), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn links_in_place_of_the_files_kept_beside_the_workspace_are_refused() {
+        let outside = tempfile::tempdir().unwrap();
+        for linked in ["gfs-run", "gfs-run/hba", "gfs-run/pg"] {
+            let workspace = tempfile::tempdir().unwrap();
+            let link = workspace.path().join(linked);
+            std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+            let run_dir = workspace.path().join("gfs-run");
+            crate::refuse_linked_run_files(&run_dir).unwrap();
+            std::os::unix::fs::symlink(outside.path(), &link).unwrap();
+            assert!(
+                crate::refuse_linked_run_files(&run_dir).is_err(),
+                "{linked}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_a_container_gfs_made_may_be_stopped_or_removed() {
+        use crate::{MANAGED_LABEL, is_gfs_container};
+        use std::collections::HashMap;
+        let managed = HashMap::from([(MANAGED_LABEL.to_string(), "true".to_string())]);
+        let other = HashMap::from([("app".to_string(), "shop".to_string())]);
+        assert!(is_gfs_container("/orders", Some(&managed)));
+        assert!(is_gfs_container("/gfs-postgres-1797671720547", None));
+        assert!(!is_gfs_container("/production-db", Some(&other)));
+        assert!(!is_gfs_container("/production-db", None));
+    }
 
     #[test]
     fn declared_resources_become_a_byte_limit() {

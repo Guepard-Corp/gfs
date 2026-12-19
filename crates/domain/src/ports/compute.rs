@@ -694,6 +694,10 @@ pub trait Compute: Send + Sync {
     /// Stop the instance if running, then remove it. Used when recreating a container with a new data bind.
     async fn remove_instance(&self, id: &InstanceId) -> Result<()>;
 
+    async fn repos_using_instance(&self, _id: &InstanceId) -> Result<Vec<std::path::PathBuf>> {
+        Ok(Vec::new())
+    }
+
     /// The instances provisioned for the repository at `repo`, found by the
     /// `gfs.repo` mark every provision leaves on them. This is how a caller
     /// finds an instance whose id was never recorded: a provisioning cut off

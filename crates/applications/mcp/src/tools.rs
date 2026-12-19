@@ -102,6 +102,16 @@ fn recorded_runtime_is_kubernetes(repo_path: &Path) -> Option<bool> {
 /// The stub is not a silent fallback: every compute call on it reports that the
 /// repository has no runtime, at the point a runtime is genuinely required.
 async fn runtime_compute_for_repo(repo_path: &Path) -> Result<Arc<dyn Compute>, McpError> {
+    let compute = runtime_compute_to_inspect(repo_path).await?;
+    gfs_domain::usecases::repository::instance_ownership::refuse_instance_of_another_repo(
+        &*compute, repo_path,
+    )
+    .await
+    .map_err(|e| to_error_data(e.to_string()))?;
+    Ok(compute)
+}
+
+async fn runtime_compute_to_inspect(repo_path: &Path) -> Result<Arc<dyn Compute>, McpError> {
     match recorded_runtime_is_kubernetes(repo_path) {
         Some(kubernetes) => compute_for_runtime(kubernetes).await,
         None => Ok(Arc::new(NoopCompute)),
@@ -725,7 +735,7 @@ async fn do_status(args: &serde_json::Value) -> Result<CallToolResult, McpError>
     let repo_path = repo_path_from_value(args);
 
     let repository: Arc<dyn Repository> = Arc::new(GfsRepository::new());
-    let compute = runtime_compute_for_repo(&repo_path).await?;
+    let compute = runtime_compute_to_inspect(&repo_path).await?;
     let registry = Arc::new(InMemoryDatabaseProviderRegistry::new());
     containers::register_all(registry.as_ref())
         .map_err(|e| to_error_data(format!("register providers: {e}")))?;

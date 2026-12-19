@@ -13,7 +13,7 @@ use gfs_domain::usecases::repository::status_repo_usecase::StatusRepoUseCase;
 
 use crate::cli_utils::{get_repo_dir, relativize_to_repo};
 use crate::commands::cmd_source;
-use crate::commands::compute_support::compute_for_repo;
+use crate::commands::compute_support::compute_to_inspect;
 use crate::output::{
     BOX_V, bold, box_bottom, box_row, box_top, cyan, dimmed, fmt_box_row, fmt_box_row_colored,
     green, red, yellow,
@@ -28,7 +28,7 @@ pub async fn run(path: Option<PathBuf>, output: String) -> Result<i32> {
     let repo_path = path.clone().unwrap_or_else(get_repo_dir);
 
     let repository: Arc<dyn Repository> = Arc::new(GfsRepository::new());
-    let compute = compute_for_repo(&repository, &repo_path).await?;
+    let compute = compute_to_inspect(&repository, &repo_path).await?;
     let registry = Arc::new(InMemoryDatabaseProviderRegistry::new());
     gfs_db_providers::register_all(registry.as_ref())
         .context("failed to register database providers")?;

@@ -58,6 +58,8 @@ kind: Service
 metadata:
   name: {INSTANCE}-svc
   namespace: {name}
+  labels:
+    gfs.guepard.run/instance: {INSTANCE}
 spec:
   type: NodePort
   selector:
@@ -71,6 +73,8 @@ kind: StatefulSet
 metadata:
   name: {INSTANCE}
   namespace: {name}
+  labels:
+    gfs.guepard.run/instance: {INSTANCE}
 spec:
   serviceName: {INSTANCE}
   replicas: 0

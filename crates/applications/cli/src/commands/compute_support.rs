@@ -7,8 +7,18 @@ use gfs_compute_kubernetes::KubernetesCompute;
 use gfs_domain::model::config::RuntimeConfig;
 use gfs_domain::ports::compute::{Compute, NoopCompute};
 use gfs_domain::ports::repository::Repository;
+use gfs_domain::usecases::repository::instance_ownership::refuse_instance_of_another_repo;
 
 pub async fn compute_for_repo(
+    repository: &Arc<dyn Repository>,
+    repo_path: &Path,
+) -> Result<Arc<dyn Compute>> {
+    let compute = compute_to_inspect(repository, repo_path).await?;
+    refuse_instance_of_another_repo(&*compute, repo_path).await?;
+    Ok(compute)
+}
+
+pub async fn compute_to_inspect(
     repository: &Arc<dyn Repository>,
     repo_path: &Path,
 ) -> Result<Arc<dyn Compute>> {

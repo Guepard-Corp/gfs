@@ -542,6 +542,7 @@ fn service_node_port_from_mapping(mapping: &PortMapping) -> Option<i32> {
 }
 const APP_LABEL_KEY: &str = "app.kubernetes.io/name";
 const APP_LABEL_VALUE: &str = "gfs";
+const REPO_MARK: &str = "gfs.repo";
 const INSTANCE_LABEL_KEY: &str = "gfs.guepard.run/instance";
 
 /// A pod is exec-able only when it is Running and its `Ready` condition is True.
@@ -838,6 +839,29 @@ fn labels_for(instance: &str) -> BTreeMap<String, String> {
     m.insert(APP_LABEL_KEY.to_string(), APP_LABEL_VALUE.to_string());
     m.insert(INSTANCE_LABEL_KEY.to_string(), instance.to_string());
     m
+}
+
+async fn refuse_foreign<K>(api: Api<K>, kind: &str, name: &str) -> Result<()>
+where
+    K: kube::Resource + Clone + std::fmt::Debug + serde::de::DeserializeOwned,
+{
+    let existing = api
+        .get_opt(name)
+        .await
+        .map_err(|e| ComputeError::Internal(format!("cannot read {kind} '{name}': {e}")))?;
+    if existing.is_some_and(|object| !is_gfs_object(object.meta())) {
+        return Err(ComputeError::NotAvailable(format!(
+            "the {kind} '{name}' was not created by gfs; refusing to change it"
+        )));
+    }
+    Ok(())
+}
+
+fn is_gfs_object(metadata: &ObjectMeta) -> bool {
+    metadata.labels.as_ref().is_some_and(|labels| {
+        labels.get(APP_LABEL_KEY).map(String::as_str) == Some(APP_LABEL_VALUE)
+            || labels.contains_key(INSTANCE_LABEL_KEY)
+    })
 }
 
 /// Container resource requirements from a declaration, or `None` when nothing
@@ -2509,6 +2533,36 @@ impl KubernetesCompute {
         names
     }
 
+    async fn statefulset_metadata(&self, name: &str) -> Result<Option<ObjectMeta>> {
+        let found = self.api_statefulsets().get_opt(name).await.map_err(|e| {
+            ComputeError::Internal(format!("cannot read statefulset '{name}': {e}"))
+        })?;
+        Ok(found.map(|sts| sts.metadata))
+    }
+
+    async fn refuse_foreign_objects(&self, id: &InstanceId, extra_pvcs: &[String]) -> Result<()> {
+        refuse_foreign(self.api_statefulsets(), "statefulset", &id.0).await?;
+        let own_pvc = format!("{}-data", id.0);
+        for pvc in Self::pvc_names(id, extra_pvcs) {
+            refuse_foreign(self.api_pvcs(), "pvc", &pvc).await?;
+            if let Some(other) = pvc.strip_suffix("-data")
+                && pvc != own_pvc
+                && self.statefulset_metadata(other).await?.is_some()
+            {
+                return Err(ComputeError::NotAvailable(format!(
+                    "the pvc '{pvc}' belongs to the instance '{other}'; refusing to change it"
+                )));
+            }
+        }
+        refuse_foreign(self.api_services(), "service", &Self::svc_name(&id.0)).await?;
+        refuse_foreign(
+            self.api_secrets(),
+            "secret",
+            &credentials_secret_name(&id.0),
+        )
+        .await
+    }
+
     /// Tear down StatefulSet/Service and delete the instance PVCs, WITHOUT
     /// touching VolumeSnapshots. This is the teardown the checkout / clone-seed
     /// RESTORE path needs: it deletes the data PVC and then restores it FROM a
@@ -2541,6 +2595,7 @@ impl KubernetesCompute {
         let pvcs = self.api_pvcs();
         let params = DeleteParams::default();
 
+        self.refuse_foreign_objects(id, extra_pvcs).await?;
         deleted("statefulset", &id.0, stss.delete(&id.0, &params).await)?;
         for name in Self::pvc_names(id, extra_pvcs) {
             deleted("pvc", &name, pvcs.delete(name.as_str(), &params).await)?;
@@ -2907,8 +2962,21 @@ impl Compute for KubernetesCompute {
         Ok(Self::instance_status_from_pod(id, self.get_pod(id).await?))
     }
 
+    async fn repos_using_instance(&self, id: &InstanceId) -> Result<Vec<PathBuf>> {
+        let Some(metadata) = self.statefulset_metadata(&id.0).await? else {
+            return Ok(Vec::new());
+        };
+        Ok([metadata.annotations, metadata.labels]
+            .into_iter()
+            .flatten()
+            .filter_map(|mut marks| marks.remove(REPO_MARK))
+            .map(PathBuf::from)
+            .collect())
+    }
+
     async fn stop(&self, id: &InstanceId) -> Result<InstanceStatus> {
         let api = self.api_statefulsets();
+        refuse_foreign(api.clone(), "statefulset", &id.0).await?;
         let patch = json!({ "spec": { "replicas": 0 } });
         api.patch(&id.0, &PatchParams::default(), &Patch::Merge(&patch))
             .await
@@ -5965,7 +6033,7 @@ mod runtime_exists_tests {
             .unwrap();
         let requests = requests.lock().unwrap();
         assert!(
-            requests.len() == 3 && requests.iter().all(|r| r.starts_with("DELETE ")),
+            requests.len() == 7 && requests[4..].iter().all(|r| r.starts_with("DELETE ")),
             "expected the statefulset, service and pvc deletes: {requests:?}"
         );
     }
@@ -5988,6 +6056,95 @@ mod runtime_exists_tests {
         );
     }
 
+    #[tokio::test]
+    async fn a_volume_gfs_did_not_create_is_never_removed_when_no_statefulset_is_left() {
+        let foreign = r#"{"apiVersion":"v1","kind":"PersistentVolumeClaim",
+            "metadata":{"name":"db-1-data","namespace":"gfs"}}"#;
+        let (compute, requests) = compute_routing(vec![
+            (
+                "/api/v1/namespaces/gfs/persistentvolumeclaims/",
+                200,
+                foreign.to_string(),
+            ),
+            ("/", 404, status(404, "NotFound")),
+        ])
+        .await;
+
+        let err = compute.remove_instance(&instance()).await.unwrap_err();
+
+        assert!(err.to_string().contains("pvc 'db-1-data'"), "{err}");
+        let requests = requests.lock().unwrap();
+        assert!(
+            requests.iter().all(|r| r.starts_with("GET ")),
+            "{requests:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_repository_of_an_instance_is_read_from_its_statefulset() {
+        let marked = SCALED_TO_ZERO.replace(
+            r#""name":"db-1","#,
+            r#""name":"db-1","annotations":{"gfs.repo":"/r/shop"},"#,
+        );
+        let (compute, _) = compute_answering(200, marked).await;
+
+        assert_eq!(
+            compute.repos_using_instance(&instance()).await.unwrap(),
+            [PathBuf::from("/r/shop")]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_checkout_never_deletes_the_volume_of_another_running_instance() {
+        let other = SCALED_TO_ZERO.replace("db-1", "db-2");
+        let (compute, requests) = compute_routing(vec![
+            ("/apis/apps/v1/namespaces/gfs/statefulsets/db-2", 200, other),
+            ("/", 404, status(404, "NotFound")),
+        ])
+        .await;
+
+        let err = compute
+            .teardown_instance_for_restore(&instance(), &["db-2-data".to_string()])
+            .await
+            .unwrap_err();
+
+        assert!(err.to_string().contains("db-2"), "{err}");
+        let requests = requests.lock().unwrap();
+        assert!(
+            requests.iter().all(|r| r.starts_with("GET ")),
+            "{requests:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_statefulset_gfs_did_not_create_is_never_stopped() {
+        let (compute, requests) = compute_answering(200, SCALED_TO_ZERO.to_string()).await;
+
+        assert!(compute.stop(&instance()).await.is_err());
+        let requests = requests.lock().unwrap();
+        assert!(
+            requests.iter().all(|r| r.starts_with("GET ")),
+            "{requests:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_statefulset_gfs_did_not_create_is_never_removed() {
+        let (compute, requests) = compute_answering(200, SCALED_TO_ZERO.to_string()).await;
+
+        let err = compute
+            .teardown_instance_keep_snapshots(&instance(), &[])
+            .await
+            .unwrap_err();
+
+        assert!(err.to_string().contains("not created by gfs"), "{err}");
+        let requests = requests.lock().unwrap();
+        assert!(
+            requests.iter().all(|r| r.starts_with("GET ")),
+            "{requests:?}"
+        );
+    }
+
     /// The Service delete is checked too: a refused one is not a removal.
     #[tokio::test]
     async fn a_teardown_whose_service_delete_is_refused_is_an_error() {
@@ -5998,6 +6155,7 @@ mod runtime_exists_tests {
                 403,
                 status(403, "Forbidden"),
             ),
+            ("/", 404, status(404, "NotFound")),
             ("/", 200, ok),
         ])
         .await;
