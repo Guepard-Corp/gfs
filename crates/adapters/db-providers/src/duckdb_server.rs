@@ -29,7 +29,7 @@ use gfs_domain::ports::compute::{
     ComputeDefinition, EnvVar, InstanceProfile, PortMapping, PublishedImage,
 };
 use gfs_domain::ports::database_provider::{
-    ConnectionParams, ContainerProvider, DatabaseProvider, DatabaseProviderArg,
+    ConnectionParams, ContainerProvider, DatabaseFile, DatabaseProvider, DatabaseProviderArg,
     DatabaseProviderRegistry, ProviderError, Result, SIGTERM, SchemaExtractionSpec, StdinCommand,
     SupportedFeature,
 };
@@ -176,6 +176,17 @@ impl DatabaseProvider for DuckdbServerProvider {
 }
 
 impl ContainerProvider for DuckdbServerProvider {
+    fn database_file(&self) -> Option<DatabaseFile> {
+        Some(DatabaseFile {
+            engine: "DuckDB",
+            name: "db.duckdb",
+            magic_offset: 8,
+            magic: b"DUCK",
+            log_suffix: ".wal",
+            flush_command: "gfs-duckdb-sql -c CHECKPOINT >/dev/null",
+        })
+    }
+
     fn definition(&self) -> ComputeDefinition {
         ComputeDefinition {
             resources: None,

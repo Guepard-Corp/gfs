@@ -7,14 +7,15 @@ use crate::utils::credential_env;
 #[cfg(unix)]
 use crate::utils::current_user;
 use crate::utils::data_dir;
+use crate::utils::database_file::ClosedDatabaseFile;
 
 use super::startup_probes::wait_until_healthy;
 use crate::model::config::{EnvironmentConfig, GfsConfig, RuntimeConfig, is_kubernetes_provider};
 use crate::ports::compute::{
-    Compute, ComputeDefinition, ComputeError, ComputeResources, InstanceId, RuntimeDescriptor,
-    StartOptions, VolumeSeed,
+    Compute, ComputeDefinition, ComputeError, ComputeResources, InstanceId, InstanceState,
+    RuntimeDescriptor, StartOptions, VolumeSeed,
 };
-use crate::ports::database_provider::DatabaseProviderRegistry;
+use crate::ports::database_provider::{DatabaseFile, DatabaseProviderRegistry};
 use crate::ports::repository::{Repository, RepositoryError};
 use crate::repo_utils::repo_layout;
 
@@ -57,6 +58,9 @@ pub enum InitRepoError {
         provider: String,
         source: ComputeError,
     },
+
+    #[error("cannot start from '{}': {reason}", path.display())]
+    SourceFile { path: PathBuf, reason: String },
 
     #[error("{cause}\n{leftover}")]
     LeftBehind {
@@ -153,7 +157,10 @@ pub struct ProvisionSpec {
 pub enum DataSeed {
     Workspace(std::path::PathBuf),
     Volume(VolumeSeed),
+    File(std::path::PathBuf),
 }
+
+const SEED_MARKER: &str = ".gfs-seeded";
 
 impl<R: DatabaseProviderRegistry> InitRepositoryUseCase<R> {
     pub fn new(
@@ -306,6 +313,15 @@ impl<R: DatabaseProviderRegistry> InitRepositoryUseCase<R> {
         // of this use case reaches the write through here, and the MCP server
         // reached it without either check, accepting `sqlite 4` and writing it
         // to config.toml permanently while the CLI refused the same input.
+        let mut source_file = None;
+        if let Some(DataSeed::File(source)) = &provision.seed
+            && database_provider.is_none()
+        {
+            return Err(InitRepoError::SourceFile {
+                path: source.clone(),
+                reason: "a database provider is required".into(),
+            });
+        }
         if let Some(name) = database_provider.as_deref() {
             let has_version = database_version.as_deref().is_some_and(|v| !v.is_empty());
             if !has_version && image.is_none() {
@@ -340,6 +356,23 @@ impl<R: DatabaseProviderRegistry> InitRepositoryUseCase<R> {
                     minimum,
                 });
             }
+
+            if let Some(DataSeed::File(source)) = &provision.seed {
+                let refuse = |reason| InitRepoError::SourceFile {
+                    path: source.clone(),
+                    reason,
+                };
+                let format = resolved
+                    .container()
+                    .and_then(|c| c.database_file())
+                    .ok_or_else(|| {
+                        refuse(format!(
+                            "{} does not keep its database in one file",
+                            resolved.name()
+                        ))
+                    })?;
+                source_file = Some(ClosedDatabaseFile::open(source, &format).map_err(refuse)?);
+            }
         }
 
         self.repository.init(&path, mount_point).await?;
@@ -372,7 +405,8 @@ impl<R: DatabaseProviderRegistry> InitRepositoryUseCase<R> {
             }
             _ => None,
         };
-        let is_clone = provision.labels.get("gfs.role").map(String::as_str) == Some("clone");
+        let is_copy = source_file.is_some()
+            || provision.labels.get("gfs.role").map(String::as_str) == Some("clone");
         let mut provisioned = None;
         let deployed = self
             .deploy_database(
@@ -384,12 +418,13 @@ impl<R: DatabaseProviderRegistry> InitRepositoryUseCase<R> {
                 display_name,
                 image,
                 provision,
+                source_file.as_ref(),
                 &mut provisioned,
             )
             .await;
         match deployed {
             Ok(()) => Ok(()),
-            Err(cause @ InitRepoError::Compute(ComputeError::StillStarting(_))) if !is_clone => {
+            Err(cause @ InitRepoError::Compute(ComputeError::StillStarting(_))) if !is_copy => {
                 Err(InitRepoError::LeftBehind {
                     cause: Box::new(cause),
                     leftover: format!(
@@ -448,6 +483,7 @@ impl<R: DatabaseProviderRegistry> InitRepositoryUseCase<R> {
         display_name: Option<String>,
         image: Option<String>,
         provision: ProvisionSpec,
+        source_file: Option<&ClosedDatabaseFile>,
         provisioned: &mut Option<InstanceId>,
     ) -> std::result::Result<(), InitRepoError> {
         let list = self.registry.list();
@@ -668,6 +704,22 @@ impl<R: DatabaseProviderRegistry> InitRepositoryUseCase<R> {
             },
         )?;
         definition.host_data_dir = Some(workspace_data_dir.clone());
+        let source_file = source_file.zip(container.database_file());
+        let data_is_on_the_host = match source_file {
+            Some(_) => !is_kubernetes_provider(&compute.describe_runtime().await?.provider),
+            None => true,
+        };
+        if let Some((source, format)) = source_file
+            && data_is_on_the_host
+        {
+            std::fs::create_dir_all(&workspace_data_dir)
+                .and_then(|()| source.copy_to(&workspace_data_dir.join(format.name)))
+                .and_then(|()| std::fs::write(workspace_data_dir.join(SEED_MARKER), ""))
+                .map_err(|e| InitRepoError::SourceFile {
+                    path: source.path().to_path_buf(),
+                    reason: format!("the copy failed: {e}"),
+                })?;
+        }
 
         #[cfg(unix)]
         {
@@ -682,7 +734,9 @@ impl<R: DatabaseProviderRegistry> InitRepositoryUseCase<R> {
 
         let id = match &provision.seed {
             Some(DataSeed::Volume(volume)) => compute.provision_seeded(&definition, volume).await?,
-            Some(DataSeed::Workspace(_)) | None => compute.provision(&definition).await?,
+            Some(DataSeed::Workspace(_) | DataSeed::File(_)) | None => {
+                compute.provision(&definition).await?
+            }
         };
         *provisioned = Some(id.clone());
         let runtime = compute
@@ -735,17 +789,32 @@ impl<R: DatabaseProviderRegistry> InitRepositoryUseCase<R> {
         compute.start(&id, StartOptions::default()).await?;
         // Started is not ready: the published port accepts before the database
         // does, and a query or commit right after init would find it starting up.
-        wait_until_healthy(
-            &**compute,
-            &id,
-            container.container_startup_probes(),
-            container.container_startup_probe_attempts(),
-        )
-        .await
-        .map_err(|source| InitRepoError::NotReady {
-            provider: provider.name().to_string(),
-            source,
-        })?;
+        let wait_until_ready = || async {
+            wait_until_healthy(
+                &**compute,
+                &id,
+                container.container_startup_probes(),
+                container.container_startup_probe_attempts(),
+            )
+            .await
+            .map_err(|source| InitRepoError::NotReady {
+                provider: provider.name().to_string(),
+                source,
+            })
+        };
+        wait_until_ready().await?;
+
+        if let Some((source, format)) = source_file {
+            let data_dir = definition.data_dir.display().to_string();
+            if data_is_on_the_host {
+                refuse_a_database_started_without_the_copy(compute, &id, &data_dir).await?;
+            } else {
+                send_database_file(compute, &id, &data_dir, source, &format).await?;
+                stop_completely(compute, &id).await?;
+                compute.start(&id, StartOptions::default()).await?;
+                wait_until_ready().await?;
+            }
+        }
 
         self.refuse_a_workspace_the_container_cannot_see(
             compute,
@@ -758,6 +827,66 @@ impl<R: DatabaseProviderRegistry> InitRepositoryUseCase<R> {
         tracing::info!("Database deployed; instance id: {}", id);
         Ok(())
     }
+}
+
+async fn refuse_a_database_started_without_the_copy(
+    compute: &Arc<dyn Compute>,
+    id: &InstanceId,
+    data_dir: &str,
+) -> Result<(), ComputeError> {
+    let seen = compute
+        .exec(id, &format!("rm {data_dir}/{SEED_MARKER}"), None)
+        .await?;
+    if seen.exit_code == 0 {
+        return Ok(());
+    }
+    Err(ComputeError::Internal(
+        "the database started without the copied file, because the container does not see the \
+         repository's workspace; create the repository under a path your container runtime \
+         shares, such as your home directory"
+            .into(),
+    ))
+}
+
+async fn stop_completely(compute: &Arc<dyn Compute>, id: &InstanceId) -> Result<(), ComputeError> {
+    compute.stop(id).await?;
+    for _ in 0..120 {
+        if compute.status(id).await?.state == InstanceState::Stopped {
+            return Ok(());
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+    Err(ComputeError::Internal(format!(
+        "the database instance '{id}' did not stop to load the copied file"
+    )))
+}
+
+async fn send_database_file(
+    compute: &Arc<dyn Compute>,
+    id: &InstanceId,
+    data_dir: &str,
+    source: &ClosedDatabaseFile,
+    format: &DatabaseFile,
+) -> Result<(), ComputeError> {
+    let size = std::fs::metadata(source.path())?.len();
+    let target = format!("{data_dir}/{}", format.name);
+    let partial = format!("{data_dir}/{SEED_MARKER}");
+    let script = format!(
+        "cat > {partial} && [ \"$(wc -c < {partial})\" -eq {size} ] && {} && \
+         mv -f {partial} {target} && sync || {{ rm -f {partial}; exit 1; }}",
+        format.flush_command
+    );
+    let sent = compute
+        .exec_streaming(id, &script, Some(source.path()), None)
+        .await?;
+    if sent.exit_code == 0 {
+        return Ok(());
+    }
+    Err(ComputeError::Internal(format!(
+        "could not copy '{}' to the database's volume: {}",
+        source.path().display(),
+        sent.stderr.trim()
+    )))
 }
 
 // ---------------------------------------------------------------------------
@@ -1194,6 +1323,16 @@ mod tests {
     }
 
     impl ContainerProvider for MockProvider {
+        fn database_file(&self) -> Option<DatabaseFile> {
+            Some(DatabaseFile {
+                engine: "TestDB",
+                name: "db.test",
+                magic_offset: 0,
+                magic: b"MAGIC",
+                log_suffix: ".wal",
+                flush_command: "true",
+            })
+        }
         fn definition(&self) -> ComputeDefinition {
             ComputeDefinition {
                 profile: Default::default(),
@@ -2216,6 +2355,93 @@ mod tests {
 
         assert_eq!(*compute.removed.lock().unwrap(), ["mock"]);
         assert!(!dir.path().join(".gfs").exists());
+    }
+
+    async fn init_from_file(
+        repo: &std::path::Path,
+        source: &std::path::Path,
+        compute: Arc<MockCompute>,
+    ) -> std::result::Result<(), InitRepoError> {
+        InitRepositoryUseCase::new(
+            Arc::new(GfsRepository::new()),
+            Some(compute),
+            Arc::new(MockRegistry { probes: &[] }),
+        )
+        .run(
+            repo.to_path_buf(),
+            None,
+            Some("postgres".into()),
+            Some("17".into()),
+            None,
+            DatabaseCredentials::default(),
+            None,
+            None,
+            ProvisionSpec {
+                seed: Some(DataSeed::File(source.to_path_buf())),
+                ..Default::default()
+            },
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn a_database_file_is_copied_into_the_workspace_and_left_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("mine.test");
+        std::fs::write(&source, "MAGIC data").unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        let compute = Arc::new(MockCompute {
+            exec_stdout: Some(String::new()),
+            ..Default::default()
+        });
+
+        init_from_file(&repo, &source, compute).await.unwrap();
+
+        let workspace = repo_layout::get_workspace_data_dir_for_head(&repo).unwrap();
+        let copy = std::fs::read_to_string(workspace.join("db.test")).unwrap();
+        assert_eq!(copy, "MAGIC data");
+        assert_eq!(std::fs::read_to_string(&source).unwrap(), "MAGIC data");
+    }
+
+    #[tokio::test]
+    async fn a_file_of_another_kind_is_refused_before_anything_is_created() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("notes.txt");
+        std::fs::write(&source, "just some text").unwrap();
+        let compute = Arc::new(MockCompute::default());
+
+        let refused = init_from_file(dir.path(), &source, compute.clone())
+            .await
+            .unwrap_err();
+
+        assert!(refused.to_string().contains("not a TestDB database"));
+        assert!(compute.provisioned_labels.lock().unwrap().is_none());
+        assert!(!dir.path().join(".gfs").exists());
+    }
+
+    #[tokio::test]
+    async fn a_database_that_never_loaded_the_copied_file_is_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("mine.test");
+        std::fs::write(&source, "MAGIC data").unwrap();
+
+        for compute in [
+            MockCompute {
+                still_starting: true,
+                ..Default::default()
+            },
+            MockCompute::default(),
+        ] {
+            let compute = Arc::new(compute);
+            init_from_file(dir.path(), &source, compute.clone())
+                .await
+                .unwrap_err();
+
+            assert_eq!(*compute.removed.lock().unwrap(), ["mock"]);
+            assert!(!dir.path().join(".gfs").exists());
+            assert_eq!(std::fs::read_to_string(&source).unwrap(), "MAGIC data");
+        }
     }
 
     #[tokio::test]

@@ -208,6 +208,83 @@ fn duckdb_server_commit_and_checkout_restore_data_through_the_server() {
     );
 }
 
+fn duckdb_on(dir: &Path, sql: &str) -> std::process::Command {
+    let mut cmd = container_runtime::runtime_command();
+    cmd.args(["run", "--rm", "-i", "-v"])
+        .arg(format!("{}:/files", dir.display()))
+        .args(["gfs-duckdb-server:2.0", "duckdb", "-csv", "-noheader"])
+        .args(["-cmd", sql]);
+    cmd
+}
+
+fn init_from(repo: &Path, file: &Path) -> (bool, String, String) {
+    cli_runner::run_gfs_subprocess_checked([
+        "gfs",
+        "init",
+        repo.to_str().unwrap(),
+        "--database-provider",
+        "duckdb-server",
+        "--database-version",
+        "2.0",
+        "--from",
+        file.to_str().unwrap(),
+    ])
+}
+
+#[test]
+#[serial]
+fn duckdb_server_starts_from_a_copy_of_a_1x_file_and_refuses_one_in_use() {
+    let temp = common::shared_tempdir::shared_tempdir().expect("temp dir");
+    let file = temp.path().join("mine.duckdb");
+    let repo = temp.path().join("repo");
+    let created = duckdb_on(
+        temp.path(),
+        "ATTACH '/files/mine.duckdb' AS f (STORAGE_VERSION 'v1.2.0'); \
+         CREATE TABLE f.author AS SELECT 'ada' AS name; DETACH f;",
+    )
+    .stdin(Stdio::null())
+    .output()
+    .expect("run duckdb");
+    assert!(created.status.success(), "{created:?}");
+    let before = std::fs::read(&file).expect("the file exists");
+
+    if cfg!(target_os = "linux") {
+        let mut other = duckdb_on(
+            temp.path(),
+            "ATTACH '/files/mine.duckdb' AS f; SELECT 'holding';",
+        )
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("run duckdb");
+        let mut line = String::new();
+        std::io::BufRead::read_line(
+            &mut std::io::BufReader::new(other.stdout.take().unwrap()),
+            &mut line,
+        )
+        .unwrap();
+        let (ok, _, stderr) = init_from(&repo, &file);
+        drop(other.stdin.take());
+        other.wait().unwrap();
+        assert!(!ok && stderr.contains("another program"), "{line}{stderr}");
+        assert!(!repo.join(".gfs").exists());
+    }
+
+    let (ok, _, stderr) = init_from(&repo, &file);
+    assert!(ok, "{stderr}");
+    let _teardown = Teardown {
+        repo: &repo,
+        replaced: Vec::new(),
+    };
+    let container = container_of(&repo).expect("init records a container");
+    assert_eq!(query(&container, "SELECT name FROM author"), "ada");
+    query(&container, "INSERT INTO author VALUES ('grace')");
+    let (ok, _, stderr) = cli_runner::gfs_commit(&repo, "from a file", None, None);
+    assert!(ok, "{stderr}");
+    assert_eq!(query(&container, "SELECT count(*) FROM author"), "2");
+    assert_eq!(std::fs::read(&file).unwrap(), before);
+}
+
 #[test]
 #[serial]
 fn duckdb_server_refuses_versions_without_stable_quack() {

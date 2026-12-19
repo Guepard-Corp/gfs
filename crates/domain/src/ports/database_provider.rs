@@ -799,7 +799,21 @@ impl dyn DatabaseProvider + '_ {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct DatabaseFile {
+    pub engine: &'static str,
+    pub name: &'static str,
+    pub magic_offset: u64,
+    pub magic: &'static [u8],
+    pub log_suffix: &'static str,
+    pub flush_command: &'static str,
+}
+
 pub trait ContainerProvider: Send + Sync {
+    fn database_file(&self) -> Option<DatabaseFile> {
+        None
+    }
+
     /// Extract version string from the definition's image (e.g. `postgres:16` → `"16"`).
     fn version_from_image(&self, definition: &ComputeDefinition) -> String {
         let without_digest = definition.image.split('@').next().unwrap_or_default();
