@@ -13,6 +13,7 @@ use std::process::Command;
 use gfs_domain::ports::database_provider::{ConnectionParams, DatabaseProvider, run_with_stdin};
 
 use crate::clickhouse::ClickhouseProvider;
+use crate::duckdb_server::DuckdbServerProvider;
 use crate::mysql::MysqlProvider;
 use crate::postgresql::PostgresqlProvider;
 use crate::sqlite::{self, SqliteProvider};
@@ -157,4 +158,14 @@ fn sqlite3_gets_the_sql_on_stdin_and_stops_at_the_first_error() {
     assert_eq!(seen.stdin, SQL, "the SQL did not arrive on stdin");
     assert_eq!(seen.args, ["-bail", db.to_str().unwrap()]);
     assert_eq!(seen.exit_code, Some(3));
+}
+
+#[test]
+fn duckdb_server_reads_the_sql_on_stdin_and_stops_at_its_first_error() {
+    let cmd = DuckdbServerProvider::new()
+        .query_client_command(&params(&[("QUACK_PASSWORD", PASSWORD)]), Some(SQL))
+        .expect("a client command");
+    let seen = through_a_stand_in(cmd, "GFS_QUACK_TOKEN");
+    assert_the_secrets_stay_off_the_command_line("duckdb", &seen);
+    assert!(seen.args.contains(&"-bail".to_string()), "{:?}", seen.args);
 }

@@ -68,6 +68,9 @@ jobs:
           GFS_POSTHOG_API_KEY: ${{ secrets.GFS_POSTHOG_API_KEY }}
         run: cargo build --locked --verbose --release
 
+      - name: Build the gfs-duckdb-server image
+        run: docker build -t gfs-duckdb-server:2.0 crates/extensions/duckdb-server
+
       # See pr.yml: the DuckDB 1.x compatibility tests need a real 1.x engine.
       - name: Install DuckDB 1.5.6 CLI
         run: |
