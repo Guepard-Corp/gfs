@@ -58,6 +58,9 @@ pub enum ComputeError {
 
     #[error("{0}")]
     NotAvailable(String),
+
+    #[error("{0}")]
+    StillStarting(String),
 }
 
 impl ComputeError {

@@ -33,7 +33,7 @@ use k8s_openapi::api::core::v1::{
     Volume, VolumeMount,
 };
 use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
-use k8s_openapi::apimachinery::pkg::apis::meta::v1::{LabelSelector, ObjectMeta};
+use k8s_openapi::apimachinery::pkg::apis::meta::v1::{LabelSelector, ObjectMeta, Time};
 use k8s_openapi::apimachinery::pkg::util::intstr::IntOrString;
 use kube::api::{AttachParams, DeleteParams, ListParams, Patch, PatchParams, PostParams};
 use kube::{Api, Client};
@@ -82,6 +82,68 @@ fn mount_blocker(message: &str, imported_pools: Option<&[String]>) -> Option<Mou
         Some(MountBlocker::PoolNotImported(pool.to_string()))
     }
 }
+
+#[derive(Debug, Clone)]
+struct PoolReport {
+    imported: Vec<String>,
+    updated_at: Option<Time>,
+}
+
+// A failure older than the pool report may describe a pool that was imported since.
+fn mount_blocker_among(
+    failures: &[(&str, Time)],
+    report: Option<&PoolReport>,
+) -> Option<MountBlocker> {
+    let blockers: Vec<MountBlocker> = failures
+        .iter()
+        .filter_map(|(message, seen)| {
+            let pools = report
+                .filter(|r| r.updated_at.as_ref().is_none_or(|updated| seen > updated))
+                .map(|r| r.imported.as_slice());
+            mount_blocker(message, pools)
+        })
+        .collect();
+    if blockers.contains(&MountBlocker::VolumeLost) {
+        Some(MountBlocker::VolumeLost)
+    } else {
+        blockers.into_iter().next()
+    }
+}
+
+fn pod_has_mounted_its_volumes(pod: &Pod) -> bool {
+    pod.status.as_ref().is_some_and(|status| {
+        status
+            .init_container_statuses
+            .iter()
+            .chain(status.container_statuses.iter())
+            .flatten()
+            .filter_map(|c| c.state.as_ref())
+            .any(|state| state.running.is_some() || state.terminated.is_some())
+    })
+}
+
+fn pod_is_coming_up(pod: &Pod, events: &[Event]) -> bool {
+    if pod.metadata.deletion_timestamp.is_some() || pod_container_broken(pod) {
+        return false;
+    }
+    let is_running = pod.status.as_ref().is_some_and(|status| {
+        status
+            .init_container_statuses
+            .iter()
+            .chain(status.container_statuses.iter())
+            .flatten()
+            .any(|c| c.restart_count == 0 && c.state.as_ref().is_some_and(|s| s.running.is_some()))
+    });
+    let latest_pull = events
+        .iter()
+        .filter(|e| matches!(e.reason.as_deref(), Some("Pulling" | "Pulled" | "Failed")))
+        .max_by_key(|e| e.last_timestamp.as_ref().map(|t| t.0));
+    is_running || latest_pull.is_some_and(|e| e.reason.as_deref() == Some("Pulling"))
+}
+
+const READY_WINDOW: std::time::Duration = std::time::Duration::from_secs(120);
+const START_CEILING: std::time::Duration = std::time::Duration::from_secs(900);
+
 const DEFAULT_PVC_SIZE_GI: &str = "1";
 /// How long a destroy waits for the OpenEBS ZFS driver to let go of a
 /// database's volumes. Normally a few seconds: its snapshots drain, then the
@@ -636,8 +698,43 @@ fn task_container_exit_code(pod: &Pod) -> Option<i32> {
 /// the client's 295 s write timeout, and without that timeout indefinitely.
 /// The command's own exit code is kept, and it runs in a subshell so an
 /// `exit` of its own cannot skip the drain.
+// Killed before its stdin closes: psql commits a cut upload it takes for complete.
 fn stdin_bounded_command(command: &str, len: u64) -> String {
-    format!("head -c {len} | {{\n(\n{command}\n)\nrc=$?\ncat >/dev/null\nexit $rc\n}}")
+    let job = format!("GFS_STDIN_JOB={}", uuid::Uuid::new_v4().simple());
+    format!(
+        r#"{{
+received=$(head -c {len} | tee /dev/fd/3 | wc -c)
+if [ "$received" -ne {len} ]; then
+echo "only $received of {len} input bytes arrived" >&2
+for pass in 1 2 3 4 5 6 7 8 9 10; do
+for process in /proc/[0-9]*; do
+grep -qs {job} "$process/environ" && kill -9 "${{process#/proc/}}" 2>/dev/null
+done
+sleep 0.1
+done
+fi
+}} 3>&1 | {{
+(
+export {job}
+{command}
+)
+rc=$?
+cat >/dev/null
+exit $rc
+}}"#
+    )
+}
+
+// A postmaster running as PID 1 restarts the server when it reaps an orphan killed by a signal.
+fn supervised_command(command: &str) -> String {
+    format!(
+        r#"gfs_job() {{
+{command}
+}}
+exec 4>&1
+rc=$(trap : HUP INT PIPE TERM; (gfs_job) >&4 4>&-; echo $? 2>/dev/null; exit 0)
+exit "${{rc:-1}}""#
+    )
 }
 
 /// Map a kube exec status-channel result to the command's real exit code.
@@ -645,15 +742,22 @@ fn stdin_bounded_command(command: &str, len: u64) -> String {
 /// kube reports a non-zero exit as `status = "Failure"` with an `ExitCode` cause
 /// carrying the numeric code; `status = "Success"` means 0. A `Failure` without
 /// an `ExitCode` cause is still a failure, so it maps to a conservative `1`. A
-/// missing status (the stream closed without a status frame) is treated as
-/// success. Without this, `gfs query` can't tell a failed SQL statement from an
-/// empty result — a hardcoded 0 would silently swallow the error.
+/// missing status is an error: the connection was lost, so the output may be cut.
+/// Without this, `gfs query` can't tell a failed SQL statement from an empty
+/// result — a hardcoded 0 would silently swallow the error.
 fn exit_code_from_exec_status(
     status: Option<k8s_openapi::apimachinery::pkg::apis::meta::v1::Status>,
-) -> i32 {
-    match status {
-        Some(s) if s.status.as_deref() == Some("Success") => 0,
-        Some(s) => s
+) -> Result<i32> {
+    let Some(status) = status else {
+        return Err(ComputeError::Internal(
+            "the connection to the pod was lost before the command ended; its output is \
+             incomplete and it may or may not have taken effect"
+                .to_string(),
+        ));
+    };
+    Ok(match status {
+        s if s.status.as_deref() == Some("Success") => 0,
+        s => s
             .details
             .as_ref()
             .and_then(|d| d.causes.as_ref())
@@ -665,8 +769,7 @@ fn exit_code_from_exec_status(
             .and_then(|c| c.message.as_deref())
             .and_then(|m| m.parse::<i32>().ok())
             .unwrap_or(1),
-        None => 0,
-    }
+    })
 }
 
 async fn fetch_task_pod_logs(pods: &kube::Api<Pod>, name: &str) -> String {
@@ -1770,6 +1873,37 @@ impl KubernetesCompute {
     /// still be Terminating while the new one is Pending; exec'ing into a
     /// not-ready pod fails the WebSocket upgrade with `400 Bad Request`.
     async fn wait_ready_pod_name(&self, instance: &str) -> Result<String> {
+        self.wait_ready_pod_name_up_to(instance, READY_WINDOW).await
+    }
+
+    async fn is_coming_up(&self, instance: &str) -> bool {
+        let lp = ListParams::default().labels(&format!("{INSTANCE_LABEL_KEY}={instance}"));
+        let Ok(pods) = self.api_pods().list(&lp).await else {
+            return false;
+        };
+        for pod in &pods.items {
+            let Some(name) = pod.metadata.name.as_deref() else {
+                continue;
+            };
+            let events = Api::<Event>::namespaced(self.client.clone(), &self.namespace)
+                .list(&ListParams::default().fields(&format!(
+                    "involvedObject.kind=Pod,involvedObject.name={name}"
+                )))
+                .await
+                .map(|list| list.items)
+                .unwrap_or_default();
+            if pod_is_coming_up(pod, &events) {
+                return true;
+            }
+        }
+        false
+    }
+
+    async fn wait_ready_pod_name_up_to(
+        &self,
+        instance: &str,
+        ceiling: std::time::Duration,
+    ) -> Result<String> {
         use std::time::Duration;
         // Fast-fail when no pod is coming, so the caller does not burn the full
         // deadline hanging and then get a misleading "not Ready" error: the
@@ -1805,7 +1939,6 @@ impl KubernetesCompute {
         // the current pods; ongoing events report each transition (including a
         // Ready-condition flip), so a pod that becomes ready after the watch
         // starts is delivered as an event rather than caught on the next tick.
-        // Bounded by the same 120s deadline.
         let find_ready = async {
             let mut pods: std::collections::HashMap<String, Pod> = std::collections::HashMap::new();
             let stream = watcher(api, config);
@@ -1881,12 +2014,32 @@ impl KubernetesCompute {
             }
         };
 
-        match tokio::time::timeout(Duration::from_secs(120), ready_or_lost).await {
-            Ok(result) => result,
-            Err(_) => Err(ComputeError::NotAvailable(format!(
-                "instance '{instance}' did not become ready within 120s{}",
+        tokio::pin!(ready_or_lost);
+        let mut waited = Duration::ZERO;
+        loop {
+            if let Ok(result) = tokio::time::timeout(READY_WINDOW, &mut ready_or_lost).await {
+                return result;
+            }
+            waited += READY_WINDOW;
+            let is_coming_up = self.is_coming_up(instance).await;
+            if is_coming_up && waited < ceiling {
+                tracing::info!(
+                    "instance '{instance}' is still starting after {}s{}",
+                    waited.as_secs(),
+                    self.describe_not_ready(instance).await
+                );
+                continue;
+            }
+            let message = format!(
+                "instance '{instance}' did not become ready within {}s{}",
+                waited.as_secs(),
                 self.describe_not_ready(instance).await
-            ))),
+            );
+            return Err(if is_coming_up {
+                ComputeError::StillStarting(message)
+            } else {
+                ComputeError::NotAvailable(message)
+            });
         }
     }
 
@@ -2272,6 +2425,9 @@ impl KubernetesCompute {
         else {
             return Ok(None);
         };
+        if pod_has_mounted_its_volumes(&pod) {
+            return Ok(None);
+        }
         let Some(pod_created) = pod.metadata.creation_timestamp else {
             return Ok(None);
         };
@@ -2281,44 +2437,36 @@ impl KubernetesCompute {
             )))
             .await
             .map_err(|e| ComputeError::Internal(format!("k8s event list failed: {e}")))?;
-        let messages: Vec<&str> = failed_mounts
+        let failures: Vec<(&str, Time)> = failed_mounts
             .items
             .iter()
-            .filter(|event| {
-                event
+            .filter_map(|event| {
+                let seen = event
                     .last_timestamp
                     .as_ref()
-                    .is_some_and(|seen| *seen >= pod_created)
+                    .filter(|s| **s >= pod_created)?;
+                Some((event.message.as_deref()?, seen.clone()))
             })
-            .filter_map(|event| event.message.as_deref())
             .collect();
         let node = pod.spec.as_ref().and_then(|spec| spec.node_name.as_deref());
-        let imported_pools = match node {
+        let report = match node {
             Some(node)
-                if messages
+                if failures
                     .iter()
-                    .any(|m| zfs_pool_of_missing_dataset(m).is_some()) =>
+                    .any(|(m, _)| zfs_pool_of_missing_dataset(m).is_some()) =>
             {
                 self.zfs_pools_on(node).await
             }
             _ => None,
         };
-        let blockers: Vec<MountBlocker> = messages
-            .iter()
-            .filter_map(|m| mount_blocker(m, imported_pools.as_deref()))
-            .collect();
-        Ok(if blockers.contains(&MountBlocker::VolumeLost) {
-            Some(MountBlocker::VolumeLost)
-        } else {
-            blockers.into_iter().next()
-        })
+        Ok(mount_blocker_among(&failures, report.as_ref()))
     }
 
     /// The pools the OpenEBS ZFS node agent reports imported on `node`, from its
     /// `ZFSNode` record, or `None` when there is no record to read. The agent
     /// rewrites that record when its pools change, checking every 60 s, so a pool
     /// that went away in the last minute may still be listed.
-    async fn zfs_pools_on(&self, node: &str) -> Option<Vec<String>> {
+    async fn zfs_pools_on(&self, node: &str) -> Option<PoolReport> {
         use kube::api::DynamicObject;
         use kube::core::{ApiResource, GroupVersionKind};
         let resource =
@@ -2331,13 +2479,21 @@ impl KubernetesCompute {
             .items
             .into_iter()
             .next()?;
+        let updated_at = record
+            .metadata
+            .managed_fields
+            .iter()
+            .flatten()
+            .filter_map(|f| f.time.clone())
+            .max();
         let pools = record.data.get("pools")?.as_array()?;
-        Some(
-            pools
+        Some(PoolReport {
+            imported: pools
                 .iter()
                 .filter_map(|pool| pool.get("name")?.as_str().map(str::to_string))
                 .collect(),
-        )
+            updated_at,
+        })
     }
 
     /// PVC names for an instance: the stable `{id}-data` plus any de-duplicated
@@ -2518,6 +2674,7 @@ impl KubernetesCompute {
         stdin: bool,
         bulk: bool,
     ) -> Result<kube::api::AttachedProcess> {
+        let command = supervised_command(command);
         let pod = self.wait_ready_pod_name(instance).await?;
         let mut ap = AttachParams::default()
             .container("db")
@@ -2550,7 +2707,7 @@ impl KubernetesCompute {
             match pods
                 .exec(
                     &pod,
-                    vec!["/bin/sh".to_string(), "-c".to_string(), command.to_string()],
+                    vec!["/bin/sh".to_string(), "-c".to_string(), command.clone()],
                     &ap,
                 )
                 .await
@@ -2746,7 +2903,7 @@ impl Compute for KubernetesCompute {
         // CrashLoopBackOff and then returned success — and everything built on
         // start, `gfs checkout` included, printed its tick and exited 0. A
         // timeout is not a success.
-        self.wait_ready_pod_name(&id.0).await?;
+        self.wait_ready_pod_name_up_to(&id.0, START_CEILING).await?;
         Ok(Self::instance_status_from_pod(id, self.get_pod(id).await?))
     }
 
@@ -2955,15 +3112,15 @@ impl Compute for KubernetesCompute {
     ) -> Result<ExecOutput> {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        let (command, input) = match stdin_from {
+        let (command, input, input_len) = match stdin_from {
             Some(path) => {
                 let file = tokio::fs::File::open(path)
                     .await
                     .map_err(ComputeError::Io)?;
                 let len = file.metadata().await.map_err(ComputeError::Io)?.len();
-                (stdin_bounded_command(command, len), Some(file))
+                (stdin_bounded_command(command, len), Some(file), len)
             }
-            None => (command.to_string(), None),
+            None => (command.to_string(), None, 0),
         };
         let mut attached = self
             .attach_db_shell(&id.0, &command, input.is_some(), true)
@@ -2982,8 +3139,14 @@ impl Compute for KubernetesCompute {
         let feed = async {
             let mut kept = None;
             if let (Some(mut file), Some(mut writer)) = (input, stdin) {
-                tokio::io::copy(&mut file, &mut writer).await?;
+                let sent = tokio::io::copy(&mut file, &mut writer).await?;
                 writer.flush().await?;
+                if sent != input_len {
+                    drop(writer);
+                    return Err(std::io::Error::other(format!(
+                        "the input file changed while it was sent ({sent} of {input_len} bytes)"
+                    )));
+                }
                 kept = Some(writer);
             }
             Ok::<_, std::io::Error>(kept)
@@ -3015,7 +3178,7 @@ impl Compute for KubernetesCompute {
         };
         let (fed, stdout, stderr) = tokio::join!(feed, drain_stdout, drain_stderr);
         let exit_code = match status {
-            Some(fut) => exit_code_from_exec_status(fut.await),
+            Some(fut) => exit_code_from_exec_status(fut.await)?,
             None => 1,
         };
         let fed = fed.map(drop);
@@ -3193,7 +3356,7 @@ impl KubernetesCompute {
         // `exit_code_from_exec_status`). Without it the caller (e.g. `gfs query`)
         // can't tell a failed SQL statement from an empty result.
         let exit_code = match status_fut {
-            Some(fut) => exit_code_from_exec_status(fut.await),
+            Some(fut) => exit_code_from_exec_status(fut.await)?,
             // No status channel at all (should not happen for a normal exec) —
             // treat as failure rather than a silent success.
             None => 1,
@@ -3469,6 +3632,86 @@ mod tests {
         assert_eq!(run("cat", b"abcdef", 3), (Some(0), "abc".to_string()));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_supervised_command_keeps_its_streams_and_its_exit_code() {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        for (command, code, stdout) in [
+            ("cat; exit 7", 7, "input"),
+            ("cat <<'X'\n)\nX", 0, ")\n"),
+            ("cat >/dev/null; echo ok # done", 0, "ok\n"),
+        ] {
+            let mut child = Command::new("/bin/sh")
+                .arg("-c")
+                .arg(super::supervised_command(command))
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let _ = child.stdin.take().unwrap().write_all(b"input");
+            let out = child.wait_with_output().unwrap();
+            assert_eq!(out.status.code(), Some(code), "{command}");
+            assert_eq!(String::from_utf8_lossy(&out.stdout), stdout, "{command}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn killing_the_exec_shell_leaves_its_command_a_parent_that_reaps_it() {
+        use std::process::{Command, Stdio};
+        let mut shell = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(super::supervised_command("sleep 30; true"))
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let children = |pid: u32| -> Vec<u32> {
+            std::fs::read_to_string(format!("/proc/{pid}/task/{pid}/children"))
+                .unwrap_or_default()
+                .split_whitespace()
+                .filter_map(|p| p.parse().ok())
+                .collect()
+        };
+        let first_child = |pid: u32| loop {
+            if let Some(child) = children(pid).first() {
+                break *child;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        let supervisor = first_child(shell.id());
+        let job = first_child(supervisor);
+        shell.kill().unwrap();
+        shell.wait().unwrap();
+        assert_eq!(children(supervisor), [job], "the supervisor must survive");
+        let _ = Command::new("kill")
+            .arg(first_child(job).to_string())
+            .status();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_command_whose_input_is_cut_short_is_killed_before_it_sees_the_end() {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        let mut child = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(super::stdin_bounded_command(
+                "sh -c 'cat >/dev/null; echo committed'",
+                1000,
+            ))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(b"partial").unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(!String::from_utf8_lossy(&out.stdout).contains("committed"));
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("only 7 of 1000"));
+    }
+
     use gfs_domain::ports::compute::ComputeResources;
 
     use super::*;
@@ -3661,6 +3904,87 @@ mod tests {
             Some(MountBlocker::PoolNotImported("zfspv-pool".to_string()))
         );
         assert_eq!(mount_blocker(MISSING_DATASET, None), None);
+    }
+
+    fn at(seconds: i64) -> Time {
+        serde_json::from_value(serde_json::json!(
+            chrono::DateTime::from_timestamp(1_766_000_000 + seconds, 0)
+                .unwrap()
+                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_mount_failure_from_before_the_pool_came_back_is_not_a_lost_volume() {
+        let back = PoolReport {
+            imported: vec!["zfspv-pool".to_string()],
+            updated_at: Some(at(100)),
+        };
+        assert_eq!(
+            mount_blocker_among(&[(MISSING_DATASET, at(90))], Some(&back)),
+            None
+        );
+        assert_eq!(
+            mount_blocker_among(&[(MISSING_DATASET, at(110))], Some(&back)),
+            Some(MountBlocker::VolumeLost)
+        );
+    }
+
+    #[test]
+    fn a_pod_whose_container_has_run_has_its_volumes() {
+        let pod = pending_pod(serde_json::json!({
+            "phase": "Running",
+            "containerStatuses": [{
+                "name": "db", "image": "i", "imageID": "", "ready": false, "restartCount": 0,
+                "state": { "running": {} }
+            }]
+        }));
+        assert!(pod_has_mounted_its_volumes(&pod));
+        assert!(!pod_has_mounted_its_volumes(&creating_pod()));
+    }
+
+    fn creating_pod() -> Pod {
+        pending_pod(serde_json::json!({
+            "phase": "Pending",
+            "containerStatuses": [{
+                "name": "db", "image": "i", "imageID": "", "ready": false, "restartCount": 0,
+                "state": { "waiting": { "reason": "ContainerCreating" } }
+            }]
+        }))
+    }
+
+    fn pod_event(reason: &str, seconds: i64) -> Event {
+        Event {
+            reason: Some(reason.to_string()),
+            last_timestamp: Some(at(seconds)),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_pod_pulling_its_image_is_coming_up_until_the_pull_ends() {
+        let pod = creating_pod();
+        let pulling = [pod_event("Scheduled", 0), pod_event("Pulling", 1)];
+        assert!(pod_is_coming_up(&pod, &pulling));
+        let failed = [pod_event("Pulling", 1), pod_event("Failed", 2)];
+        assert!(!pod_is_coming_up(&pod, &failed));
+        assert!(!pod_is_coming_up(&pod, &[pod_event("Scheduled", 0)]));
+    }
+
+    #[test]
+    fn a_container_that_crashed_is_not_coming_up() {
+        let running = |restarts: i32| {
+            pending_pod(serde_json::json!({
+                "phase": "Running",
+                "containerStatuses": [{
+                    "name": "db", "image": "i", "imageID": "", "ready": false,
+                    "restartCount": restarts, "state": { "running": {} }
+                }]
+            }))
+        };
+        assert!(pod_is_coming_up(&running(0), &[]));
+        assert!(!pod_is_coming_up(&running(1), &[]));
     }
 
     use gfs_domain::ports::compute::EnvVar;
@@ -5314,7 +5638,7 @@ mod tests {
             status: Some("Success".to_string()),
             ..Default::default()
         };
-        assert_eq!(exit_code_from_exec_status(Some(ok)), 0);
+        assert_eq!(exit_code_from_exec_status(Some(ok)).unwrap(), 0);
     }
 
     #[test]
@@ -5322,11 +5646,11 @@ mod tests {
         // A failed SQL statement must surface its real non-zero code, not a
         // hardcoded 0 that would make `gfs query` look like an empty success.
         assert_eq!(
-            exit_code_from_exec_status(Some(failure_status(Some("2")))),
+            exit_code_from_exec_status(Some(failure_status(Some("2")))).unwrap(),
             2
         );
         assert_eq!(
-            exit_code_from_exec_status(Some(failure_status(Some("137")))),
+            exit_code_from_exec_status(Some(failure_status(Some("137")))).unwrap(),
             137
         );
     }
@@ -5334,14 +5658,15 @@ mod tests {
     #[test]
     fn exec_exit_code_failure_without_cause_defaults_nonzero() {
         // A Failure with no ExitCode cause is still a failure → conservative 1.
-        assert_eq!(exit_code_from_exec_status(Some(failure_status(None))), 1);
+        assert_eq!(
+            exit_code_from_exec_status(Some(failure_status(None))).unwrap(),
+            1
+        );
     }
 
     #[test]
-    fn exec_exit_code_none_status_is_zero() {
-        // The stream closed without a status frame → treat as success, matching
-        // the exec path's fallback.
-        assert_eq!(exit_code_from_exec_status(None), 0);
+    fn a_command_whose_exit_status_never_arrived_is_an_error() {
+        assert!(exit_code_from_exec_status(None).is_err());
     }
 
     #[test]

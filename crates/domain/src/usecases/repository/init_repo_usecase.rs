@@ -9,13 +9,14 @@ use crate::utils::current_user;
 use crate::utils::data_dir;
 
 use super::startup_probes::wait_until_healthy;
-use crate::model::config::{EnvironmentConfig, GfsConfig, RuntimeConfig};
+use crate::model::config::{EnvironmentConfig, GfsConfig, RuntimeConfig, is_kubernetes_provider};
 use crate::ports::compute::{
     Compute, ComputeDefinition, ComputeError, ComputeResources, InstanceId, RuntimeDescriptor,
     StartOptions, VolumeSeed,
 };
 use crate::ports::database_provider::DatabaseProviderRegistry;
 use crate::ports::repository::{Repository, RepositoryError};
+use crate::repo_utils::repo_layout;
 
 // ---------------------------------------------------------------------------
 // Error
@@ -355,6 +356,23 @@ impl<R: DatabaseProviderRegistry> InitRepositoryUseCase<R> {
         let Some(provider) = database_provider else {
             return Ok(());
         };
+        let pre_existing = match (provision.instance_name.as_deref(), self.compute.as_ref()) {
+            (Some(name), Some(compute)) => {
+                let id = InstanceId(name.to_string());
+                match compute.status(&id).await {
+                    Err(ComputeError::NotFound(_)) => None,
+                    Ok(status) if status.state == crate::ports::compute::InstanceState::Unknown => {
+                        match compute.instance_epoch(&id).await {
+                            Ok(None) => None,
+                            Ok(Some(_)) | Err(_) => Some(id),
+                        }
+                    }
+                    Ok(_) | Err(_) => Some(id),
+                }
+            }
+            _ => None,
+        };
+        let is_clone = provision.labels.get("gfs.role").map(String::as_str) == Some("clone");
         let mut provisioned = None;
         let deployed = self
             .deploy_database(
@@ -371,7 +389,20 @@ impl<R: DatabaseProviderRegistry> InitRepositoryUseCase<R> {
             .await;
         match deployed {
             Ok(()) => Ok(()),
-            Err(cause) => Err(self.roll_back(&path, provisioned, cause).await),
+            Err(cause @ InitRepoError::Compute(ComputeError::StillStarting(_))) if !is_clone => {
+                Err(InitRepoError::LeftBehind {
+                    cause: Box::new(cause),
+                    leftover: format!(
+                        "the database is still starting, so it and its repository were kept: \
+                         follow it with `gfs status`, or run `gfs destroy` in {} to give up",
+                        path.display()
+                    ),
+                })
+            }
+            Err(cause) => {
+                let created = provisioned.filter(|id| Some(id) != pre_existing.as_ref());
+                Err(self.roll_back(&path, created, cause).await)
+            }
         }
     }
 
@@ -685,9 +716,15 @@ impl<R: DatabaseProviderRegistry> InitRepositoryUseCase<R> {
             runtime_version: runtime.version,
             container_name: id.0.clone(),
         };
+        let data_volume = is_kubernetes_provider(&runtime.runtime_provider)
+            .then(|| format!("{}-data", runtime.container_name));
         self.repository
             .update_runtime_config(repo_path, runtime)
             .await?;
+        if let Some(volume) = data_volume {
+            repo_layout::update_project_mount_point(repo_path, volume)
+                .map_err(|e| RepositoryError::Internal(e.to_string()))?;
+        }
 
         // Started only once the repository names the instance. Provisioning has
         // already created it (on Kubernetes, a StatefulSet and its PVC), so a start
@@ -928,6 +965,7 @@ mod tests {
         exec_stdout: Option<String>,
         /// Whether `start` fails, as a Kubernetes API timeout fails it.
         start_fails: bool,
+        still_starting: bool,
         /// How many times the `ready` startup probe fails before it succeeds.
         probe_failures: u32,
         /// How many times the `ready` startup probe has run.
@@ -956,11 +994,25 @@ mod tests {
         ) -> crate::ports::compute::Result<InstanceId> {
             Ok(InstanceId("mock-seeded".into()))
         }
+        async fn describe_runtime(&self) -> crate::ports::compute::Result<RuntimeDescriptor> {
+            Ok(RuntimeDescriptor {
+                provider: if self.still_starting {
+                    "kubernetes"
+                } else {
+                    "docker"
+                }
+                .into(),
+                version: "24".into(),
+            })
+        }
         async fn start(
             &self,
             id: &InstanceId,
             _: StartOptions,
         ) -> crate::ports::compute::Result<InstanceStatus> {
+            if self.still_starting {
+                return Err(ComputeError::StillStarting("pulling the image".into()));
+            }
             if self.start_fails {
                 return Err(ComputeError::Internal("k8s pod list failed".into()));
             }
@@ -2101,6 +2153,103 @@ mod tests {
             .expect_err("the start fails");
 
         assert_eq!(*compute.removed.lock().unwrap(), ["mock"]);
+    }
+
+    #[tokio::test]
+    async fn a_database_still_starting_is_kept_with_its_repository() {
+        let dir = tempfile::tempdir().unwrap();
+        let compute = Arc::new(MockCompute {
+            still_starting: true,
+            ..Default::default()
+        });
+        let usecase = InitRepositoryUseCase::new(
+            Arc::new(GfsRepository::new()),
+            Some(compute.clone()),
+            Arc::new(MockRegistry { probes: &[] }),
+        );
+
+        let error = init_postgres_17(&usecase, dir.path())
+            .await
+            .expect_err("the database is not ready");
+
+        assert!(compute.removed.lock().unwrap().is_empty());
+        assert!(dir.path().join(".gfs").exists());
+        assert!(error.to_string().contains("gfs status"), "{error}");
+        assert_eq!(
+            GfsConfig::load(dir.path()).unwrap().mount_point.as_deref(),
+            Some("mock-data"),
+            "commits made once the database is up need its data volume"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_clone_still_starting_is_removed_because_its_data_was_never_copied() {
+        let dir = tempfile::tempdir().unwrap();
+        let compute = Arc::new(MockCompute {
+            still_starting: true,
+            ..Default::default()
+        });
+        let usecase = InitRepositoryUseCase::new(
+            Arc::new(GfsRepository::new()),
+            Some(compute.clone()),
+            Arc::new(MockRegistry { probes: &[] }),
+        );
+        let provision = ProvisionSpec {
+            labels: [("gfs.role".to_string(), "clone".to_string())].into(),
+            ..Default::default()
+        };
+
+        usecase
+            .run(
+                dir.path().to_path_buf(),
+                None,
+                Some("postgres".into()),
+                Some("17".into()),
+                None,
+                DatabaseCredentials::default(),
+                None,
+                None,
+                provision,
+            )
+            .await
+            .expect_err("the database is not ready");
+
+        assert_eq!(*compute.removed.lock().unwrap(), ["mock"]);
+        assert!(!dir.path().join(".gfs").exists());
+    }
+
+    #[tokio::test]
+    async fn a_failed_init_never_removes_an_instance_that_already_existed() {
+        let dir = tempfile::tempdir().unwrap();
+        let compute = Arc::new(MockCompute {
+            start_fails: true,
+            ..Default::default()
+        });
+        let usecase = InitRepositoryUseCase::new(
+            Arc::new(GfsRepository::new()),
+            Some(compute.clone()),
+            Arc::new(MockRegistry { probes: &[] }),
+        );
+
+        usecase
+            .run(
+                dir.path().to_path_buf(),
+                None,
+                Some("postgres".into()),
+                Some("17".into()),
+                None,
+                DatabaseCredentials::default(),
+                None,
+                None,
+                ProvisionSpec {
+                    instance_name: Some("mock".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect_err("the start fails");
+
+        assert!(compute.removed.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
