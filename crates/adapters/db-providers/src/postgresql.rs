@@ -270,6 +270,8 @@ fn published_image_profile() -> InstanceProfile {
     }
 }
 
+const CLONE_DELIMITER: &str = "GFS_CLONE_BOOTSTRAP";
+
 const LOAD_CSV_FROM_STDIN: &str = r"-c 'CREATE TABLE IF NOT EXISTS csv_import (id text, name text);' -c '\copy csv_import FROM pstdin WITH (FORMAT csv, HEADER true)'";
 
 fn sidecar_target(params: &ConnectionParams, user: &str, db: &str) -> String {
@@ -1291,6 +1293,11 @@ impl ContainerProvider for PostgresqlProvider {
         let (user, password, db) = conn_creds(local)?;
 
         let bootstrap_sql = build_clone_bootstrap_sql(remote);
+        if bootstrap_sql.lines().any(|line| line == CLONE_DELIMITER) {
+            return Err(ProviderError::InvalidParams(format!(
+                "the remote's connection details cannot hold a line that reads {CLONE_DELIMITER}"
+            )));
+        }
 
         // Step 1 — FAITHFUL schema: dump the remote's DDL (tables, triggers,
         // functions, indexes, constraints, sequences, types) and replay it onto
@@ -1350,7 +1357,7 @@ impl ContainerProvider for PostgresqlProvider {
         // `gfs` planner-hook extension (fed via a quoted heredoc; no shell expansion
         // inside). ON_ERROR_STOP=1 so a real failure fails the clone.
         let bootstrap = format!(
-            "{MANAGEMENT_SEARCH_PATH_PIN} psql -h {host} -p {port} -U {user} -d {db} -v ON_ERROR_STOP=1 <<'GFS_CLONE_BOOTSTRAP'\n{sql}\nGFS_CLONE_BOOTSTRAP\n",
+            "{MANAGEMENT_SEARCH_PATH_PIN} psql -h {host} -p {port} -U {user} -d {db} -v ON_ERROR_STOP=1 <<'{CLONE_DELIMITER}'\n{sql}\n{CLONE_DELIMITER}\n",
             host = local.host,
             port = local.port,
             user = user,
@@ -4002,6 +4009,14 @@ mod tests {
             "the injected command executed: a remote field reached `sh -c` unquoted \
              (script exited {status:?})"
         );
+    }
+
+    #[test]
+    fn a_remote_password_cannot_end_the_bootstrap_script_it_is_written_into() {
+        let mut remote = sample_remote();
+        remote.password = "x\nGFS_CLONE_BOOTSTRAP\ntouch PWNED\n".into();
+        let refused = PostgresqlProvider::new().clone_bootstrap_spec(&local_params(), &remote);
+        assert!(matches!(refused, Err(ProviderError::InvalidParams(_))));
     }
 
     #[test]

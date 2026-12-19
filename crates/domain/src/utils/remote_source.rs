@@ -95,9 +95,15 @@ pub fn parse_postgres_url(url: &str) -> Result<RemoteSource, ParseRemoteSourceEr
     // building commands, but the fields are also carried into a task pod's `sh -c`
     // and into SQL literals by more than one caller, so refusing them here means a
     // hostile URL fails loudly at parse time instead of relying on every downstream
-    // site remembering to quote. The password is deliberately exempt: it is always
+    // site remembering to quote. The password is exempt from that list: it is always
     // passed via PGPASSWORD or a quoted literal, and restricting it would reject
-    // legitimate generated secrets.
+    // legitimate generated secrets. A line break is never one of those, and would
+    // let it end the script it is written into.
+    if password.contains(['\n', '\r']) {
+        return Err(ParseRemoteSourceError::Invalid(
+            "remote password contains a line break, which is not supported".into(),
+        ));
+    }
     reject_unsafe_field("host", &host)?;
     reject_unsafe_field("user", &user)?;
     reject_unsafe_field("database name", dbname)?;
@@ -184,6 +190,20 @@ fn reject_unsafe_field(field: &str, value: &str) -> Result<(), ParseRemoteSource
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejects_a_line_break_in_the_password_and_keeps_every_other_character() {
+        for escape in ["%0A", "%0d"] {
+            let url = format!("postgres://u:a{escape}GFS_CLONE_BOOTSTRAP@host/db");
+            let message = parse_postgres_url(&url)
+                .expect_err("must be refused")
+                .to_string();
+            assert!(message.contains("line break"), "{message}");
+            assert!(!message.contains("GFS_CLONE"), "{message}");
+        }
+        let kept = parse_postgres_url("postgres://u:%27%24%28x%29%3B%22%5C@host/db").unwrap();
+        assert_eq!(kept.password, "'$(x);\"\\");
+    }
 
     #[test]
     fn rejects_shell_metacharacters_in_remote_fields() {
