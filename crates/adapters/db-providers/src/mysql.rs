@@ -691,7 +691,7 @@ impl ContainerProvider for MysqlProvider {
             "sql" => Ok(ImportSpec {
                 definition: self.tool_sidecar(params, "/data"),
                 command: format!(
-                    "mysql {target} < {}",
+                    "mysql --binary-mode {target} < {}",
                     shell_single_quote(&format!("/data/{input_filename}"))
                 ),
                 input_filename: input_filename.to_string(),
@@ -709,7 +709,7 @@ impl ContainerProvider for MysqlProvider {
         // The same client and semantics as the sidecar, the file on stdin.
         match format {
             "sql" => Ok(Some(InInstanceImport {
-                command: format!("{IN_INSTANCE_CLIENT} mysql {IN_INSTANCE_TARGET}"),
+                command: format!("{IN_INSTANCE_CLIENT} mysql --binary-mode {IN_INSTANCE_TARGET}"),
                 on_failure: FailedImport::KeepsWhatWasLoaded,
             })),
             other => Err(ProviderError::UnsupportedFormat(other.to_string())),
@@ -804,6 +804,7 @@ impl ContainerProvider for MysqlProvider {
         // database with no tables. The DDL dump stays best effort (`|| true`).
         let command = format!(
             r#"set -e
+export MYSQL_PWD="${{MYSQL_ROOT_PASSWORD:-$MYSQL_PWD}}"
 echo "GFS_SCHEMA_VERSION"
 mysql -N -e "SELECT version();" {target}
 echo "GFS_SCHEMA_SCHEMAS"
@@ -871,7 +872,9 @@ mod tests {
         let p = MysqlProvider::new();
         let import = p.import_in_instance("sql", "seed.sql").unwrap().unwrap();
         assert!(
-            import.command.contains("mysql -h 127.0.0.1 -u root"),
+            import
+                .command
+                .contains("mysql --binary-mode -h 127.0.0.1 -u root"),
             "{}",
             import.command
         );
@@ -1449,6 +1452,68 @@ mod tests {
         assert!(!spec.command.contains("mysqldump"));
         assert!(spec.command.contains("< '/data/import.sql'"));
         assert_eq!(spec.input_filename, "import.sql");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn schema_extraction_logs_in_with_the_password_of_the_container_it_runs_in() {
+        use std::os::unix::fs::PermissionsExt;
+        let bin = tempfile::tempdir().unwrap();
+        for tool in ["mysql", "mysqldump"] {
+            let path = bin.path().join(tool);
+            std::fs::write(&path, "#!/bin/sh\necho \"login:$MYSQL_PWD\"\n").unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let params = ConnectionParams {
+            host: "127.0.0.1".into(),
+            port: 3306,
+            env: vec![("MYSQL_ROOT_PASSWORD".into(), "pw".into())],
+        };
+        let spec = MysqlProvider::new()
+            .schema_extraction_spec(&params)
+            .unwrap()
+            .unwrap();
+        for variable in ["MYSQL_ROOT_PASSWORD", "MYSQL_PWD"] {
+            let out = std::process::Command::new("sh")
+                .args(["-c", &spec.command])
+                .env_remove("MYSQL_PWD")
+                .env_remove("MYSQL_ROOT_PASSWORD")
+                .env(variable, "pw")
+                .env(
+                    "PATH",
+                    format!(
+                        "{}:{}",
+                        bin.path().display(),
+                        std::env::var("PATH").unwrap_or_default()
+                    ),
+                )
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert_eq!(
+                stdout.matches("login:pw").count(),
+                5,
+                "{variable}: {stdout}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_imported_dump_cannot_run_client_commands() {
+        let provider = MysqlProvider::new();
+        let params = ConnectionParams {
+            host: "h".into(),
+            port: 3306,
+            env: vec![],
+        };
+        let sidecar = provider.import_spec(&params, "sql", "a.sql").unwrap();
+        let in_instance = provider
+            .import_in_instance("sql", "a.sql")
+            .unwrap()
+            .unwrap();
+        for command in [sidecar.command, in_instance.command] {
+            assert!(command.contains("mysql --binary-mode "), "{command}");
+        }
     }
 
     #[test]
