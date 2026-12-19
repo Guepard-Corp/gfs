@@ -221,3 +221,57 @@ async fn zfs_adapter_round_trip_on_a_real_pool() {
     }
     destroy(&src_ds);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_workspace_dataset_is_replaced_restored_and_removed_on_a_real_pool() {
+    use gfs_domain::repo_utils::workspace_tree::{remove_workspace_tree, set_aside};
+
+    let Ok(pool) = std::env::var("GFS_ZFS_TEST_POOL") else {
+        eprintln!("skipping: set GFS_ZFS_TEST_POOL=<scratch pool> to run");
+        return;
+    };
+    let repo_ds = format!("{pool}/itws{}", std::process::id());
+    let gfs_dir = PathBuf::from(format!("/{repo_ds}/.gfs"));
+    let workspace = gfs_dir.join("workspaces/main/0/data");
+    let create = |leaf: &str| {
+        zfs(&[
+            "create",
+            "-o",
+            &format!("mountpoint={}", workspace.display()),
+            &format!("{repo_ds}/{leaf}"),
+        ])
+        .expect("create a workspace dataset");
+    };
+    zfs(&["create", &repo_ds]).expect("create the repository dataset");
+    create("gfsws-1-1");
+    std::fs::write(workspace.join("row"), "committed").unwrap();
+    zfs(&["snapshot", &format!("{repo_ds}/gfsws-1-1@{HASH1}")]).unwrap();
+
+    let aside = set_aside(&gfs_dir, &workspace).expect("set aside");
+    assert!(!workspace.join("row").exists());
+    create("gfsco-1-2");
+    aside.restore().expect("restore");
+    assert_eq!(
+        std::fs::read_to_string(workspace.join("row")).unwrap(),
+        "committed"
+    );
+
+    let busy = std::fs::File::open(workspace.join("row")).unwrap();
+    set_aside(&gfs_dir, &workspace).expect_err("a workspace in use must be refused");
+    assert_eq!(
+        std::fs::read_to_string(workspace.join("row")).unwrap(),
+        "committed",
+        "a refused workspace keeps its data"
+    );
+    drop(busy);
+
+    let branch = gfs_dir.join("workspaces/main");
+    remove_workspace_tree(&gfs_dir, &branch).expect("remove");
+    assert!(!branch.exists());
+    let datasets = zfs(&["list", "-H", "-r", "-o", "name", &repo_ds]).unwrap();
+    assert!(!datasets.contains("gfsco-1-2"), "{datasets}");
+    let kept = zfs(&["list", "-H", "-t", "snapshot", "-r", "-o", "name", &repo_ds]).unwrap();
+    assert!(kept.contains(HASH1), "the commit's snapshot must survive");
+
+    zfs(&["destroy", "-r", &repo_ds]).unwrap();
+}

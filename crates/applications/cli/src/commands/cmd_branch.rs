@@ -280,7 +280,11 @@ fn delete_branch(repo_path: &std::path::Path, name: &str, json_output: bool) -> 
             .args(["-R", "u+w"])
             .arg(&workspace)
             .output();
-        std::fs::remove_dir_all(&workspace).with_context(|| {
+        gfs_domain::repo_utils::workspace_tree::remove_workspace_tree(
+            &repo_path.join(gfs_domain::model::layout::GFS_DIR),
+            &workspace,
+        )
+        .with_context(|| {
             format!(
                 "branch ref '{}' was deleted but its workspace at '{}' could not be removed; \
                  remove it before creating a branch of the same name",

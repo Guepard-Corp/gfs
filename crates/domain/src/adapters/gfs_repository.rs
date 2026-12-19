@@ -17,7 +17,7 @@ use crate::model::config::{EnvironmentConfig, GfsConfig, RuntimeConfig, UserConf
 use crate::model::errors::RepoError;
 use crate::model::layout::{GFS_DIR, OBJECTS_DIR, SNAPSHOTS_DIR, WORKSPACES_DIR};
 use crate::ports::repository::{LogOptions, RemoteOptions, Repository, RepositoryError, Result};
-use crate::repo_utils::{durable_write, repo_layout};
+use crate::repo_utils::{durable_write, repo_layout, workspace_tree};
 use crate::utils::hash::hash_commit;
 
 fn map_err(e: RepoError) -> RepositoryError {
@@ -523,6 +523,33 @@ fn ensure_workspace_dataset(path: &Path) -> std::io::Result<()> {
     ])
 }
 
+#[cfg(target_os = "linux")]
+fn copy_then_swap(ws: &Path, staging: &Path, kept: &Path, new_ds: &str) -> std::io::Result<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    fs::set_permissions(staging, fs::Permissions::from_mode(0o700))?;
+    copy_dir_all(ws, staging)?;
+    let meta = fs::metadata(ws)?;
+    fs::set_permissions(staging, meta.permissions())?;
+    std::os::unix::fs::chown(staging, Some(meta.uid()), Some(meta.gid()))?;
+    let files =
+        |dir: &Path| repo_layout::collect_file_entries(dir, "").map_err(std::io::Error::other);
+    if files(ws)? != files(staging)? {
+        return Err(std::io::Error::other(format!(
+            "'{}' changed while it was copied; nothing was moved",
+            ws.display()
+        )));
+    }
+    fs::rename(ws, kept)?;
+    if let Err(e) = zfs_ok(&["set", &format!("mountpoint={}", ws.display()), new_ds]) {
+        let _ = zfs_ok(&["destroy", new_ds]);
+        let _ = fs::remove_dir(ws);
+        fs::rename(kept, ws)?;
+        return Err(e);
+    }
+    Ok(())
+}
+
 /// Move the active workspace of the repository at `repo_path` onto its own
 /// ZFS dataset, so its commits become ZFS snapshots and branches made from
 /// them get datasets too. The database must be stopped.
@@ -533,8 +560,6 @@ fn ensure_workspace_dataset(path: &Path) -> std::io::Result<()> {
 /// whose path is returned.
 #[cfg(target_os = "linux")]
 pub fn move_workspace_onto_zfs_dataset(repo_path: &Path) -> std::io::Result<PathBuf> {
-    use std::os::unix::fs::MetadataExt;
-
     let ws =
         repo_layout::get_active_workspace_data_dir(repo_path).map_err(std::io::Error::other)?;
     if zfs_dataset_rooted_at(&ws).is_some() {
@@ -565,24 +590,12 @@ pub fn move_workspace_onto_zfs_dataset(repo_path: &Path) -> std::io::Result<Path
         &format!("mountpoint={}", staging.display()),
         &new_ds,
     ])?;
-    copy_dir_all(&ws, &staging)?;
-    let meta = fs::metadata(&ws)?;
-    fs::set_permissions(&staging, meta.permissions())?;
-    std::os::unix::fs::chown(&staging, Some(meta.uid()), Some(meta.gid()))?;
-    let files =
-        |dir: &Path| repo_layout::collect_file_entries(dir, "").map_err(std::io::Error::other);
-    if files(&ws)? != files(&staging)? {
-        return Err(std::io::Error::other(format!(
-            "the copy in '{}' (dataset {new_ds}) differs from '{}'; nothing was moved",
-            staging.display(),
-            ws.display()
-        )));
+    let moved = copy_then_swap(&ws, &staging, &kept, &new_ds);
+    if moved.is_err() {
+        let _ = zfs_ok(&["destroy", &new_ds]);
+        let _ = fs::remove_dir(&staging);
     }
-    fs::rename(&ws, &kept)?;
-    if let Err(e) = zfs_ok(&["set", &format!("mountpoint={}", ws.display()), &new_ds]) {
-        fs::rename(&kept, &ws)?;
-        return Err(e);
-    }
+    moved?;
     Ok(kept)
 }
 
@@ -782,6 +795,76 @@ fn clear_read_only(path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+fn refuse_a_snapshot_linked_elsewhere(snapshots: &Path, snapshot_dir: &Path) -> Result<()> {
+    let (Ok(root), Ok(target)) = (fs::canonicalize(snapshots), fs::canonicalize(snapshot_dir))
+    else {
+        return Ok(());
+    };
+    if target.starts_with(&root) {
+        Ok(())
+    } else {
+        Err(RepositoryError::Internal(format!(
+            "snapshot '{}' is a link to '{}', outside the repository; refusing to restore it",
+            snapshot_dir.display(),
+            target.display()
+        )))
+    }
+}
+
+fn restore_workspace(repo: &Path, commit_hash: &str, workspace_path: &Path) -> Result<()> {
+    let commit = repo_layout::get_commit_from_hash(repo, commit_hash).map_err(map_err)?;
+    let snapshot_hash = commit.snapshot_hash;
+    let snapshot_dir = match repo_layout::split_stored_hash("snapshot_hash", &snapshot_hash) {
+        Ok((prefix, rest)) => repo
+            .join(GFS_DIR)
+            .join(SNAPSHOTS_DIR)
+            .join(prefix)
+            .join(rest),
+        // Only an empty hash, a commit that records no snapshot, gets here:
+        // any other bad value was refused above, before the removal.
+        Err(_) => PathBuf::new(),
+    };
+
+    tracing::info!(
+        "Checkout: snapshot_dir={:?}, exists={}",
+        snapshot_dir,
+        snapshot_dir.exists()
+    );
+    if snapshot_dir.exists() && snapshot_dir.is_dir() {
+        tracing::info!("Checkout: populating workspace from snapshot...");
+        restore_workspace_from_snapshot(&snapshot_dir, workspace_path)
+            .map_err(RepositoryError::Io)?;
+        tracing::info!("Checkout: workspace created");
+    } else if snapshot_hash.is_empty() || restore_is_not_filesystem_based(repo) {
+        // Two legitimate cases: a commit that records no snapshot at
+        // all, and the k8s runtime, where the real restore is a PVC
+        // VolumeSnapshot rather than a filesystem one. Seed an empty
+        // workspace.
+        tracing::debug!(
+            "Checkout: no filesystem snapshot for this workspace; seeding empty workspace"
+        );
+        create_empty_workspace(workspace_path).map_err(RepositoryError::Io)?;
+    } else {
+        // The commit NAMES a snapshot and it is not there. Seeding an
+        // empty workspace here reported success and handed over an
+        // empty database: `schema show` still printed the real DDL, so
+        // only a query noticed, and a commit taken from that state
+        // recorded the emptiness as a legitimate breaking change —
+        // `schema diff` called it a table drop. Snapshots are the bulky
+        // part of a repository and the first thing a partial copy or a
+        // careless backup leaves out.
+        return Err(RepositoryError::Internal(format!(
+            "commit {} refers to snapshot {} but '{}' does not exist. Its data cannot \
+             be restored, so this checkout would silently hand you an empty database. \
+             If the repository was copied, copy .gfs/snapshots as well",
+            &commit_hash[..7.min(commit_hash.len())],
+            &snapshot_hash[..7.min(snapshot_hash.len())],
+            snapshot_dir.display()
+        )));
+    }
+    Ok(())
+}
+
 /// Concrete implementation of [`Repository`] backed by the GFS on-disk layout.
 #[derive(Debug, Default)]
 pub struct GfsRepository;
@@ -852,7 +935,7 @@ impl Repository for GfsRepository {
     }
 
     async fn discard(&self, path: &Path) -> Result<()> {
-        std::fs::remove_dir_all(path.join(GFS_DIR)).map_err(RepositoryError::Io)
+        workspace_tree::remove_store(&path.join(GFS_DIR)).map_err(RepositoryError::Io)
     }
 
     async fn get_workspace_data_dir_for_head(&self, repo: &Path) -> Result<PathBuf> {
@@ -1050,11 +1133,9 @@ impl Repository for GfsRepository {
                 // below, but the restore still splits this hash after the removal.
                 let (prefix, rest) = repo_layout::split_stored_hash("snapshot_hash", snapshot_hash)
                     .map_err(map_err)?;
-                let snapshot_dir = repo
-                    .join(GFS_DIR)
-                    .join(SNAPSHOTS_DIR)
-                    .join(prefix)
-                    .join(rest);
+                let snapshots = repo.join(GFS_DIR).join(SNAPSHOTS_DIR);
+                let snapshot_dir = snapshots.join(prefix).join(rest);
+                refuse_a_snapshot_linked_elsewhere(&snapshots, &snapshot_dir)?;
                 if !restore_is_not_filesystem_based(&repo) && !snapshot_dir.is_dir() {
                     return Err(RepositoryError::Internal(format!(
                         "commit {} refers to snapshot {} but '{}' does not exist. Its data \
@@ -1069,65 +1150,21 @@ impl Repository for GfsRepository {
             }
         }
 
+        let set_aside = workspace_tree::set_aside(&repo.join(GFS_DIR), &workspace_path)
+            .map_err(RepositoryError::Io)?;
         if workspace_path.exists() {
             // Files restored from a snapshot carry its read-only bits, which
             // `remove_dir_all` will not override.
             let _ = set_workspace_dir_permissions(&workspace_path);
             fs::remove_dir_all(&workspace_path).map_err(RepositoryError::Io)?;
         }
-        {
-            let commit = repo_layout::get_commit_from_hash(&repo, &commit_hash).map_err(map_err)?;
-            let snapshot_hash = commit.snapshot_hash;
-            let snapshot_dir = match repo_layout::split_stored_hash("snapshot_hash", &snapshot_hash)
-            {
-                Ok((prefix, rest)) => repo
-                    .join(GFS_DIR)
-                    .join(SNAPSHOTS_DIR)
-                    .join(prefix)
-                    .join(rest),
-                // Only an empty hash, a commit that records no snapshot, gets here:
-                // any other bad value was refused above, before the removal.
-                Err(_) => PathBuf::new(),
-            };
-
-            tracing::info!(
-                "Checkout: snapshot_dir={:?}, exists={}",
-                snapshot_dir,
-                snapshot_dir.exists()
-            );
-            if snapshot_dir.exists() && snapshot_dir.is_dir() {
-                tracing::info!("Checkout: populating workspace from snapshot...");
-                restore_workspace_from_snapshot(&snapshot_dir, &workspace_path)
-                    .map_err(RepositoryError::Io)?;
-                tracing::info!("Checkout: workspace created");
-            } else if snapshot_hash.is_empty() || restore_is_not_filesystem_based(&repo) {
-                // Two legitimate cases: a commit that records no snapshot at
-                // all, and the k8s runtime, where the real restore is a PVC
-                // VolumeSnapshot rather than a filesystem one. Seed an empty
-                // workspace.
-                tracing::debug!(
-                    "Checkout: no filesystem snapshot for this workspace; seeding empty workspace"
-                );
-                create_empty_workspace(&workspace_path).map_err(RepositoryError::Io)?;
-            } else {
-                // The commit NAMES a snapshot and it is not there. Seeding an
-                // empty workspace here reported success and handed over an
-                // empty database: `schema show` still printed the real DDL, so
-                // only a query noticed, and a commit taken from that state
-                // recorded the emptiness as a legitimate breaking change —
-                // `schema diff` called it a table drop. Snapshots are the bulky
-                // part of a repository and the first thing a partial copy or a
-                // careless backup leaves out.
-                return Err(RepositoryError::Internal(format!(
-                    "commit {} refers to snapshot {} but '{}' does not exist. Its data cannot \
-                     be restored, so this checkout would silently hand you an empty database. \
-                     If the repository was copied, copy .gfs/snapshots as well",
-                    &commit_hash[..7.min(commit_hash.len())],
-                    &snapshot_hash[..7.min(snapshot_hash.len())],
-                    snapshot_dir.display()
-                )));
+        if let Err(e) = restore_workspace(&repo, &commit_hash, &workspace_path) {
+            if let Err(restore) = set_aside.restore() {
+                tracing::warn!(error = %restore, "could not put the previous workspace back");
             }
+            return Err(e);
         }
+        set_aside.discard();
         set_workspace_dir_permissions(&workspace_path).map_err(RepositoryError::Io)?;
 
         // Update HEAD.
@@ -1495,6 +1532,43 @@ description = "test"
                 }
                 other => panic!("{bad:?}: expected a damaged-object error, got {other:?}"),
             }
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn checkout_never_copies_a_directory_from_outside_the_repository() {
+        let tmp = setup_repo();
+        let repo_path = tmp.path();
+        let outside = tempfile::tempdir().unwrap();
+        fs::write(outside.path().join("key"), "secret").unwrap();
+        let gfs = GfsRepository::new();
+        let hash = gfs
+            .commit(repo_path, make_new_commit("first", "snap-aabbcc"))
+            .await
+            .unwrap();
+        let (dir_part, file_part) = hash.split_at(2);
+        let object = repo_path
+            .join(GFS_DIR)
+            .join(OBJECTS_DIR)
+            .join(dir_part)
+            .join(file_part);
+        let linked = repo_path.join(GFS_DIR).join(SNAPSHOTS_DIR).join("ln");
+        fs::create_dir_all(&linked).unwrap();
+        std::os::unix::fs::symlink(outside.path(), linked.join("ked")).unwrap();
+
+        for crafted in [format!("aa{}", outside.path().display()), "lnked".into()] {
+            let mut commit: serde_json::Value =
+                serde_json::from_slice(&fs::read(&object).unwrap()).unwrap();
+            commit["snapshot_hash"] = serde_json::Value::from(crafted.clone());
+            fs::write(&object, serde_json::to_vec(&commit).unwrap()).unwrap();
+
+            gfs.checkout(repo_path, &hash)
+                .await
+                .expect_err("a snapshot outside the repository must be refused");
+            let (_, workspace) =
+                repo_layout::checkout_target(&repo_path.canonicalize().unwrap(), &hash).unwrap();
+            assert!(!workspace.join("key").exists(), "{crafted}");
         }
     }
 

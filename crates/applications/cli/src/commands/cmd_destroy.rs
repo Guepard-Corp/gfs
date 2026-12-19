@@ -36,6 +36,14 @@ pub async fn destroy(path: Option<PathBuf>, yes: bool) -> Result<()> {
     if !gfs_dir.exists() {
         bail!("no GFS repository at {}", repo_path.display());
     }
+    if std::fs::symlink_metadata(&gfs_dir)?.is_symlink() {
+        bail!(
+            "{} is a symbolic link; destroying what it points to could remove data that \
+             belongs to something else. Run `gfs destroy` on the real repository, or delete \
+             the link",
+            gfs_dir.display()
+        );
+    }
     // A store whose config is gone has no compute left to remove. An older
     // `gfs destroy` on ZFS left exactly that, with its datasets still mounted,
     // so a rerun finishes the job: the datasets gfs created, then the files.

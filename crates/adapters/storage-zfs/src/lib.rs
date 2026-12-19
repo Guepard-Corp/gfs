@@ -61,6 +61,8 @@ use gfs_domain::ports::storage::{
     StoragePort, VolumeId, VolumeStatus,
 };
 use gfs_domain::repo_utils::repo_layout;
+use gfs_domain::utils::mounts::mounts_at_or_below;
+use gfs_domain::utils::zfs_dataset::is_gfs_dataset_name;
 use tokio::process::Command;
 use tracing::instrument;
 
@@ -237,7 +239,7 @@ fn is_gfs_snapshot_token(token: &str) -> bool {
 /// store is `gfs_dir`, from `zfs list` output (`name,mountpoint,origin` for
 /// filesystems, `name,clones` for snapshots).
 ///
-/// gfs's datasets are the `gfs*` ones mounted under `gfs_dir`. Each comes after
+/// gfs's datasets are the ones it named, mounted under `gfs_dir`. Each comes after
 /// every clone of its snapshots and after those snapshots; a dataset cloned
 /// from a snapshot outside that set is followed by its origin snapshot when the
 /// snapshot carries a gfs token. Snapshots without a gfs token are never
@@ -252,8 +254,7 @@ fn teardown_order(gfs_dir: &str, filesystems: &str, snapshots: &str) -> Vec<Stri
         else {
             continue;
         };
-        let leaf = name.rsplit('/').next().unwrap_or(name);
-        if mountpoint.starts_with(&prefix) && leaf.starts_with(CLONE_PREFIX) {
+        if mountpoint.starts_with(&prefix) && is_gfs_dataset_name(name) {
             owned.push(name);
             if origin != "-" {
                 origin_of.insert(name, origin);
@@ -587,10 +588,24 @@ impl ZfsStorage {
     /// objects were destroyed, or an error naming each one left.
     pub async fn destroy_repo_datasets(&self, repo_path: &Path) -> Result<usize> {
         let gfs_dir = repo_path.join(GFS_DIR);
+        if std::fs::symlink_metadata(&gfs_dir).is_ok_and(|m| m.is_symlink()) {
+            return Err(StorageError::Internal(format!(
+                "'{}' is a symbolic link; its datasets may belong to something else",
+                gfs_dir.display()
+            )));
+        }
         let gfs_dir = std::fs::canonicalize(&gfs_dir).unwrap_or(gfs_dir);
-        let filesystems = self
+        let filesystems = match self
             .run_capture(&list_filesystems_argv(), "filesystems")
-            .await?;
+            .await
+        {
+            Ok(filesystems) => filesystems,
+            Err(e) if mounts_at_or_below(&gfs_dir).is_ok_and(|mounts| mounts.is_empty()) => {
+                tracing::warn!(error = %e, "ZFS cannot be queried and nothing is mounted here");
+                return Ok(0);
+            }
+            Err(e) => return Err(e),
+        };
         let snapshots = self
             .run_capture(&list_snapshot_clones_argv(), "snapshots")
             .await?;

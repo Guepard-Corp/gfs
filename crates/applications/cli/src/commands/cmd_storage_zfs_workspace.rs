@@ -7,11 +7,28 @@ use std::sync::Arc;
 use anyhow::{Result, bail};
 use gfs_domain::adapters::gfs_repository::GfsRepository;
 use gfs_domain::model::config::GfsConfig;
-use gfs_domain::ports::compute::{InstanceId, InstanceState};
+use gfs_domain::ports::compute::{ComputeError, InstanceId, InstanceState, InstanceStatus};
 use gfs_domain::ports::repository::Repository;
 
 use super::compute_support::compute_for_repo;
 use crate::cli_utils::get_repo_dir;
+
+fn refuse_unless_stopped(status: Result<InstanceStatus, ComputeError>) -> Result<()> {
+    match status {
+        Ok(status) if matches!(status.state, InstanceState::Stopped | InstanceState::Failed) => {
+            Ok(())
+        }
+        Ok(status) => bail!(
+            "the database is {}: stop it first with `gfs compute stop`",
+            status.state.as_status_str()
+        ),
+        Err(ComputeError::NotFound(_)) => Ok(()),
+        Err(e) => bail!(
+            "could not check that the database is stopped ({e}); copying the files of a \
+             running database can capture a torn state"
+        ),
+    }
+}
 
 pub async fn run(path: Option<PathBuf>) -> Result<()> {
     let repo_path = path.unwrap_or_else(get_repo_dir);
@@ -25,11 +42,7 @@ pub async fn run(path: Option<PathBuf>) -> Result<()> {
     {
         let repository: Arc<dyn Repository> = Arc::new(GfsRepository::new());
         let compute = compute_for_repo(&repository, &repo_path).await?;
-        if let Ok(status) = compute.status(&InstanceId(name.to_string())).await
-            && status.state == InstanceState::Running
-        {
-            bail!("the database is running: stop it first with `gfs compute stop`");
-        }
+        refuse_unless_stopped(compute.status(&InstanceId(name.to_string())).await)?;
     }
 
     #[cfg(target_os = "linux")]
@@ -46,5 +59,42 @@ pub async fn run(path: Option<PathBuf>) -> Result<()> {
     #[cfg(not(target_os = "linux"))]
     {
         bail!("ZFS workspaces are supported on Linux only")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn in_state(state: InstanceState) -> Result<InstanceStatus, ComputeError> {
+        Ok(InstanceStatus {
+            id: InstanceId("db".into()),
+            state,
+            pid: None,
+            started_at: None,
+            exit_code: None,
+        })
+    }
+
+    #[test]
+    fn only_a_database_known_to_be_down_lets_its_files_be_moved() {
+        for state in [InstanceState::Stopped, InstanceState::Failed] {
+            assert!(refuse_unless_stopped(in_state(state)).is_ok());
+        }
+        assert!(refuse_unless_stopped(Err(ComputeError::NotFound("db".into()))).is_ok());
+        for state in [
+            InstanceState::Running,
+            InstanceState::Paused,
+            InstanceState::Restarting,
+            InstanceState::Starting,
+            InstanceState::Stopping,
+            InstanceState::Unknown,
+        ] {
+            assert!(refuse_unless_stopped(in_state(state)).is_err());
+        }
+        assert!(
+            refuse_unless_stopped(Err(ComputeError::NotAvailable("docker is down".into())))
+                .is_err()
+        );
     }
 }

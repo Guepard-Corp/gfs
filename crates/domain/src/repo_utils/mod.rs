@@ -5,3 +5,4 @@ pub mod fsck;
 pub mod helpers;
 pub mod repo_layout;
 pub mod repo_lock;
+pub mod workspace_tree;
