@@ -115,6 +115,12 @@ jobs:
           echo "GFS_DUCKDB_1X_CLI=$RUNNER_TEMP/duckdb-1x/duckdb" >> "$GITHUB_ENV"
           echo "GFS_REQUIRE_DUCKDB_1X=1" >> "$GITHUB_ENV"
 
+      # duckdb-server runs GFS's own image (the official one has no shell and
+      # downloads quack on first use); its e2e tests need it present.
+      - name: Build the gfs-duckdb-server image
+        if: matrix.os == 'ubuntu-latest'
+        run: docker build -t gfs-duckdb-server:2.0 crates/extensions/duckdb-server
+
       - name: Build tests
         if: matrix.os == 'ubuntu-latest'
         run: cargo test --locked --workspace --no-run
@@ -165,7 +171,7 @@ jobs:
 
       - name: Run tests (macOS/Windows)
         if: matrix.os != 'ubuntu-latest'
-        run: cargo test --locked --verbose -- --skip clickhouse --skip postgres
+        run: cargo test --locked --verbose -- --skip clickhouse --skip postgres --skip duckdb_server
 
       - name: flatshift explain
         if: always() && runner.os == 'Linux'

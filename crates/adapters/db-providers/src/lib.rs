@@ -12,6 +12,7 @@
 pub mod clickhouse;
 pub mod duckdb;
 mod duckdb_schema;
+pub mod duckdb_server;
 pub mod elasticsearch;
 mod embedded_file;
 pub mod mongodb;
@@ -34,6 +35,7 @@ pub fn register_all(registry: &impl DatabaseProviderRegistry) -> Result<()> {
     elasticsearch::register(registry)?;
     sqlite::register(registry)?;
     duckdb::register(registry)?;
+    duckdb_server::register(registry)?;
     Ok(())
 }
 

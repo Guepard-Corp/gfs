@@ -1,0 +1,29 @@
+#!/bin/sh
+# Run SQL against the local Quack server (not the file: the server holds the
+# file's write lock). SQL comes from `-c <sql>` or stdin; any other arguments
+# (e.g. `-csv -noheader`) go to the DuckDB CLI.
+set -eu
+
+: "${QUACK_PASSWORD:?QUACK_PASSWORD must be set}"
+DUCKDB_PORT="${DUCKDB_PORT:-9494}"
+
+quote() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/''/g")"; }
+
+sql=""
+from_stdin=1
+args=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -c) sql="$2"; from_stdin=""; shift 2 ;;
+        *) args="$args $1"; shift ;;
+    esac
+done
+
+sql_input() { if [ -n "$from_stdin" ]; then cat; else printf '%s\n;\n' "$sql"; fi; }
+
+# The SQL goes through stdin: one argument holds 128 KiB at most, and `ps` shows it.
+# shellcheck disable=SC2086 # $args is a list of plain CLI flags
+sql_input | duckdb -bail $args -cmd "SET extension_directories=[$(quote "$GFS_DUCKDB_EXTENSIONS")]; \
+SET autoinstall_known_extensions=false; LOAD quack; LOAD httpfs; \
+ATTACH $(quote "quack:localhost:${DUCKDB_PORT}") AS gfs_server (TOKEN getenv('QUACK_PASSWORD')); \
+CONNECT gfs_server;"
