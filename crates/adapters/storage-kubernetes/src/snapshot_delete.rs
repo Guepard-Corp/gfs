@@ -348,7 +348,7 @@ mod tests {
 /// answers from a closure, so the real `kube` client and its request paths
 /// are exercised without a cluster.
 #[cfg(test)]
-mod stand_in_tests {
+pub(crate) mod stand_in_tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
@@ -376,10 +376,10 @@ mod stand_in_tests {
         )
     }
 
-    type Responder = dyn Fn(&str, &str) -> (u16, String) + Send + Sync;
+    pub(crate) type Responder = dyn Fn(&str, &str) -> (u16, String) + Send + Sync;
 
     /// Answers each request with `respond(method, path)` and records "METHOD path".
-    async fn storage_answering(
+    pub(crate) async fn storage_answering(
         respond: Arc<Responder>,
     ) -> (KubernetesStorage, Arc<Mutex<Vec<String>>>) {
         // A workspace build enables both rustls backends, and rustls then refuses

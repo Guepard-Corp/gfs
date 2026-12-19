@@ -17,7 +17,7 @@ use chrono::Utc;
 use gfs_domain::ports::compute::{
     Compute, ComputeCapabilities, ComputeDefinition, ComputeError, ComputeResources, ExecOutput,
     InstanceConnectionInfo, InstanceId, InstanceState, InstanceStatus, LogEntry, LogStream,
-    LogsOptions, NodeAllocation, PortMapping, Result, RuntimeDescriptor, StartOptions,
+    LogsOptions, NodeAllocation, PortMapping, Result, RuntimeDescriptor, StartOptions, VolumeSeed,
 };
 use gfs_domain::ports::instance_extension::{InstanceExtension, is_dns_label};
 use gfs_domain::utils::pg_hba::{LOCAL_LOGIN_RULES, SEALED_HBA_PATH};
@@ -96,6 +96,12 @@ fn k8s_storage_class() -> Option<String> {
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
+}
+
+/// The storage a new data PVC requests: the database's own size in bytes when
+/// it declared one, else `GFS_K8S_PVC_SIZE_GI`.
+fn pvc_size(volume_bytes: Option<u64>) -> String {
+    volume_bytes.map_or_else(|| format!("{}Gi", k8s_pvc_size_gi()), |b| b.to_string())
 }
 
 fn k8s_pvc_size_gi() -> String {
@@ -1664,7 +1670,8 @@ impl KubernetesCompute {
         None
     }
 
-    fn pvc_manifest(&self, instance: &str) -> PersistentVolumeClaim {
+    fn pvc_manifest(&self, instance: &str, volume_bytes: Option<u64>) -> PersistentVolumeClaim {
+        let size = pvc_size(volume_bytes);
         let labels = labels_for(instance);
         // PVC manifest only used for the default PVC naming path.
         let pvc_name = format!("{instance}-data");
@@ -1681,10 +1688,7 @@ impl KubernetesCompute {
                 resources: Some(k8s_openapi::api::core::v1::VolumeResourceRequirements {
                     requests: Some(BTreeMap::from([(
                         "storage".to_string(),
-                        k8s_openapi::apimachinery::pkg::api::resource::Quantity(format!(
-                            "{}Gi",
-                            k8s_pvc_size_gi()
-                        )),
+                        k8s_openapi::apimachinery::pkg::api::resource::Quantity(size),
                     )])),
                     ..Default::default()
                 }),
@@ -1705,10 +1709,20 @@ impl KubernetesCompute {
         Ok(())
     }
 
-    async fn ensure_pvc(&self, instance: &str) -> Result<()> {
+    async fn ensure_pvc(&self, instance: &str, volume_bytes: Option<u64>) -> Result<()> {
         let api = self.api_pvcs();
         let name = format!("{instance}-data");
-        let pvc = self.pvc_manifest(instance);
+        // Leave an existing claim as it is: re-applying the configured size to
+        // one whose quota was raised is a shrink, which Kubernetes rejects.
+        if api
+            .get_opt(&name)
+            .await
+            .map_err(|e| ComputeError::Internal(format!("k8s pvc get failed: {e}")))?
+            .is_some()
+        {
+            return Ok(());
+        }
+        let pvc = self.pvc_manifest(instance, volume_bytes);
         let pp = PatchParams::apply("gfs").force();
         api.patch(&name, &pp, &Patch::Apply(&pvc))
             .await
@@ -2204,7 +2218,8 @@ impl KubernetesCompute {
             .map(|p| p.to_string_lossy().trim().starts_with("pvc:"))
             .unwrap_or(false);
         if !wants_override {
-            self.ensure_pvc(&instance).await?;
+            self.ensure_pvc(&instance, definition.profile.volume_bytes)
+                .await?;
         }
         self.ensure_service(&instance, definition).await?;
         self.ensure_statefulset(&instance, definition).await?;
@@ -2651,6 +2666,71 @@ impl Compute for KubernetesCompute {
         // password while the engine bakes it into the data volume on init.
         self.apply_credentials_secret(&instance, definition).await?;
         self.provision_with_instance(definition, &instance).await
+    }
+
+    /// A new instance whose data volume is created from another instance's
+    /// VolumeSnapshot before its first start: no blank database boots, nothing
+    /// is torn down or swapped. The instance name is fixed first so the data
+    /// volume can carry the name checkout later expects (`{instance}-data`), and
+    /// the source's credentials Secret is copied because the data was
+    /// initialised with that password.
+    async fn provision_seeded(
+        &self,
+        definition: &ComputeDefinition,
+        seed: &VolumeSeed,
+    ) -> Result<InstanceId> {
+        let instance = ensure_dns_label(&instance_name_from_definition(definition));
+        let data_pvc = crate::checkout::stable_data_pvc(&instance);
+        let snapshot = gfs_storage_kubernetes::volumesnapshot_name_for_hash(&seed.snapshot_hash);
+
+        let storage = gfs_storage_kubernetes::KubernetesStorage::new(Some(self.namespace.clone()))
+            .await
+            .map_err(|e| ComputeError::Internal(format!("kubernetes storage: {e}")))?;
+        storage
+            .wait_snapshot_ready(&snapshot)
+            .await
+            .map_err(|e| ComputeError::Internal(format!("snapshot {snapshot} not ready: {e}")))?;
+        let source_pvc = crate::checkout::stable_data_pvc(&seed.source_instance);
+        let node = storage
+            .restore_node(&source_pvc, &snapshot)
+            .await
+            .map_err(|e| ComputeError::Internal(e.to_string()))?;
+
+        let provisioned = async {
+            let from_snapshot =
+                |e| ComputeError::Internal(format!("data volume from snapshot: {e}"));
+            storage
+                .restore_pvc(&data_pvc, &snapshot, node.as_deref())
+                .await
+                .map_err(from_snapshot)?;
+            if node.is_some() {
+                storage
+                    .wait_pvc_bound(&data_pvc)
+                    .await
+                    .map_err(from_snapshot)?;
+            }
+            self.adopt_credentials_secret(&seed.source_instance, &instance)
+                .await?;
+            let mut seeded = definition.clone();
+            seeded.host_data_dir = Some(PathBuf::from(format!("pvc:{data_pvc}")));
+            self.provision_with_instance(&seeded, &instance).await
+        }
+        .await;
+        if provisioned.is_err() {
+            // Nothing records this instance until provisioning returns, so no later
+            // teardown can find what was made here: remove it now. The snapshot the
+            // volume came from belongs to the source and is kept.
+            let id = InstanceId(instance.clone());
+            let _ = self.teardown_instance_keep_snapshots(&id, &[]).await;
+            let _ = self
+                .api_secrets()
+                .delete(
+                    &credentials_secret_name(&instance),
+                    &DeleteParams::default(),
+                )
+                .await;
+        }
+        provisioned
     }
 
     async fn start(&self, id: &InstanceId, options: StartOptions) -> Result<InstanceStatus> {
@@ -3485,6 +3565,12 @@ mod tests {
     fn a_pod_with_nothing_to_say_adds_nothing() {
         let pod = pending_pod(serde_json::json!({ "phase": "Running" }));
         assert_eq!(pod_not_ready_reason(&pod), None);
+    }
+
+    #[test]
+    fn a_declared_volume_size_wins_over_the_configured_default() {
+        assert_eq!(pvc_size(Some(20 << 30)), "21474836480");
+        assert_eq!(pvc_size(None), format!("{}Gi", k8s_pvc_size_gi()));
     }
 
     #[test]
