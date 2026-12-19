@@ -10,6 +10,7 @@ use gfs_domain::ports::database_provider::{
     ProviderError, Result, RoleLogin, SIGTERM, SchemaExtractionSpec, StdinCommand,
     SupportedFeature,
 };
+use gfs_domain::utils::shell::shell_single_quote;
 
 const NAME: &str = "clickhouse";
 
@@ -18,7 +19,10 @@ const DEFAULT_IMAGE: &str = "clickhouse:24.8.14.39";
 
 /// A client run inside the database's own container, with that container's
 /// credentials, as `query_in_instance_command` connects.
-const IN_INSTANCE_CLIENT: &str = r#"clickhouse-client --host 127.0.0.1 --user "${CLICKHOUSE_USER:-default}" --password "${CLICKHOUSE_PASSWORD:-clickhouse}" --database "${CLICKHOUSE_DB:-default}""#;
+const IN_INSTANCE_CLIENT: &str = r#"CLICKHOUSE_USER="${CLICKHOUSE_USER:-default}" CLICKHOUSE_PASSWORD="${CLICKHOUSE_PASSWORD:-clickhouse}" clickhouse-client --host 127.0.0.1 --database "${CLICKHOUSE_DB:-default}""#;
+
+const EXPORT_DATABASES: &str = r#"--format TSVRaw --query "SELECT concat('CREATE DATABASE IF NOT EXISTS \`', replaceAll(name, '\`', '\`\`'), '\`;\n') FROM system.databases WHERE name NOT IN ('system', 'information_schema', 'INFORMATION_SCHEMA') ORDER BY name""#;
+const EXPORT_TABLES: &str = r#"--format TSVRaw --query "SELECT concat(create_table_query, ';\n') FROM system.tables WHERE database NOT IN ('system', 'information_schema', 'INFORMATION_SCHEMA') AND is_temporary = 0 ORDER BY database, name""#;
 
 /// Path inside the container where ClickHouse stores data.
 const CONTAINER_DATA_DIR: &str = "/var/lib/clickhouse";
@@ -100,6 +104,106 @@ impl ClickhouseProvider {
 
     fn database(params: &ConnectionParams) -> &str {
         params.get_env(ENV_DB).unwrap_or(DEFAULT_DB)
+    }
+
+    fn tool_sidecar(&self, params: &ConnectionParams, data_dir: &str) -> ComputeDefinition {
+        ComputeDefinition {
+            profile: Default::default(),
+            resources: None,
+            labels: Default::default(),
+            image: self.definition().image,
+            env: vec![
+                EnvVar {
+                    name: ENV_USER.into(),
+                    default: Some(Self::user(params).to_string()),
+                },
+                EnvVar {
+                    name: ENV_PASSWORD.into(),
+                    default: Some(Self::password(params).to_string()),
+                },
+            ],
+            ports: vec![],
+            data_dir: PathBuf::from(data_dir),
+            host_data_dir: None,
+            user: None,
+            logs_dir: None,
+            conf_dir: None,
+            args: vec![],
+        }
+    }
+
+    fn sidecar_client(params: &ConnectionParams) -> String {
+        format!(
+            "clickhouse-client --host {} --port {} --database {}",
+            shell_single_quote(&params.host),
+            params.port,
+            shell_single_quote(Self::database(params)),
+        )
+    }
+
+    fn sidecar_wait(client: &str) -> String {
+        format!(
+            r#"wait_for_clickhouse() {{
+    tries=20
+    while ! said="$({client} --query "SELECT 1" 2>&1)"; do
+        tries=$((tries - 1))
+        if [ "$tries" -eq 0 ]; then
+            printf '%s\n' "ClickHouse did not answer: $said" >&2
+            return 1
+        fi
+        sleep 1
+    done
+}}
+
+wait_for_clickhouse"#
+        )
+    }
+
+    fn import_script(
+        client: &str,
+        receive: &str,
+        format: &str,
+        input_filename: &str,
+    ) -> std::result::Result<String, ProviderError> {
+        let gz = input_filename.ends_with(".gz");
+        let suffix = if gz { ".gz" } else { "" };
+        let feed = |arguments: &str| {
+            if gz {
+                format!(r#"gzip -dc "$file" | {client} {arguments}"#)
+            } else {
+                format!(r#"{client} {arguments} < "$file""#)
+            }
+        };
+        let load = match format {
+            "sql" => feed("--multiquery"),
+            "csv" => {
+                let table = Self::import_table_name(input_filename);
+                let insert = feed(&format!(
+                    r#"--query "INSERT INTO \`{table}\` FORMAT CSVWithNames""#
+                ));
+                format!(
+                    r#"columns="$(clickhouse-local --query "DESCRIBE TABLE file('$file', CSVWithNames)")"
+if [ -z "$columns" ]; then
+    printf '%s\n' "failed to infer a ClickHouse schema from the file" >&2
+    exit 1
+fi
+schema="$(printf '%s\n' "$columns" | awk -F '\t' '{{ gsub(/`/, "\\`", $1); printf "%s`%s` %s", sep, $1, $2; sep=", " }}')"
+{client} --query "CREATE TABLE IF NOT EXISTS \`{table}\` ($schema) ENGINE = MergeTree ORDER BY tuple()"
+{insert}"#
+                )
+            }
+            other => return Err(ProviderError::UnsupportedFormat(other.to_string())),
+        };
+        // The shell reports only a pipeline's last command, never a failed gzip.
+        let check = if gz { "\ngzip -t < \"$file\"" } else { "" };
+        Ok(format!(
+            r#"set -eu
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+file="$work/input.{format}{suffix}"
+{receive}{check}
+{load}"#
+        ))
     }
 
     fn import_table_name(input_filename: &str) -> String {
@@ -355,66 +459,15 @@ impl ContainerProvider for ClickhouseProvider {
             return Err(ProviderError::UnsupportedFormat(format.to_string()));
         }
 
-        let user = Self::user(params);
-        let password = Self::password(params);
-        let db = Self::database(params);
-
-        let command = format!(
-            r#"set -eu
-
-clickhouse_query() {{
-    format="$1"
-    query="$2"
-    tries=20
-    while [ "$tries" -gt 0 ]; do
-        if output="$(CLICKHOUSE_USER="{user}" CLICKHOUSE_PASSWORD="{password}" clickhouse-client --host {host} --port {port} --database {db} --format "$format" --query "$query" 2>&1)"; then
-            printf '%s\n' "$output"
-            return 0
-        fi
-        tries=$((tries - 1))
-        if [ "$tries" -eq 0 ]; then
-            printf '%s\n' "$output" >&2
-            return 1
-        fi
-        sleep 1
-    done
-}}
-
-out=/data/schema.sql
-: > "$out"
-
-clickhouse_query TSVRaw "SELECT name FROM system.databases WHERE name NOT IN ('system', 'information_schema', 'INFORMATION_SCHEMA') ORDER BY name" |
-while IFS= read -r database_name; do
-    printf 'CREATE DATABASE IF NOT EXISTS `%s`;\n\n' "$database_name" >> "$out"
-done
-
-clickhouse_query TSVRaw "SELECT create_table_query FROM system.tables WHERE database NOT IN ('system', 'information_schema', 'INFORMATION_SCHEMA') AND is_temporary = 0 ORDER BY database, name" |
-while IFS= read -r ddl; do
-    printf '%s;\n\n' "$ddl" >> "$out"
-done"#,
-            user = user,
-            password = password,
-            host = params.host,
-            port = params.port,
-            db = db,
-        );
-
+        let client = Self::sidecar_client(params);
+        let wait = Self::sidecar_wait(&client);
         Ok(ExportSpec {
-            definition: ComputeDefinition {
-                profile: Default::default(),
-                resources: None,
-                labels: Default::default(),
-                image: self.definition().image,
-                env: vec![],
-                ports: vec![],
-                data_dir: PathBuf::from("/data"),
-                host_data_dir: None,
-                user: None,
-                logs_dir: None,
-                conf_dir: None,
-                args: vec![],
-            },
-            command,
+            definition: self.tool_sidecar(params, "/data"),
+            command: format!(
+                "set -eu\n{wait}\n\
+                 {client} {EXPORT_DATABASES} > /data/schema.sql\n\
+                 {client} {EXPORT_TABLES} >> /data/schema.sql"
+            ),
             output_filename: "schema.sql".into(),
         })
     }
@@ -425,142 +478,15 @@ done"#,
         format: &str,
         input_filename: &str,
     ) -> std::result::Result<ImportSpec, ProviderError> {
-        let user = Self::user(params);
-        let password = Self::password(params);
-        let db = Self::database(params);
-
-        let command = match format {
-            "sql" => {
-                if input_filename.ends_with(".gz") {
-                    format!(
-                        r#"set -eu
-
-file="/data/{file}"
-
-wait_for_clickhouse() {{
-    tries=20
-    while [ "$tries" -gt 0 ]; do
-        if CLICKHOUSE_USER="{user}" CLICKHOUSE_PASSWORD="{password}" clickhouse-client --host {host} --port {port} --database {db} --query "SELECT 1" >/dev/null 2>&1; then
-            return 0
-        fi
-        tries=$((tries - 1))
-        if [ "$tries" -eq 0 ]; then
-            printf '%s\n' "ClickHouse was not ready for import" >&2
-            return 1
-        fi
-        sleep 1
-    done
-}}
-
-wait_for_clickhouse
-gzip -dc "$file" | CLICKHOUSE_USER="{user}" CLICKHOUSE_PASSWORD="{password}" clickhouse-client --host {host} --port {port} --database {db} --multiquery"#,
-                        file = input_filename,
-                        user = user,
-                        password = password,
-                        host = params.host,
-                        port = params.port,
-                        db = db,
-                    )
-                } else {
-                    format!(
-                        r#"set -eu
-
-file="/data/{file}"
-
-wait_for_clickhouse() {{
-    tries=20
-    while [ "$tries" -gt 0 ]; do
-        if CLICKHOUSE_USER="{user}" CLICKHOUSE_PASSWORD="{password}" clickhouse-client --host {host} --port {port} --database {db} --query "SELECT 1" >/dev/null 2>&1; then
-            return 0
-        fi
-        tries=$((tries - 1))
-        if [ "$tries" -eq 0 ]; then
-            printf '%s\n' "ClickHouse was not ready for import" >&2
-            return 1
-        fi
-        sleep 1
-    done
-}}
-
-wait_for_clickhouse
-CLICKHOUSE_USER="{user}" CLICKHOUSE_PASSWORD="{password}" clickhouse-client --host {host} --port {port} --database {db} --multiquery < "$file""#,
-                        file = input_filename,
-                        user = user,
-                        password = password,
-                        host = params.host,
-                        port = params.port,
-                        db = db,
-                    )
-                }
-            }
-            "csv" => {
-                let table = Self::import_table_name(input_filename);
-                format!(
-                    r#"set -eu
-
-file="/data/{file}"
-table="{table}"
-
-wait_for_clickhouse() {{
-    tries=20
-    while [ "$tries" -gt 0 ]; do
-        if CLICKHOUSE_USER="{user}" CLICKHOUSE_PASSWORD="{password}" clickhouse-client --host {host} --port {port} --database {db} --query "SELECT 1" >/dev/null 2>&1; then
-            return 0
-        fi
-        tries=$((tries - 1))
-        if [ "$tries" -eq 0 ]; then
-            printf '%s\n' "ClickHouse was not ready for import" >&2
-            return 1
-        fi
-        sleep 1
-    done
-}}
-
-wait_for_clickhouse
-
-desc_query="DESCRIBE TABLE file('$file', CSVWithNames)"
-schema="$(clickhouse-local --query "$desc_query" | awk -F '\t' 'BEGIN {{ sep="" }} {{ printf "%s`%s` %s", sep, $1, $2; sep=", " }} END {{ print "" }}')"
-
-if [ -z "$schema" ]; then
-    printf '%s\n' "failed to infer ClickHouse schema from $file" >&2
-    exit 1
-fi
-
-CLICKHOUSE_USER="{user}" CLICKHOUSE_PASSWORD="{password}" clickhouse-client --host {host} --port {port} --database {db} --query "CREATE TABLE IF NOT EXISTS \`$table\` ($schema) ENGINE = MergeTree ORDER BY tuple()"
-
-if [ "${{file##*.}}" = "gz" ]; then
-    gzip -dc "$file" | CLICKHOUSE_USER="{user}" CLICKHOUSE_PASSWORD="{password}" clickhouse-client --host {host} --port {port} --database {db} --query "INSERT INTO \`$table\` FORMAT CSVWithNames"
-else
-    CLICKHOUSE_USER="{user}" CLICKHOUSE_PASSWORD="{password}" clickhouse-client --host {host} --port {port} --database {db} --query "INSERT INTO \`$table\` FORMAT CSVWithNames" < "$file"
-fi"#,
-                    file = input_filename,
-                    table = table,
-                    user = user,
-                    password = password,
-                    host = params.host,
-                    port = params.port,
-                    db = db,
-                )
-            }
-            other => return Err(ProviderError::UnsupportedFormat(other.to_string())),
-        };
-
+        let client = Self::sidecar_client(params);
+        let receive = format!(
+            "{}\nln -s {} \"$file\"",
+            Self::sidecar_wait(&client),
+            shell_single_quote(&format!("/data/{input_filename}"))
+        );
         Ok(ImportSpec {
-            definition: ComputeDefinition {
-                profile: Default::default(),
-                resources: None,
-                labels: Default::default(),
-                image: self.definition().image,
-                env: vec![],
-                ports: vec![],
-                data_dir: PathBuf::from("/data"),
-                host_data_dir: None,
-                user: None,
-                logs_dir: None,
-                conf_dir: None,
-                args: vec![],
-            },
-            command,
+            definition: self.tool_sidecar(params, "/data"),
+            command: Self::import_script(&client, &receive, format, input_filename)?,
             input_filename: input_filename.to_string(),
             atomic: false,
         })
@@ -571,41 +497,15 @@ fi"#,
         format: &str,
         input_filename: &str,
     ) -> std::result::Result<Option<InInstanceImport>, ProviderError> {
-        let gz = input_filename.ends_with(".gz");
-        let command = match format {
-            "sql" if gz => format!("gzip -dc | {IN_INSTANCE_CLIENT} --multiquery"),
-            "sql" => format!("{IN_INSTANCE_CLIENT} --multiquery"),
-            // The schema is inferred from the file before the rows are read
-            // from it, so the input is kept under its own name (which
-            // carries the compression) while both run.
-            "csv" => {
-                let table = Self::import_table_name(input_filename);
-                let name = gfs_domain::utils::shell::shell_single_quote(input_filename);
-                let insert = if gz {
-                    format!(
-                        r#"gzip -dc "$file" | {IN_INSTANCE_CLIENT} --query "INSERT INTO \`{table}\` FORMAT CSVWithNames""#
-                    )
-                } else {
-                    format!(
-                        r#"{IN_INSTANCE_CLIENT} --query "INSERT INTO \`{table}\` FORMAT CSVWithNames" < "$file""#
-                    )
-                };
-                format!(
-                    r#"set -eu
-dir="$(mktemp -d)"
-trap 'rm -rf "$dir"' EXIT
-file="$dir"/{name}
-cat > "$file"
-schema="$(clickhouse-local --query "DESCRIBE TABLE file('$file', CSVWithNames)" | awk -F '\t' 'BEGIN {{ sep="" }} {{ printf "%s`%s` %s", sep, $1, $2; sep=", " }} END {{ print "" }}')"
-if [ -z "$schema" ]; then
-    printf '%s\n' "failed to infer ClickHouse schema from {input_filename}" >&2
-    exit 1
-fi
-{IN_INSTANCE_CLIENT} --query "CREATE TABLE IF NOT EXISTS \`{table}\` ($schema) ENGINE = MergeTree ORDER BY tuple()"
-{insert}"#
-                )
-            }
-            other => return Err(ProviderError::UnsupportedFormat(other.to_string())),
+        let command = if format == "sql" && !input_filename.ends_with(".gz") {
+            format!("{IN_INSTANCE_CLIENT} --multiquery")
+        } else {
+            Self::import_script(
+                IN_INSTANCE_CLIENT,
+                r#"cat > "$file""#,
+                format,
+                input_filename,
+            )?
         };
         Ok(Some(InInstanceImport {
             command,
@@ -620,17 +520,10 @@ fi
         if format != "schema" {
             return Err(ProviderError::UnsupportedFormat(format.to_string()));
         }
-        // The sidecar's schema dump, written to standard output.
         let command = format!(
-            r#"set -eu
-{IN_INSTANCE_CLIENT} --format TSVRaw --query "SELECT name FROM system.databases WHERE name NOT IN ('system', 'information_schema', 'INFORMATION_SCHEMA') ORDER BY name" |
-while IFS= read -r database_name; do
-    printf 'CREATE DATABASE IF NOT EXISTS `%s`;\n\n' "$database_name"
-done
-{IN_INSTANCE_CLIENT} --format TSVRaw --query "SELECT create_table_query FROM system.tables WHERE database NOT IN ('system', 'information_schema', 'INFORMATION_SCHEMA') AND is_temporary = 0 ORDER BY database, name" |
-while IFS= read -r ddl; do
-    printf '%s;\n\n' "$ddl"
-done"#
+            "set -eu\n\
+             {IN_INSTANCE_CLIENT} {EXPORT_DATABASES}\n\
+             {IN_INSTANCE_CLIENT} {EXPORT_TABLES}"
         );
         Ok(Some(InInstanceExport {
             command,
@@ -645,7 +538,7 @@ done"#
     ) -> std::result::Result<String, ProviderError> {
         let (body, db) = query_body_and_database(sql, database)?;
         Ok(format!(
-            r#"clickhouse-client --host 127.0.0.1 --user "${{CLICKHOUSE_USER:-default}}" --password "${{CLICKHOUSE_PASSWORD:-clickhouse}}" --database {db} --query "{body}""#
+            r#"CLICKHOUSE_USER="${{CLICKHOUSE_USER:-default}}" CLICKHOUSE_PASSWORD="${{CLICKHOUSE_PASSWORD:-clickhouse}}" clickhouse-client --host 127.0.0.1 --database {db} --query "{body}""#
         ))
     }
 
@@ -658,7 +551,7 @@ done"#
             return Err(ProviderError::InvalidParams("empty SQL".into()));
         }
         let db = match database.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(name) => gfs_domain::utils::shell::shell_single_quote(name),
+            Some(name) => shell_single_quote(name),
             None => r#""${CLICKHOUSE_DB:-default}""#.to_string(),
         };
         Ok(StdinCommand {
@@ -688,9 +581,7 @@ done"#
         &self,
         params: &ConnectionParams,
     ) -> std::result::Result<Option<SchemaExtractionSpec>, ProviderError> {
-        let user = Self::user(params);
-        let password = Self::password(params);
-        let db = Self::database(params);
+        let client = Self::sidecar_client(params);
         let queries = self.schema_extraction_queries();
         let schemas_q = queries
             .get("schemas")
@@ -710,7 +601,7 @@ clickhouse_query() {{
     query="$2"
     tries=20
     while [ "$tries" -gt 0 ]; do
-        if output="$(CLICKHOUSE_USER="{user}" CLICKHOUSE_PASSWORD="{password}" clickhouse-client --host {host} --port {port} --database {db} --format "$format" --output_format_json_quote_64bit_integers=0 --query "$query" 2>&1)"; then
+        if output="$({client} --format "$format" --output_format_json_quote_64bit_integers=0 --query "$query" 2>&1)"; then
             printf '%s\n' "$output"
             return 0
         fi
@@ -761,31 +652,13 @@ json_rows_array "$(cat <<'COLUMNS_EOF'
 {columns_query}
 COLUMNS_EOF
 )""#,
-            user = user,
-            password = password,
-            host = params.host,
-            port = params.port,
-            db = db,
             schemas_query = schemas_q,
             tables_query = tables_q,
             columns_query = columns_q,
         );
 
         Ok(Some(SchemaExtractionSpec {
-            definition: ComputeDefinition {
-                profile: Default::default(),
-                resources: None,
-                labels: Default::default(),
-                image: self.definition().image,
-                env: vec![],
-                ports: vec![],
-                data_dir: PathBuf::from("/tmp"),
-                host_data_dir: None,
-                user: None,
-                logs_dir: None,
-                conf_dir: None,
-                args: vec![],
-            },
+            definition: self.tool_sidecar(params, "/tmp"),
             command,
         }))
     }
@@ -811,7 +684,7 @@ fn query_body_and_database(
 /// given, else the container's `CLICKHOUSE_DB`.
 fn instance_database_argument(database: Option<&str>) -> String {
     match database.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(name) => gfs_domain::utils::shell::shell_single_quote(name),
+        Some(name) => shell_single_quote(name),
         None => r#""${CLICKHOUSE_DB:-default}""#.to_string(),
     }
 }
@@ -831,11 +704,12 @@ mod tests {
             .query_in_instance_command("select 1", None)
             .expect("command");
         for mark in [
-            r#"--user "${CLICKHOUSE_USER:-default}""#,
-            r#"--password "${CLICKHOUSE_PASSWORD:-"#,
+            r#"CLICKHOUSE_USER="${CLICKHOUSE_USER:-default}""#,
+            r#"CLICKHOUSE_PASSWORD="${CLICKHOUSE_PASSWORD:-"#,
         ] {
             assert!(command.contains(mark), "missing {mark}: {command}");
         }
+        assert!(!command.contains("--password"), "{command}");
     }
 
     #[test]
@@ -973,8 +847,8 @@ mod tests {
     }
 
     /// Inside the database's container: SQL on stdin (decompressed when the
-    /// file is), CSV kept under its own name for schema inference, and the
-    /// schema dump on stdout.
+    /// file is), CSV kept in a file for schema inference, and the schema dump
+    /// on stdout.
     #[test]
     fn in_instance_commands_use_loopback_and_the_standard_streams() {
         let p = ClickhouseProvider::new();
@@ -982,14 +856,15 @@ mod tests {
         assert!(
             plain
                 .command
-                .starts_with("clickhouse-client --host 127.0.0.1"),
+                .contains(" clickhouse-client --host 127.0.0.1 "),
             "{}",
             plain.command
         );
         assert!(plain.command.ends_with("--multiquery"));
         let gz = p.import_in_instance("sql", "seed.sql.gz").unwrap().unwrap();
         assert!(
-            gz.command.starts_with("gzip -dc | clickhouse-client"),
+            gz.command
+                .contains("gzip -t < \"$file\"\ngzip -dc \"$file\" | "),
             "{}",
             gz.command
         );
@@ -998,7 +873,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(
-            csv.command.contains(r#"file="$dir"/'My Data.csv.gz'"#),
+            csv.command.contains(r#"file="$work/input.csv.gz""#),
             "{}",
             csv.command
         );
@@ -1018,6 +893,167 @@ mod tests {
         assert!(!schema.command.contains("/data/"), "{}", schema.command);
         assert_eq!(schema.output_filename, "schema.sql");
         assert!(p.export_in_instance("sql").is_err());
+    }
+
+    #[cfg(unix)]
+    fn run_with_stand_ins(command: &str, file: (&str, &[u8]), client: &str) -> (bool, String) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir(&data).unwrap();
+        std::fs::write(data.join(file.0), file.1).unwrap();
+        let log = dir.path().join("log");
+        for (name, body) in [
+            ("clickhouse-client", client),
+            (
+                "clickhouse-local",
+                "printf 'id\\tInt64\\nna`me\\tString\\n'",
+            ),
+        ] {
+            let path = dir.path().join(name);
+            std::fs::write(
+                &path,
+                format!("#!/bin/sh\nprintf '%s\\n' \"{name} $*\" >> \"$LOG\"\n{body}\n"),
+            )
+            .unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let status = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(command.replace("/data/", &format!("{}/", data.display())))
+            .current_dir(dir.path())
+            .env("LOG", &log)
+            .env(
+                "PATH",
+                format!(
+                    "{}:{}",
+                    dir.path().display(),
+                    std::env::var("PATH").unwrap_or_default()
+                ),
+            )
+            .stdin(std::fs::File::open(data.join(file.0)).unwrap())
+            .output()
+            .unwrap();
+        (
+            status.status.success() && !dir.path().join("PWNED").exists(),
+            std::fs::read_to_string(&log).unwrap_or_default(),
+        )
+    }
+
+    #[cfg(unix)]
+    fn both_imports(format: &str, name: &str) -> [String; 2] {
+        let p = ClickhouseProvider::new();
+        let params = ConnectionParams {
+            host: "db".to_string(),
+            port: 9000,
+            env: vec![],
+        };
+        [
+            p.import_spec(&params, format, name).unwrap().command,
+            p.import_in_instance(format, name).unwrap().unwrap().command,
+        ]
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_name_is_neither_shell_nor_sql_to_an_import() {
+        let name = "a'; $(touch PWNED) `touch PWNED` \"; touch PWNED; \".csv";
+        for command in both_imports("csv", name) {
+            let (ok, asked) = run_with_stand_ins(&command, (name, b"id,name\n1,a\n"), "");
+            assert!(ok, "{command}\n{asked}");
+            assert!(
+                !asked.contains("PWNED"),
+                "the name reached a query: {asked}"
+            );
+            assert!(asked.contains("INSERT INTO `a_touch_pwned"), "{asked}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_csv_column_name_cannot_end_its_own_quoting() {
+        for command in both_imports("csv", "t.csv") {
+            let (ok, asked) = run_with_stand_ins(&command, ("t.csv", b"id,na`me\n"), "");
+            assert!(ok, "{command}");
+            assert!(
+                asked.contains(r"(`id` Int64, `na\`me` String) ENGINE"),
+                "{asked}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_damaged_gzip_file_fails_the_import_before_anything_is_loaded() {
+        for format in ["sql", "csv"] {
+            let name = format!("t.{format}.gz");
+            for command in both_imports(format, &name) {
+                let (ok, asked) =
+                    run_with_stand_ins(&command, (&name, b"not gzip"), "cat >/dev/null");
+                assert!(!ok, "a damaged file was reported as imported: {command}");
+                assert!(
+                    !asked.contains("INSERT") && !asked.contains("--multiquery"),
+                    "{asked}"
+                );
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_schema_export_whose_query_fails_is_a_failure() {
+        let p = ClickhouseProvider::new();
+        let params = ConnectionParams {
+            host: "db".to_string(),
+            port: 9000,
+            env: vec![],
+        };
+        for command in [
+            p.export_spec(&params, "schema").unwrap().command,
+            p.export_in_instance("schema").unwrap().unwrap().command,
+        ] {
+            for failing in ["system.databases", "system.tables"] {
+                let client = format!("case \"$*\" in *{failing}*) exit 1;; esac");
+                let (ok, _) = run_with_stand_ins(&command, ("x", b""), &client);
+                assert!(!ok, "{failing} failed and the export succeeded: {command}");
+            }
+            assert!(run_with_stand_ins(&command, ("x", b""), "").0, "{command}");
+        }
+    }
+
+    #[test]
+    fn no_command_carries_the_password() {
+        let p = ClickhouseProvider::new();
+        let params = ConnectionParams {
+            host: "db".to_string(),
+            port: 9000,
+            env: vec![(ENV_PASSWORD.to_string(), "p'w\"$(x)".to_string())],
+        };
+        let export = p.export_spec(&params, "schema").unwrap();
+        let import = p.import_spec(&params, "csv", "a.csv").unwrap();
+        let schema = p.schema_extraction_spec(&params).unwrap().unwrap();
+        for (command, definition) in [
+            (export.command, export.definition),
+            (import.command, import.definition),
+            (schema.command, schema.definition),
+        ] {
+            assert!(!command.contains("$(x)"), "{command}");
+            let password = definition.env.iter().find(|v| v.name == ENV_PASSWORD);
+            assert_eq!(
+                password.and_then(|v| v.default.as_deref()),
+                Some("p'w\"$(x)")
+            );
+        }
+        for command in [
+            p.import_in_instance("csv", "a.csv")
+                .unwrap()
+                .unwrap()
+                .command,
+            p.export_in_instance("schema").unwrap().unwrap().command,
+            p.query_in_instance_command("select 1", None).unwrap(),
+        ] {
+            assert!(!command.contains("--password"), "{command}");
+        }
     }
 
     #[test]
@@ -1077,7 +1113,7 @@ mod tests {
         assert_eq!(spec.input_filename, "seed.sql");
         assert!(spec.command.contains("clickhouse-client"));
         assert!(spec.command.contains("wait_for_clickhouse"));
-        assert!(spec.command.contains("file=\"/data/seed.sql\""));
+        assert!(spec.command.contains("ln -s '/data/seed.sql' \"$file\""));
         assert!(spec.command.contains("--multiquery < \"$file\""));
     }
 
@@ -1101,13 +1137,12 @@ mod tests {
         );
         assert!(
             spec.command
-                .contains(r"CREATE TABLE IF NOT EXISTS \`$table\`")
+                .contains(r"CREATE TABLE IF NOT EXISTS \`sample_stories\`")
         );
         assert!(
             spec.command
-                .contains(r"INSERT INTO \`$table\` FORMAT CSVWithNames")
+                .contains(r"INSERT INTO \`sample_stories\` FORMAT CSVWithNames")
         );
-        assert!(spec.command.contains("table=\"sample_stories\""));
         assert!(spec.command.contains("gzip -dc \"$file\""));
     }
 
