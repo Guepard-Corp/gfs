@@ -177,6 +177,7 @@ jobs:
   build-binaries:
     needs: create-release
     strategy:
+      fail-fast: false
       matrix:
         include:
           - os: ubuntu-24.04

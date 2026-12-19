@@ -11,6 +11,22 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  build-linux-arm64:
+    runs-on: ${{ fromJSON(vars.RUNNER_ARM64 || '"ubuntu-24.04-arm"') }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build the release binary
+        run: cargo build --locked --release --target aarch64-unknown-linux-gnu -p gfs-cli
+
+      - name: Run the release binary
+        run: target/aarch64-unknown-linux-gnu/release/gfs --version
+
   build-and-test:
     permissions:
       contents: read

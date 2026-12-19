@@ -14,6 +14,10 @@
 [target.x86_64-pc-windows-msvc]
 rustflags = ["-C", "link-arg=/STACK:8388608"]
 
+# libduckdb-sys lists a library before the one that needs it, which GNU ld, the arm64 linker, rejects.
+[target.aarch64-unknown-linux-gnu]
+rustflags = ["-C", "link-arg=-Wl,--undefined=duckdb_register_static_extensions"]
+
 [alias]
 gfs = ["run", "--bin", "gfs-cli"]
 gfs-mcp = ["run", "--bin", "gfs-mcp"]
