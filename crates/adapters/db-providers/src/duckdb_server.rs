@@ -25,7 +25,9 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use gfs_domain::ports::compute::{ComputeDefinition, EnvVar, InstanceProfile, PortMapping};
+use gfs_domain::ports::compute::{
+    ComputeDefinition, EnvVar, InstanceProfile, PortMapping, PublishedImage,
+};
 use gfs_domain::ports::database_provider::{
     ConnectionParams, ContainerProvider, DatabaseProvider, DatabaseProviderArg,
     DatabaseProviderRegistry, ProviderError, Result, SIGTERM, SchemaExtractionSpec, StdinCommand,
@@ -37,6 +39,8 @@ const NAME: &str = "duckdb-server";
 
 /// Built from `crates/extensions/duckdb-server`; the tag is the version label.
 const DEFAULT_IMAGE: &str = "gfs-duckdb-server:2.0";
+
+const PUBLISHED_IMAGE_REPOSITORY: &str = "ghcr.io/guepard-corp/gfs-duckdb-server";
 
 /// Where the served database lives inside the container (`$DUCKDB_DATABASE`
 /// defaults to `db.duckdb` in here).
@@ -89,6 +93,10 @@ impl DuckdbServerProvider {
             "ATTACH {} AS gfs (TOKEN {token}, DISABLE_SSL true)",
             sql_quote(&format!("quack:{}:{}", params.host, params.port)),
         )
+    }
+
+    fn published_image() -> PublishedImage {
+        crate::published_image(DEFAULT_IMAGE, PUBLISHED_IMAGE_REPOSITORY)
     }
 
     /// One server, one database: there is nothing to select.
@@ -191,6 +199,7 @@ impl ContainerProvider for DuckdbServerProvider {
             args: vec![],
             profile: InstanceProfile {
                 name_prefix: Some(NAME_PREFIX.to_string()),
+                published_image: Some(Self::published_image()),
                 ..Default::default()
             },
         }
@@ -282,7 +291,10 @@ impl ContainerProvider for DuckdbServerProvider {
                 logs_dir: None,
                 conf_dir: None,
                 args: vec![],
-                profile: Default::default(),
+                profile: InstanceProfile {
+                    published_image: Some(Self::published_image()),
+                    ..Default::default()
+                },
             },
             command,
         }))
@@ -326,6 +338,27 @@ mod tests {
         );
         assert_eq!(def.ports[0].compute_port, 9494);
         assert_eq!(def.profile.name_prefix.as_deref(), Some("gfs-duckdb"));
+    }
+
+    #[test]
+    fn a_host_without_the_image_is_sent_to_the_published_one() {
+        let p = DuckdbServerProvider::new();
+        let schema = p
+            .schema_extraction_spec(&params("localhost", 9494, None))
+            .unwrap()
+            .unwrap();
+        for definition in [p.definition(), schema.definition] {
+            assert_eq!(
+                definition
+                    .profile
+                    .published_image
+                    .and_then(|published| published.reference_for(&definition.image)),
+                Some(format!(
+                    "ghcr.io/guepard-corp/gfs-duckdb-server:2.0-{}",
+                    env!("CARGO_PKG_VERSION")
+                ))
+            );
+        }
     }
 
     #[test]

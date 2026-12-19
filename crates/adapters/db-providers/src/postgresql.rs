@@ -8,7 +8,7 @@ use gfs_domain::model::db_user::{
     RolePreset, RoleSpec, is_scram_verifier,
 };
 use gfs_domain::ports::compute::{
-    ComputeDefinition, ComputeResources, EnvVar, InstanceProfile, PortMapping, PublishedImage,
+    ComputeDefinition, ComputeResources, EnvVar, InstanceProfile, PortMapping,
 };
 use gfs_domain::ports::database_provider::{
     CloneSpec, ConnectionParams, ContainerProvider, DataFormat, DatabaseProvider,
@@ -257,14 +257,10 @@ fn instance_database_argument(database: Option<&str>) -> String {
 
 fn published_image_profile() -> InstanceProfile {
     InstanceProfile {
-        published_image: Some(PublishedImage {
-            local_repository: DEFAULT_IMAGE
-                .split_once(':')
-                .map_or(DEFAULT_IMAGE, |(repository, _)| repository)
-                .to_string(),
-            registry_repository: PUBLISHED_IMAGE_REPOSITORY.to_string(),
-            tag_suffix: format!("-{}", env!("CARGO_PKG_VERSION")),
-        }),
+        published_image: Some(crate::published_image(
+            DEFAULT_IMAGE,
+            PUBLISHED_IMAGE_REPOSITORY,
+        )),
         ..Default::default()
     }
 }
