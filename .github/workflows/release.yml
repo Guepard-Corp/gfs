@@ -49,6 +49,9 @@ jobs:
       - name: Verify build
         run: cargo build --verbose --release
 
+      - name: Build the gfs-duckdb-server image
+        run: docker build -t gfs-duckdb-server:2.0 crates/extensions/duckdb-server
+
       - name: Run tests
         run: cargo test --verbose
 
