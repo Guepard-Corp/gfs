@@ -5,18 +5,34 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+
 ## [Unreleased]
 
 ### Features
 
-- removed: the embedded `duckdb` provider of 0.8.0, which published no binaries. It made every `gfs` binary carry the DuckDB engine; DuckDB runs in a container through `duckdb-server`, and gfs no longer versions a DuckDB file written by another process
 - feat: `gfs init --database-provider duckdb-server --from FILE` starts from a copy of a DuckDB file, 1.x or 2.0, on Docker and Kubernetes. The original is left unchanged. A file that another program has open, or whose changes are still in its `.wal`, is refused
-- feat(compute-kubernetes): a caller can choose the instance name and give an instance extension at init: one named Secret mounted read-only in the database container, `GFS_` variables pointing at its files, and one init step run last in the database image on the pod's scratch volumes. The extension is validated (no volume, path or init container gfs owns, no path on the data directory), recorded in the repository config, and re-applied by every rebuild (checkout, snapshot restore, compute start). The Docker runtime refuses an extension
+
+## [0.8.1] - 2026-12-19
+
+### Removed
+
+- the embedded `duckdb` provider of 0.8.0, which published no binaries. It made every `gfs` binary carry the DuckDB engine; DuckDB runs in a container through `duckdb-server`, and gfs no longer versions a DuckDB file written by another process
+
+## [0.8.0] - 2026-12-19
+
+Published without binaries: install 0.8.1 instead.
+
+### Features
+
 - feat: `duckdb-server` provider — DuckDB 2.0 serving a database over its Quack protocol, provisioned in a container like Postgres. 2.0 only: Quack is stable from 2.0, and earlier Quack builds either lack the protocol or cannot talk to 2.0. Runs GFS's own `gfs-duckdb-server:2.0` image (official DuckDB binary, quack pre-installed so the server needs no network, and a PID 1 that checkpoints on `docker stop`). Commits checkpoint through the server and then snapshot the paused container; schema capture runs the catalog queries inside the container. The connection string is the `ATTACH 'quack:host:port' ...` statement a DuckDB client runs. The access token is generated per repository and never passed as a process argument
-- feat: SQLite provider — a file-based database versioned without any container runtime. `gfs init --database-provider sqlite` provisions nothing; commit, checkout, branching, schema capture, export and import all run against the SQLite amalgamation linked into the binary, so the recorded engine version is reproducible rather than inherited from whatever `sqlite3` the host has. Snapshots are quiesced through SQLite's own write lock, which is what a container could not do for it — the writer is the user's application, not anything GFS controls
 - feat(compute): `gfs compute reprovision` brings back a database whose container was lost, on the data of the current workspace and with the settings the repository recorded. It refuses an empty workspace, which would start as a blank database. `gfs compute start` and `restart` name the command when the container is gone ([issue #95](https://github.com/Guepard-Corp/gfs/issues/95))
-- feat(fsck): `gfs fsck` reports unreachable objects, dangling references and unidentifiable entries in the object store, without removing anything. Exits `0` clean, `1` unreachable found, `2` corrupt, `3` the check could not be completed — `3` is a statement about the run rather than the repository, and is the ordinary answer on a cluster-backed repository whose cluster cannot be reached. `--grace` defaults to 24 hours and has a one-hour floor; going below it needs `--disable-grace-period-check`, because without the window an in-flight commit's snapshot can be reported as garbage. `--plan` records the marked set under `.gfs/gc/<id>/` for a future `gfs gc`, and is refused whenever a plan would be untrustworthy: an inconsistent repository, unverified snapshots, or an incomplete walk
-- feat: Native Qwery support — the installer now detects Qwery (`~/.qwery` or the `qwery`/`qwery-tui` CLI) and injects the GFS skills into `~/.qwery/skills/` and the Qwery agent into `~/.qwery/agents/`
+- feat(storage): on a Linux host where the repository is on ZFS and gfs runs as root, commits and branches are ZFS snapshots and clones instead of full copies (#219)
+- feat(clone): `gfs clone <source> <target>` copies a database from one of its commits into a new, independent database. The lazy-clone commands are grouped under `gfs lazy`; their earlier names still work (#201)
+- feat(compute-kubernetes): import and export run inside the database pod (#220)
+- feat(query): an embedding application can run a query with a database role's own login (#187)
+- feat(compute-docker): a container gets the memory limit its class declares (#222)
+- feat(init): `--param NAME=VALUE` sets an engine setting from first boot, and `max_connections` follows the database's memory instead of a fixed 10 on PostgreSQL and 5 on MySQL (#214)
+- feat(duckdb): an embedded `duckdb` provider, removed in 0.8.1 (#228)
 
 ### Security
 
@@ -43,6 +59,111 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - fix(elasticsearch): an import inside the instance sent the whole file in one request
 - fix(clickhouse): an import or export whose first step failed was reported as a success
 - fix: the message of a failed import says what the script may have left behind, and how to load a dump that names a missing role
+- fix(sqlite): a commit could capture a corrupt snapshot while the application was writing (#271)
+- fix(clone): reads in subplans, CTEs and nested queries, and reads of tables with local writes, are routed correctly (#265, #266, #267, #268)
+- fix(mysql): a checkout could not restart (#232), and a dump could exceed the server's packet limit (#218)
+- fix(schema): a diff covers PostgreSQL keys, indexes, types and views (#236)
+- fix(init): a host without the gfs-postgres image pulls the published one (#260)
+- fix(compute-kubernetes): a VolumeSnapshot is never deleted before it is ready (#223), and a checkout works on a volume that has grown (#233)
+
+## [0.7.3] - 2026-12-13
+
+### Bug Fixes
+
+- fix(compute-kubernetes): a checkout keeps the Service of the instance, so another database cannot take its port (#242)
+
+## [0.7.2] - 2026-12-12
+
+### Bug Fixes
+
+- fix(users): the reading roles can read the tables a managed user creates (#240)
+
+## [0.7.1] - 2026-12-12
+
+### Bug Fixes
+
+- fix(users): a `readonly` PostgreSQL user can read sequences, which `pg_dump` needs (#239)
+
+## [0.7.0] - 2026-12-12
+
+### Features
+
+- feat(compute-kubernetes): a caller can choose the instance name and give an instance extension at init: one named Secret mounted read-only in the database container, `GFS_` variables pointing at its files, and one init step run last in the database image on the pod's scratch volumes. The extension is validated (no volume, path or init container gfs owns, no path on the data directory), recorded in the repository config, and re-applied by every rebuild (checkout, snapshot restore, compute start). The Docker runtime refuses an extension
+
+### Bug Fixes
+
+- fix(init): `gfs init` and `gfs compute start` return only once the database answers (#215)
+- fix(query): the password and the SQL are no longer on the client's command line (#210)
+
+## [0.6.0] - 2026-12-10
+
+### Bug Fixes
+
+- fix(compute-kubernetes): database pods no longer mount a service account token (#230)
+- fix(query): MySQL and ClickHouse queries inside the instance receive their SQL on stdin (#234)
+
+## [0.5.6] - 2026-12-04
+
+### Features
+
+- feat: MongoDB 7.0 and Elasticsearch 8.15.3 providers (#213)
+- feat: gfs-postgres images for PostgreSQL 14 and 15 (#227)
+
+## [0.5.5] - 2026-11-28
+
+### Features
+
+- feat(gfs-postgres): recorded extension archives are unpacked before PostgreSQL starts
+
+### Bug Fixes
+
+- fix(compute-docker): extensions load when PostgreSQL runs as the host user
+
+## [0.5.4] - 2026-11-28
+
+From this release on, there are no macOS or Windows binaries.
+
+### Security
+
+- fix: a database user could gain superuser rights in a clone, and source data could inject SQL. Functions of the gfs extension pin their search path and run as restricted owners, and secrets no longer pass through command arguments. See [GHSA-5xh8-496p-wpj8](https://github.com/Guepard-Corp/gfs/security/advisories/GHSA-5xh8-496p-wpj8)
+
+## [0.5.3] - 2026-11-15
+
+### Features
+
+- feat(compute-kubernetes): `GFS_K8S_NODE_SELECTOR` schedules databases on labelled nodes
+
+## [0.5.2] - 2026-11-14
+
+### Features
+
+- feat(compute-kubernetes): `GFS_K8S_TLS_SECRET` mounts a TLS certificate into the PostgreSQL pod
+
+## [0.5.1] - 2026-11-14
+
+### Features
+
+- feat: gfs-postgres images for PostgreSQL 16, 17 and 18 are published on ghcr.io
+- feat: Linux arm64 binary
+
+## [0.5.0] - 2026-11-14
+
+### Features
+
+- feat: SQLite provider — a file-based database versioned without any container runtime. `gfs init --database-provider sqlite` provisions nothing; commit, checkout, branching, schema capture, export and import all run against the SQLite amalgamation linked into the binary, so the recorded engine version is reproducible rather than inherited from whatever `sqlite3` the host has. Snapshots are quiesced through SQLite's own write lock, which is what a container could not do for it — the writer is the user's application, not anything GFS controls
+- feat(fsck): `gfs fsck` reports unreachable objects, dangling references and unidentifiable entries in the object store, without removing anything. Exits `0` clean, `1` unreachable found, `2` corrupt, `3` the check could not be completed — `3` is a statement about the run rather than the repository, and is the ordinary answer on a cluster-backed repository whose cluster cannot be reached. `--grace` defaults to 24 hours and has a one-hour floor; going below it needs `--disable-grace-period-check`, because without the window an in-flight commit's snapshot can be reported as garbage. `--plan` records the marked set under `.gfs/gc/<id>/` for a future `gfs gc`, and is refused whenever a plan would be untrustworthy: an inconsistent repository, unverified snapshots, or an incomplete walk
+- feat(user): `gfs user` creates database users, applies role presets and grants privileges
+- feat(branch): a deleted branch can be restored for 30 days with `gfs branch --restore`
+- feat(clone): a lazy clone detects changes on its source instead of serving stale rows, and `gfs fetch`, `pull`, `remote` and `freeze` act on them
+- feat(cli): `gfs destroy` removes the database instance and the repository
+- feat(storage): `gfs storage reclaim` deletes ZFS volumes left by databases destroyed earlier
+
+### Security
+
+- fix(mcp): every HTTP transport requires a bearer token
+
+### Bug Fixes
+
 - fix: `gfs checkout` of a commit whose snapshot tree is missing reported success and handed over an **empty database**. The restore treated "this commit records no snapshot" and "this commit's snapshot is gone" as the same case; `gfs schema show` still printed the real DDL, so only a query noticed, and a commit taken from that state recorded the emptiness as a legitimate breaking change. It now refuses and names the missing tree. The Kubernetes runtime, where the real restore is a PVC VolumeSnapshot and no filesystem snapshot is expected, is unaffected
 - fix: a symlinked database — or a symlinked directory containing one — was committed as a success with **zero data** in the snapshot. The refusal existed but only on the conventional-name path; the discovery path's symlink check was guarded by `DirEntry::metadata()`, which does not follow links on Unix, so it never once fired. The snapshot held a dangling link, the schema was empty, and a later checkout returned whatever the outside file said at that moment
 - fix: `gfs export` truncated any TEXT value at an embedded NUL byte. `quote()` is C-string based, so `x'610062'` dumped as `'a'` and restored as `'a'`, exit 0. Such values now go out as a blob cast
@@ -61,8 +182,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - fix: `gfs export` silently destroyed a contentless or external-content FTS5 index. Such a table stores nothing retrievable of its own, so repopulating it from its own rows wrote NULLs: the dump restored without error, kept the row count, and returned nothing for every `MATCH`. Export now refuses, naming the table and pointing at `sqlite3 .dump`, which writes the index's shadow tables directly
 - fix: MCP `init` accepted a `database_version` the provider does not support and wrote it to the repo config permanently, and reported a Docker daemon failure for an unknown provider name — both of which the CLI already refused. The check now lives in `InitRepositoryUseCase`, which every caller reaches, rather than in one caller
 - fix: a column made unique by an expression index — `CREATE UNIQUE INDEX ix ON t(lower(a))` — is now reported unique, while one whose key spans two columns (`t(a || b)`) is correctly not. The two are indistinguishable through SQLite's pragmas, so this reads the index DDL; the reader is written so that every case it cannot parse under-claims rather than over-claims
-- fix: Windows snapshot/clone use `robocopy /E /COPY:DAT` instead of `/COPYALL` so commits do not require copying audit (SACL) information, which failed on Windows 11 ([issue #34](https://github.com/Guepard-Corp/gfs/issues/34))
-- fix: Correct opencode.json MCP configuration format to use command array with type: local for proper OpenCode integration
+- fix(checkout): uncommitted changes are no longer overwritten without `--force`
+- fix: a commit and a checkout running at the same time could lose a commit
 
 ### Chores
 
@@ -70,6 +191,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - chore: `scripts/gfs-reclaim-orphan-snapshots.py` lists and removes snapshot trees no commit refers to. A commit killed between taking its snapshot and writing its commit object leaves one behind, and there is no `gfs gc`
 - chore: the SQLite end-to-end suites now run on Linux as well as macOS (`cfg(unix)` rather than `cfg(target_os = "macos")`), which is where the snapshot guard matters most — `cp --reflink=auto` degrades to a deep copy on ext4. Adds a concurrency test that commits repeatedly against a live writer and asserts every snapshot is structurally sound, holds a row count the database passed through, and contains only whole transactions
 - chore: `scripts/sqlite-snapshot-torture.py` bounds its writer at `GFS_TORTURE_MAX_ROWS` (default 2,000,000, about 90 MB). Unbounded, twelve rounds wrote 59.8M rows and left a 7.5 GB repository, because each round runs for as long as the growing commit takes
+
+## [0.4.0] - 2026-06-29
+
+### Features
+
+- feat(clone): a large table is copied with parallel connections, and a partial read copies in the background
+- feat(mcp): the `commit` tool reports its progress
+
+### Bug Fixes
+
+- fix(clone): a table with local inserts, updates or deletes is no longer read from the source
+
+## [0.3.2] - 2026-05-25
+
+### Bug Fixes
+
+- fix: the data directory of PostgreSQL 18
+
+## [0.3.1] - 2026-05-25
+
+### Features
+
+- feat: Native Qwery support — the installer now detects Qwery (`~/.qwery` or the `qwery`/`qwery-tui` CLI) and injects the GFS skills into `~/.qwery/skills/` and the Qwery agent into `~/.qwery/agents/`
+
+## [0.3.0] - 2026-05-24
+
+### Bug Fixes
+
+- fix: Correct opencode.json MCP configuration format to use command array with type: local for proper OpenCode integration
+- fix(windows): a PostgreSQL data directory on a Windows bind mount is reliable
+
+## [0.2.1] - 2026-04-02
+
+### Bug Fixes
+
+- fix: Windows snapshot/clone use `robocopy /E /COPY:DAT` instead of `/COPYALL` so commits do not require copying audit (SACL) information, which failed on Windows 11 ([issue #34](https://github.com/Guepard-Corp/gfs/issues/34))
+- fix(windows): Docker bind paths and read-only attributes
 
 ## [0.2.0] - 2026-03-23
 
@@ -132,7 +290,26 @@ Binaries for this release are available on [GitHub Releases](https://github.com/
 
 Binaries for this release are available on [GitHub Releases](https://github.com/Guepard-Corp/gfs/releases/tag/v0.1.3).
 
-[Unreleased]: https://github.com/Guepard-Corp/gfs/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/Guepard-Corp/gfs/compare/v0.8.1...HEAD
+[0.8.1]: https://github.com/Guepard-Corp/gfs/compare/v0.8.0...v0.8.1
+[0.8.0]: https://github.com/Guepard-Corp/gfs/compare/v0.7.3...v0.8.0
+[0.7.3]: https://github.com/Guepard-Corp/gfs/compare/v0.7.2...v0.7.3
+[0.7.2]: https://github.com/Guepard-Corp/gfs/compare/v0.7.1...v0.7.2
+[0.7.1]: https://github.com/Guepard-Corp/gfs/compare/v0.7.0...v0.7.1
+[0.7.0]: https://github.com/Guepard-Corp/gfs/compare/v0.6.0...v0.7.0
+[0.6.0]: https://github.com/Guepard-Corp/gfs/compare/v0.5.6...v0.6.0
+[0.5.6]: https://github.com/Guepard-Corp/gfs/compare/v0.5.5...v0.5.6
+[0.5.5]: https://github.com/Guepard-Corp/gfs/compare/v0.5.4...v0.5.5
+[0.5.4]: https://github.com/Guepard-Corp/gfs/compare/v0.5.3...v0.5.4
+[0.5.3]: https://github.com/Guepard-Corp/gfs/compare/v0.5.2...v0.5.3
+[0.5.2]: https://github.com/Guepard-Corp/gfs/compare/v0.5.1...v0.5.2
+[0.5.1]: https://github.com/Guepard-Corp/gfs/compare/v0.5.0...v0.5.1
+[0.5.0]: https://github.com/Guepard-Corp/gfs/compare/v0.4.0...v0.5.0
+[0.4.0]: https://github.com/Guepard-Corp/gfs/compare/v0.3.2...v0.4.0
+[0.3.2]: https://github.com/Guepard-Corp/gfs/compare/v0.3.1...v0.3.2
+[0.3.1]: https://github.com/Guepard-Corp/gfs/compare/v0.3.0...v0.3.1
+[0.3.0]: https://github.com/Guepard-Corp/gfs/compare/v0.2.1...v0.3.0
+[0.2.1]: https://github.com/Guepard-Corp/gfs/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/Guepard-Corp/gfs/compare/v0.1.13...v0.2.0
 [0.1.13]: https://github.com/Guepard-Corp/gfs/releases/tag/v0.1.13
 [0.1.12]: https://github.com/Guepard-Corp/gfs/releases/tag/v0.1.12
