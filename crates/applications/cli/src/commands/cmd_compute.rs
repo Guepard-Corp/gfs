@@ -144,7 +144,8 @@ async fn reprovision(
         .is_some_and(|r| is_kubernetes_provider(&r.runtime_provider));
 
     let id = if runs_on_kubernetes {
-        let _repo_lock = RepoLock::acquire_waiting(repo_path, LOCK_WAIT)?;
+        let _repo_lock =
+            RepoLock::acquire_waiting(repo_path, LOCK_WAIT).map_err(|e| anyhow::anyhow!("{e}"))?;
         let data_pvc = stable_data_pvc(recorded);
         let storage = gfs_storage_kubernetes::KubernetesStorage::new(None).await?;
         storage
