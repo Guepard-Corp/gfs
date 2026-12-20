@@ -19,7 +19,9 @@ use gfs_domain::ports::repository::Repository;
 use gfs_domain::ports::storage::{StoragePort, VolumeId};
 use gfs_domain::repo_utils::repo_layout;
 use gfs_domain::repo_utils::repo_lock::RepoLock;
-use gfs_domain::usecases::repository::checkout_repo_usecase::{CheckoutRepoUseCase, LOCK_WAIT};
+use gfs_domain::usecases::repository::checkout_repo_usecase::{
+    CheckoutRepoError, CheckoutRepoUseCase, LOCK_WAIT,
+};
 use gfs_domain::usecases::repository::startup_probes;
 #[cfg(unix)]
 use gfs_domain::utils::current_user;
@@ -127,7 +129,51 @@ pub async fn run(path: Option<PathBuf>, action: ComputeAction, json_output: bool
             .await;
         }
     }
+    if matches!(action, ComputeAction::Restart { .. })
+        && let Some(rebuilt) =
+            rebuild_on_recorded_port(repository, &compute, &id, &repo_path).await?
+    {
+        let status = compute.status(&rebuilt).await?;
+        return print_restarted(&status, path.as_ref(), json_output);
+    }
     dispatch_dyn(compute.as_ref(), &id, action, path, json_output).await
+}
+
+async fn rebuild_on_recorded_port(
+    repository: Arc<dyn Repository>,
+    compute: &Arc<dyn Compute>,
+    id: &str,
+    repo_path: &std::path::Path,
+) -> Result<Option<InstanceId>> {
+    let is_recorded_instance = GfsConfig::load(repo_path)
+        .ok()
+        .and_then(|config| config.runtime)
+        .is_some_and(|runtime| runtime.container_name == id);
+    if !is_recorded_instance {
+        return Ok(None);
+    }
+    let registry = Arc::new(InMemoryDatabaseProviderRegistry::new());
+    containers::register_all(registry.as_ref()).context("register providers")?;
+    CheckoutRepoUseCase::new(repository, compute.clone(), registry)
+        .rebuild_on_recorded_port(repo_path)
+        .await
+        .map_err(|error| match error {
+            CheckoutRepoError::Compute(error) => suggest_reprovision(error),
+            other => other.into(),
+        })
+}
+
+fn print_restarted(
+    status: &InstanceStatus,
+    path: Option<&PathBuf>,
+    json_output: bool,
+) -> Result<()> {
+    if json_output {
+        print_status_json(status, None, path, Some("restart"))
+    } else {
+        println_safe!("{} Compute restarted", green("✓"))?;
+        print_status(status, None, path)
+    }
 }
 
 async fn reprovision(
@@ -221,10 +267,19 @@ fn handle_config(path: Option<PathBuf>, key: &str, value: &str, json_output: boo
                 )?;
                 return Ok(());
             }
+            let applied_by = if config
+                .runtime
+                .is_some_and(|r| is_kubernetes_provider(&r.runtime_provider))
+            {
+                "gfs checkout <branch>"
+            } else {
+                "gfs compute restart"
+            };
             println_safe!(
-                "{} database_port updated to {}. Run 'gfs compute restart' to apply.",
+                "{} database_port updated to {}. Run '{}' to apply.",
                 green("✓"),
-                port
+                port,
+                applied_by
             )?;
             Ok(())
         }
@@ -310,13 +365,7 @@ async fn dispatch_dyn(
                 .map_err(suggest_reprovision)?;
             let repo_path = path.clone().unwrap_or_else(get_repo_dir);
             wait_until_answering(compute, &instance_id, &repo_path).await?;
-            let data_dir: Option<&str> = None;
-            if json_output {
-                print_status_json(&status, data_dir, path.as_ref(), Some("restart"))?;
-            } else {
-                println_safe!("{} Compute restarted", green("✓"))?;
-                print_status(&status, data_dir, path.as_ref())?;
-            }
+            print_restarted(&status, path.as_ref(), json_output)?;
         }
 
         ComputeAction::Pause { .. } => {

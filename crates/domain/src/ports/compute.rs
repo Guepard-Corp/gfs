@@ -691,6 +691,15 @@ pub trait Compute: Send + Sync {
         compute_data_path: &str,
     ) -> Result<Option<std::path::PathBuf>>;
 
+    async fn is_published_on(
+        &self,
+        _id: &InstanceId,
+        _compute_port: u16,
+        _host_port: u16,
+    ) -> Result<bool> {
+        Ok(true)
+    }
+
     /// Stop the instance if running, then remove it. Used when recreating a container with a new data bind.
     async fn remove_instance(&self, id: &InstanceId) -> Result<()>;
 

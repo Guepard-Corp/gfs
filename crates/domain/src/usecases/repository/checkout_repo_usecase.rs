@@ -54,6 +54,12 @@ pub enum CheckoutRepoError {
     Busy(String),
 
     #[error(
+        "port {0} is already in use, so the database was left as it is. Free the port, or choose \
+         another one with `gfs compute config db.port <port>`"
+    )]
+    PortInUse(u16),
+
+    #[error(
         "the workspace '{0}' holds no data, so a rebuilt instance would start as a new, \
          empty database. Restore a commit into it with `gfs checkout --force <branch>`"
     )]
@@ -426,14 +432,7 @@ impl<R: DatabaseProviderRegistry> CheckoutRepoUseCase<R> {
         &self,
         path: &Path,
     ) -> std::result::Result<InstanceId, CheckoutRepoError> {
-        let _repo_lock = RepoLock::acquire_waiting(path, LOCK_WAIT).map_err(|e| match e {
-            LockError::Busy(_) => CheckoutRepoError::Busy(format!(
-                "another operation has held this repository's lock for over {} seconds; \
-                 retry once it finishes",
-                LOCK_WAIT.as_secs()
-            )),
-            LockError::Io(e) => CheckoutRepoError::Repository(RepositoryError::Io(e)),
-        })?;
+        let _repo_lock = lock_for_rebuild(path)?;
         let lost = self.recorded_instance(path).await?;
 
         // The engine would initialise an empty directory as a new, blank database.
@@ -448,6 +447,51 @@ impl<R: DatabaseProviderRegistry> CheckoutRepoUseCase<R> {
         self.ensure_compute_started_after_checkout(path, &lost)
             .await?;
         self.recorded_instance(path).await
+    }
+
+    pub async fn rebuild_on_recorded_port(
+        &self,
+        path: &Path,
+    ) -> std::result::Result<Option<InstanceId>, CheckoutRepoError> {
+        if self.port_to_apply(path).await?.is_none() {
+            return Ok(None);
+        }
+        prepare_running_database(self.compute.as_ref(), self.registry.as_ref(), path).await;
+        let _repo_lock = lock_for_rebuild(path)?;
+        let Some(port) = self.port_to_apply(path).await? else {
+            return Ok(None);
+        };
+        refuse_port_in_use(port)?;
+        let outdated = self.recorded_instance(path).await?;
+        self.compute.stop(&outdated).await?;
+        self.compute.remove_instance(&outdated).await?;
+        self.ensure_compute_started_after_checkout(path, &outdated)
+            .await?;
+        self.recorded_instance(path).await.map(Some)
+    }
+
+    async fn port_to_apply(
+        &self,
+        path: &Path,
+    ) -> std::result::Result<Option<u16>, CheckoutRepoError> {
+        let Some(environment) = self.repository.get_environment_config(path).await? else {
+            return Ok(None);
+        };
+        let Some(port) = environment.database_port else {
+            return Ok(None);
+        };
+        let Some(provider) = self.registry.get(&environment.database_provider) else {
+            return Ok(None);
+        };
+        let Ok(container) = provider.require_container() else {
+            return Ok(None);
+        };
+        let instance = self.recorded_instance(path).await?;
+        let applied = self
+            .compute
+            .is_published_on(&instance, container.default_port(), port)
+            .await?;
+        Ok((!applied).then_some(port))
     }
 
     async fn recorded_instance(
@@ -836,6 +880,26 @@ fn repair_owner(container_user: Option<&str>, data_dir_owner: Option<&str>) -> O
         user => data_dir_owner
             .map(str::to_string)
             .or(user.map(str::to_string)),
+    }
+}
+
+fn lock_for_rebuild(path: &Path) -> std::result::Result<RepoLock, CheckoutRepoError> {
+    RepoLock::acquire_waiting(path, LOCK_WAIT).map_err(|e| match e {
+        LockError::Busy(_) => CheckoutRepoError::Busy(format!(
+            "another operation has held this repository's lock for over {} seconds; \
+             retry once it finishes",
+            LOCK_WAIT.as_secs()
+        )),
+        LockError::Io(e) => CheckoutRepoError::Repository(RepositoryError::Io(e)),
+    })
+}
+
+fn refuse_port_in_use(port: u16) -> std::result::Result<(), CheckoutRepoError> {
+    match std::net::TcpListener::bind(("0.0.0.0", port)) {
+        Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+            Err(CheckoutRepoError::PortInUse(port))
+        }
+        _ => Ok(()),
     }
 }
 
@@ -1562,6 +1626,8 @@ mod tests {
         provisioned_image: std::sync::Mutex<Option<String>>,
         provisioned: std::sync::Mutex<Option<ComputeDefinition>>,
         refuses_to_start: bool,
+        published_on: Option<u16>,
+        removed: std::sync::Mutex<bool>,
     }
 
     #[async_trait]
@@ -1590,7 +1656,10 @@ mod tests {
                 exit_code: None,
             })
         }
-        async fn stop(&self, _: &InstanceId) -> crate::ports::compute::Result<InstanceStatus> {
+        async fn stop(&self, id: &InstanceId) -> crate::ports::compute::Result<InstanceStatus> {
+            if self.published_on.is_some() {
+                return self.status(id).await;
+            }
             Err(ComputeError::NotFound("container-1".into()))
         }
         async fn restart(&self, id: &InstanceId) -> crate::ports::compute::Result<InstanceStatus> {
@@ -1662,7 +1731,21 @@ mod tests {
             Err(ComputeError::NotFound("container-1".into()))
         }
         async fn remove_instance(&self, _id: &InstanceId) -> crate::ports::compute::Result<()> {
+            if self.published_on.is_some() {
+                *self.removed.lock().unwrap() = true;
+                return Ok(());
+            }
             Err(ComputeError::NotFound("container-1".into()))
+        }
+        async fn is_published_on(
+            &self,
+            _: &InstanceId,
+            _: u16,
+            host_port: u16,
+        ) -> crate::ports::compute::Result<bool> {
+            self.published_on
+                .map(|port| port == host_port)
+                .ok_or_else(|| ComputeError::NotFound("container-1".into()))
         }
         async fn get_task_connection_info(
             &self,
@@ -2033,6 +2116,82 @@ mod tests {
             "{error}"
         );
         assert!(compute.provisioned.lock().unwrap().is_none());
+        assert_eq!(recorded_container(repo.path()), "lost");
+    }
+
+    fn published_on(port: u16) -> Arc<MockComputeRemoved> {
+        Arc::new(MockComputeRemoved {
+            published_on: Some(port),
+            ..Default::default()
+        })
+    }
+
+    fn record_port(repo: &Path, port: Option<u16>) {
+        let mut config = crate::model::config::GfsConfig::load(repo).unwrap();
+        config.environment.as_mut().unwrap().database_port = port;
+        config.save(repo).unwrap();
+    }
+
+    fn free_port() -> u16 {
+        std::net::TcpListener::bind(("0.0.0.0", 0))
+            .and_then(|listener| listener.local_addr())
+            .unwrap()
+            .port()
+    }
+
+    #[tokio::test]
+    async fn a_newly_recorded_port_rebuilds_the_instance_on_the_same_data() {
+        let repo = repository_whose_instance_is_lost(Some("rows"));
+        let port = free_port();
+        record_port(repo.path(), Some(port));
+        let compute = published_on(1);
+
+        let rebuilt = reprovisioning(compute.clone())
+            .rebuild_on_recorded_port(repo.path())
+            .await
+            .unwrap();
+
+        assert_eq!(rebuilt.unwrap().0, "new-container");
+        assert!(*compute.removed.lock().unwrap());
+        let definition = compute.provisioned.lock().unwrap().clone().unwrap();
+        let workspace = repo.path().join(".gfs/workspaces/main/0/data");
+        assert_eq!(definition.ports[0].host_port, Some(port));
+        assert_eq!(definition.host_data_dir.as_deref(), Some(&*workspace));
+        assert!(workspace.join("rows").exists());
+    }
+
+    #[tokio::test]
+    async fn an_instance_already_on_its_recorded_port_or_without_one_is_not_rebuilt() {
+        for (recorded, published) in [(Some(55432), 55432), (None, 40000)] {
+            let repo = repository_whose_instance_is_lost(Some("rows"));
+            record_port(repo.path(), recorded);
+            let compute = published_on(published);
+
+            let rebuilt = reprovisioning(compute.clone())
+                .rebuild_on_recorded_port(repo.path())
+                .await
+                .unwrap();
+
+            assert!(rebuilt.is_none());
+            assert!(!*compute.removed.lock().unwrap());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_port_in_use_is_refused_while_the_instance_still_exists() {
+        let repo = repository_whose_instance_is_lost(Some("rows"));
+        let holder = std::net::TcpListener::bind(("0.0.0.0", 0)).unwrap();
+        let port = holder.local_addr().unwrap().port();
+        record_port(repo.path(), Some(port));
+        let compute = published_on(1);
+
+        let error = reprovisioning(compute.clone())
+            .rebuild_on_recorded_port(repo.path())
+            .await
+            .unwrap_err();
+
+        assert!(matches!(error, CheckoutRepoError::PortInUse(p) if p == port));
+        assert!(!*compute.removed.lock().unwrap());
         assert_eq!(recorded_container(repo.path()), "lost");
     }
 
