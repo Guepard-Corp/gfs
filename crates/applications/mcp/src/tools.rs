@@ -1251,6 +1251,15 @@ async fn start_or_restart(
     repo_path: &std::path::Path,
     restart: bool,
 ) -> Result<(InstanceId, InstanceStatus), McpError> {
+    if restart
+        && let Some(rebuilt) = rebuild_on_recorded_port(compute, instance_id, repo_path).await?
+    {
+        let status = compute
+            .status(&rebuilt)
+            .await
+            .map_err(|e| to_error_data(e.to_string()))?;
+        return Ok((rebuilt, status));
+    }
     let active = match repo_layout::get_active_workspace_data_dir(repo_path) {
         Ok(p) => p.to_string_lossy().into_owned(),
         Err(_) => return just_start_or_restart(compute, instance_id, restart).await,
@@ -1340,6 +1349,26 @@ async fn start_or_restart(
         return Ok((new_id, status));
     }
     just_start_or_restart(compute, instance_id, restart).await
+}
+
+async fn rebuild_on_recorded_port(
+    compute: &Arc<dyn Compute>,
+    instance_id: &InstanceId,
+    repo_path: &Path,
+) -> Result<Option<InstanceId>, McpError> {
+    let is_recorded_instance = GfsConfig::load(repo_path)
+        .ok()
+        .and_then(|config| config.runtime)
+        .is_some_and(|runtime| runtime.container_name == instance_id.0);
+    if !is_recorded_instance {
+        return Ok(None);
+    }
+    let registry = Arc::new(InMemoryDatabaseProviderRegistry::new());
+    containers::register_all(registry.as_ref()).map_err(|e| to_error_data(e.to_string()))?;
+    CheckoutRepoUseCase::new(Arc::new(GfsRepository::new()), compute.clone(), registry)
+        .rebuild_on_recorded_port(repo_path)
+        .await
+        .map_err(|e| to_error_data(e.to_string()))
 }
 
 async fn just_start_or_restart(

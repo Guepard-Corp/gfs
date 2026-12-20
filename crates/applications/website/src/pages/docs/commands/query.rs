@@ -22,7 +22,7 @@ gfs query"/>
             </ul>
 
             <h2>"Description"</h2>
-            <p>"The "<code>"query"</code>" command lets you interact with your GFS-managed database directly from the CLI. On Docker and Kubernetes, it uses the client inside the database container."</p>
+            <p>"The "<code>"query"</code>" command lets you interact with your GFS-managed database directly from the CLI. On Docker, it uses the client of the database, which must be installed on your machine: "<code>"psql"</code>", "<code>"mysql"</code>", "<code>"clickhouse-client"</code>", "<code>"mongosh"</code>", "<code>"curl"</code>" for Elasticsearch, or a DuckDB 2.x CLI. SQLite queries need no client, only the interactive terminal needs "<code>"sqlite3"</code>". On Kubernetes, queries run inside the database pod, and there is no interactive terminal."</p>
             <ul>
                 <li>"Execute ad-hoc SQL queries and see results in the terminal"</li>
                 <li>"Open an interactive terminal session when no query is provided"</li>

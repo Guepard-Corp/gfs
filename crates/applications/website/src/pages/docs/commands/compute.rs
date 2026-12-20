@@ -33,7 +33,7 @@ pub fn CommandCompute() -> impl IntoView {
             </ul>
 
             <h2>"Compute Config Keys"</h2>
-            <p>"Use "<code>"gfs compute config <KEY> <VALUE>"</code>" to update runtime settings. A change takes effect when the container is rebuilt, for example when you switch to another branch. "<code>"gfs compute restart"</code>" does not apply it."</p>
+            <p>"Use "<code>"gfs compute config <KEY> <VALUE>"</code>" to update runtime settings. A change takes effect after "<code>"gfs compute restart"</code>", or at the next "<code>"gfs checkout"</code>" on Kubernetes. Up to version 0.8.1, the restart does not apply it: switch to another branch instead."</p>
             <ul>
                 <li><code>"db.port"</code>" - Host port bound to the database container (e.g., "<code>"5432"</code>"). To have a fixed port from the start, pass "<code>"--port"</code>" to "<code>"gfs init"</code>"."</li>
             </ul>
