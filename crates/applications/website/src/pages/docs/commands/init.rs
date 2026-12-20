@@ -59,7 +59,7 @@ pub fn CommandInit() -> impl IntoView {
             </ol>
 
             <h2>"Query Your Database"</h2>
-            <p>"Use "<code>"gfs query"</code>" to run SQL or open an interactive session. No separate database client needed:"</p>
+            <p>"Use "<code>"gfs query"</code>" to run SQL or open an interactive session. The client of the database, such as "<code>"psql"</code>", must be installed:"</p>
             <CodeBlock code="gfs query \"SELECT 1\"
     gfs query  # interactive terminal"/>
 
