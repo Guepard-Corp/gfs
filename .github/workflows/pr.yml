@@ -4,6 +4,7 @@ on:
   pull_request:
     branches:
       - main
+      - 'release/**'
 
 # Cancel superseded runs when new commits land on the same PR.
 concurrency:
@@ -17,6 +18,9 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@v7
+
+      - name: Test the release version rules
+        run: .github/scripts/next-release-version-test.sh
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
