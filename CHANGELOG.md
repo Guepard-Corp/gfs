@@ -12,6 +12,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - feat: `gfs init --database-provider duckdb-server --from FILE` starts from a copy of a DuckDB file, 1.x or 2.0, on Docker and Kubernetes. The original is left unchanged. A file that another program has open, or whose changes are still in its `.wal`, is refused
 
+## [0.8.2] - 2026-12-21
+
 ### Bug Fixes
 
 - fix(compute): `gfs compute restart` applies a port set with `gfs compute config db.port`. It restarted the same container, whose port cannot change; the container is now rebuilt on the same data. A port already in use is refused before the database is stopped
