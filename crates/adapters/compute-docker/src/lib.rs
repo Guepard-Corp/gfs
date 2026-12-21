@@ -1401,6 +1401,29 @@ impl Compute for DockerCompute {
         Ok(None)
     }
 
+    async fn is_published_on(
+        &self,
+        id: &InstanceId,
+        compute_port: u16,
+        host_port: u16,
+    ) -> Result<bool> {
+        let info = self
+            .docker
+            .inspect_container(&id.0, None)
+            .await
+            .map_err(|e| classify(&id.0, e))?;
+        // A stopped container has no published ports, only the bindings it was created with.
+        let bindings = info
+            .host_config
+            .and_then(|host| host.port_bindings)
+            .and_then(|mut ports| ports.remove(&format!("{compute_port}/tcp")))
+            .flatten()
+            .unwrap_or_default();
+        Ok(bindings
+            .iter()
+            .any(|binding| binding.host_port.as_deref() == Some(&host_port.to_string())))
+    }
+
     async fn remove_instance(&self, id: &InstanceId) -> Result<()> {
         self.refuse_unmanaged(id).await?;
         let _ = self.docker.stop_container(&id.0, None).await;

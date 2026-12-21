@@ -12,6 +12,11 @@ on:
           - major
           - minor
           - patch
+      candidate:
+        description: 'Publish a candidate (X.Y.Z-rc.N) to test; the installer keeps the current release'
+        required: true
+        default: false
+        type: boolean
 
 jobs:
   create-release:
@@ -20,10 +25,38 @@ jobs:
       contents: write
     outputs:
       version: ${{ steps.new_version.outputs.version }}
+      candidate: ${{ steps.new_version.outputs.candidate }}
+      latest: ${{ steps.new_version.outputs.latest }}
     steps:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
+
+      - name: Calculate new version
+        id: new_version
+        env:
+          BUMP: ${{ inputs.version_type }}
+          CANDIDATE: ${{ inputs.candidate }}
+        run: |
+          current="$(sed -nE 's/^version[[:space:]]*=[[:space:]]*"([^"]*)".*/\1/p' Cargo.toml | head -n 1)"
+          plan="$(.github/scripts/next-release-version.sh "$BUMP" "$CANDIDATE" "$GITHUB_REF_NAME" "$current")"
+          echo "$plan" >> "$GITHUB_OUTPUT"
+          {
+            echo "### Release plan"
+            echo '```'
+            echo "$plan"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: List what changed since the last candidate
+        if: steps.new_version.outputs.last_candidate_tag != ''
+        env:
+          LAST_CANDIDATE: ${{ steps.new_version.outputs.last_candidate_tag }}
+        run: |
+          {
+            echo "### Changes not in $LAST_CANDIDATE"
+            git log --no-merges --pretty='- %s (%h)' "$LAST_CANDIDATE..HEAD"
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
@@ -55,36 +88,6 @@ jobs:
       - name: Run tests
         run: cargo test --verbose
 
-      - name: Get current version
-        id: current_version
-        run: |
-          VERSION=$(grep '^version' Cargo.toml | head -n 1 | sed 's/.*"\([^"]*\)".*/\1/')
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-
-      - name: Calculate new version
-        id: new_version
-        run: |
-          CURRENT=${{ steps.current_version.outputs.version }}
-          IFS='.' read -r MAJOR MINOR PATCH <<< "$CURRENT"
-
-          case "${{ github.event.inputs.version_type }}" in
-            major)
-              MAJOR=$((MAJOR + 1))
-              MINOR=0
-              PATCH=0
-              ;;
-            minor)
-              MINOR=$((MINOR + 1))
-              PATCH=0
-              ;;
-            patch)
-              PATCH=$((PATCH + 1))
-              ;;
-          esac
-
-          NEW_VERSION="$MAJOR.$MINOR.$PATCH"
-          echo "version=$NEW_VERSION" >> "$GITHUB_OUTPUT"
-
       - name: Update Cargo.toml and Cargo.lock
         run: |
           sed -i 's/^version[[:space:]]*=.*/version      = "${{ steps.new_version.outputs.version }}"/' Cargo.toml
@@ -96,13 +99,16 @@ jobs:
         run: |
           grep '^version' Cargo.toml | head -n 1
 
-      - name: Commit and push
+      - name: Commit the version
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git add Cargo.toml Cargo.lock
           git commit -m "chore: bump version to ${{ steps.new_version.outputs.version }}"
-          git push origin main
+
+      - name: Push the version to the branch
+        if: steps.new_version.outputs.candidate != 'true'
+        run: git push origin "HEAD:$GITHUB_REF_NAME"
 
       - name: Create tag
         run: |
@@ -111,11 +117,10 @@ jobs:
 
       - name: Generate changelog from conventional commits
         id: changelog
+        env:
+          CURRENT_TAG: v${{ steps.new_version.outputs.version }}
+          PREVIOUS_TAG: ${{ steps.new_version.outputs.previous_tag }}
         run: |
-          # Find the previous tag (skip the one we just created)
-          CURRENT_TAG="v${{ steps.new_version.outputs.version }}"
-          PREVIOUS_TAG=$(git tag --sort=-v:refname | grep '^v' | grep -v "^${CURRENT_TAG}$" | head -n 1)
-
           if [ -z "$PREVIOUS_TAG" ]; then
             RANGE="HEAD"
           else
@@ -172,7 +177,8 @@ jobs:
           name: Release ${{ steps.new_version.outputs.version }}
           body_path: changelog.md
           draft: false
-          prerelease: false
+          prerelease: ${{ steps.new_version.outputs.candidate }}
+          make_latest: false
 
   build-binaries:
     needs: create-release
@@ -248,6 +254,8 @@ jobs:
         with:
           tag_name: v${{ needs.create-release.outputs.version }}
           files: ./${{ matrix.artifact_name }}.tar.gz
+          prerelease: ${{ needs.create-release.outputs.candidate }}
+          make_latest: false
 
   build-binaries-hosted:
     needs: create-release
@@ -296,6 +304,20 @@ jobs:
         with:
           tag_name: v${{ needs.create-release.outputs.version }}
           files: ./gfs-ai-tools-${{ needs.create-release.outputs.version }}.tar.gz
+          prerelease: ${{ needs.create-release.outputs.candidate }}
+          make_latest: false
+
+  mark-latest:
+    needs: [create-release, build-binaries, build-binaries-hosted, build-ai-tools]
+    if: ${{ !cancelled() && needs.create-release.outputs.latest == 'true' && needs.build-binaries.result == 'success' && needs.build-binaries-hosted.result != 'failure' && needs.build-ai-tools.result == 'success' }}
+    runs-on: ${{ fromJSON(vars.RUNNER_AMD64 || '"ubuntu-24.04"') }}
+    permissions:
+      contents: write
+    steps:
+      - name: Point releases/latest, which the installer downloads from, at this release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release edit "v${{ needs.create-release.outputs.version }}" --repo "$GITHUB_REPOSITORY" --latest
 
   release-images:
     needs: create-release
