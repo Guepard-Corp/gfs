@@ -616,6 +616,43 @@ fn a_checkout_whose_snapshot_is_missing_fails_instead_of_emptying_the_database()
 // The snapshot guard, under a writer that does not stop
 // ---------------------------------------------------------------------------
 
+fn commit_while_written(repo: &Path, message: &str) -> bool {
+    let (ok, _, stderr) = cli_runner::run_gfs_subprocess_checked([
+        "gfs",
+        "commit",
+        "-m",
+        message,
+        "--path",
+        repo.to_str().unwrap(),
+    ]);
+    assert!(
+        ok || stderr.contains("Refusing to snapshot a database that is being written"),
+        "a commit either succeeds or is refused because of the writer: {stderr}"
+    );
+    ok
+}
+
+#[test]
+fn a_commit_refused_because_the_database_is_being_written_is_not_counted_as_taken() {
+    let _serial = serial();
+    let tmp = tempdir().expect("temp dir");
+    let repo = tmp.path();
+    init_sqlite(repo);
+    exec_sql(repo, "CREATE TABLE t(a); INSERT INTO t VALUES (1)");
+    assert!(commit_while_written(repo, "before the writer"));
+    let head = head_commit(repo);
+    let db = workspace_data_dir(repo).join("db.sqlite");
+    let writer = rusqlite::Connection::open(db).expect("writer connection");
+    writer
+        .execute_batch("BEGIN IMMEDIATE; INSERT INTO t VALUES (2)")
+        .expect("open transaction");
+
+    let commit_taken = commit_while_written(repo, "during the writer");
+
+    assert_eq!(head_commit(repo), head);
+    assert!(!commit_taken);
+}
+
 /// Every commit must capture a state the database genuinely passed through.
 ///
 /// This is the assertion the whole embedded design rests on, and the one that
@@ -746,17 +783,10 @@ fn commits_under_a_concurrent_writer_capture_only_whole_transactions() {
 
     for round in 0..ROUNDS {
         let before = count_rows(&db);
-        let (ok, _, stderr) = cli_runner::run_gfs_subprocess([
-            "gfs",
-            "commit",
-            "-m",
-            &format!("round {round}"),
-            "--path",
-            repo.to_str().unwrap(),
-        ]);
+        let commit_taken = commit_while_written(repo, &format!("round {round}"));
         let after = count_rows(&db);
 
-        if !ok || stderr.contains("Refusing to commit") {
+        if !commit_taken {
             refused += 1;
             continue;
         }
