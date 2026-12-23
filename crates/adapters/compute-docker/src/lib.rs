@@ -436,6 +436,12 @@ fn is_gfs_container(
         || labels.is_some_and(|labels| labels.contains_key(MANAGED_LABEL))
 }
 
+fn new_container_name(prefix: &str) -> String {
+    let created_at = chrono::Utc::now().timestamp_millis();
+    let random = &uuid::Uuid::new_v4().simple().to_string()[..8];
+    format!("{prefix}-{created_at}-{random}")
+}
+
 impl DockerCompute {
     async fn refuse_unmanaged(&self, id: &InstanceId) -> Result<()> {
         let info = self
@@ -892,14 +898,7 @@ impl Compute for DockerCompute {
         };
         let name = match definition.profile.instance_name.clone() {
             Some(name) => name,
-            None => format!(
-                "{}-{}",
-                prefix,
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .as_millis()
-            ),
+            None => new_container_name(prefix),
         };
         // Detect Podman once: it drives both the PGDATA redirect below and the
         // bind-mount options. Docker paths are entirely unaffected.
@@ -1561,13 +1560,7 @@ impl Compute for DockerCompute {
         };
 
         // 5. Create the task container with entrypoint overridden to sh -c.
-        let task_name = format!(
-            "gfs-task-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_millis()
-        );
+        let task_name = new_container_name("gfs-task");
 
         let config = bollard::models::ContainerCreateBody {
             image: Some(image.clone()),
@@ -2783,6 +2776,30 @@ mod management_password_file_tests {
             DockerCompute::format_read_only_bind_spec(true, "/host/pg", "/run/guepard/pg"),
             "/host/pg:/run/guepard/pg:ro,Z,U"
         );
+    }
+}
+
+#[cfg(test)]
+mod container_name_tests {
+    use std::collections::HashSet;
+
+    use super::{is_gfs_container, new_container_name};
+
+    #[test]
+    fn containers_created_in_the_same_millisecond_have_different_names() {
+        let names: HashSet<String> = (0..1000)
+            .map(|_| new_container_name("gfs-clickhouse"))
+            .collect();
+
+        assert_eq!(names.len(), 1000);
+    }
+
+    #[test]
+    fn a_generated_name_is_recognised_as_created_by_gfs() {
+        let name = new_container_name("gfs-task");
+
+        assert!(name.starts_with("gfs-task-"));
+        assert!(is_gfs_container(&name, None));
     }
 }
 

@@ -59,7 +59,7 @@ fi
 
 # Free the disk before a long sweep: this VM is small and a starved clone is the
 # single most common cause of a bogus failure here.
-docker ps -a --filter status=exited --format '{{.Names}}' | grep -E '^gfs-postgres-[0-9]+$' | xargs -r docker rm -f >/dev/null 2>&1
+docker ps -a --filter status=exited --format '{{.Names}}' | grep -E '^gfs-postgres-[0-9]+(-[0-9a-f]{8})?$' | xargs -r docker rm -f >/dev/null 2>&1
 docker volume prune -f >/dev/null 2>&1
 
 PASSED=(); FAILED=(); ABORTED=(); OPENFIXED=()
@@ -74,7 +74,7 @@ for s in "${SEL[@]}"; do
     *) FAILED+=("$(dirname "$s")") ;;
   esac
   # keep the VM from filling mid-sweep
-  docker ps -a --filter status=exited --format '{{.Names}}' | grep -E '^gfs-postgres-[0-9]+$' | xargs -r docker rm -f >/dev/null 2>&1
+  docker ps -a --filter status=exited --format '{{.Names}}' | grep -E '^gfs-postgres-[0-9]+(-[0-9a-f]{8})?$' | xargs -r docker rm -f >/dev/null 2>&1
   docker volume prune -f >/dev/null 2>&1
 done
 ELAPSED=$(( $(date +%s) - START ))
