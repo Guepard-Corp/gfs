@@ -110,6 +110,17 @@ rc=$?; rm -f {script}; echo $rc > {status}' \
     )
 }
 
+// The status is written after the worker ended, and the pid just after it began: neither is a loss.
+fn bootstrap_probe_script(dir: &str) -> String {
+    format!(
+        "for attempt in 1 2 3 4 5; do \
+         if [ -s {dir}/status ]; then cat {dir}/status; exit 0; fi; \
+         if [ -f {dir}/pid ] && kill -0 \"$(cat {dir}/pid)\" 2>/dev/null; \
+         then echo RUNNING; exit 0; fi; \
+         sleep 1; done; echo ABSENT"
+    )
+}
+
 impl<R: DatabaseProviderRegistry> CloneRepoUseCase<R> {
     pub fn new(compute: Arc<dyn Compute>, registry: Arc<R>) -> Self {
         Self { compute, registry }
@@ -271,14 +282,13 @@ impl<R: DatabaseProviderRegistry> CloneRepoUseCase<R> {
         //    later repair instead of losing it. Verified on a live pod: a detached
         //    job outlived the exec that launched it and wrote its sentinel.
         let dir = &spec.scratch_dir;
-        let status = format!("{dir}/status");
         let log = format!("{dir}/bootstrap.log");
         // Liveness is checked by pid, not by name. `pgrep -f bootstrap.sh` matches
         // the very shell running the probe -- the pattern is inside the command
         // string -- so it reports RUNNING forever and the "gone" branch never fires.
-        let pid = format!("{dir}/pid");
 
         let launch = bootstrap_launch_script(dir);
+        let probe = bootstrap_probe_script(dir);
         let launched = self
             .compute
             .exec_with_stdin(&instance_id, &launch, spec.command.as_bytes(), None)
@@ -300,19 +310,8 @@ impl<R: DatabaseProviderRegistry> CloneRepoUseCase<R> {
         let mut code: Option<i32> = None;
         let mut vanished = false;
         for _ in 0..900 {
-            let probe = self
-                .compute
-                .exec(
-                    &instance_id,
-                    &format!(
-                        "if [ -s {status} ]; then cat {status}; \
-                         elif [ -f {pid} ] && kill -0 \"$(cat {pid})\" 2>/dev/null; \
-                         then echo RUNNING; else echo ABSENT; fi"
-                    ),
-                    None,
-                )
-                .await?;
-            let seen = probe.stdout.trim().to_string();
+            let answer = self.compute.exec(&instance_id, &probe, None).await?;
+            let seen = answer.stdout.trim().to_string();
             if let Ok(c) = seen.parse::<i32>() {
                 code = Some(c);
                 break;
@@ -515,5 +514,48 @@ mod tests {
             !cmd.contains("printf"),
             "the body must not be embedded in the exec arguments, which the cluster audit records: {cmd}"
         );
+    }
+
+    #[cfg(unix)]
+    mod probe {
+        fn probe_after(setup: &str) -> String {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().display().to_string();
+            let script = format!(
+                "{}\n{}",
+                setup.replace("DIR", &path),
+                super::super::bootstrap_probe_script(&path)
+            );
+            let ran = std::process::Command::new("sh")
+                .args(["-c", &script])
+                .output()
+                .unwrap();
+            String::from_utf8(ran.stdout).unwrap().trim().to_owned()
+        }
+
+        const ENDED_WORKER: &str = "true & echo $! > DIR/pid; wait $!";
+
+        #[test]
+        fn a_bootstrap_that_ended_just_before_its_status_is_written_is_not_reported_gone() {
+            let written_late =
+                format!("{ENDED_WORKER}; (sleep 1; echo 0 > DIR/status) >/dev/null &");
+            assert_eq!(probe_after(&written_late), "0");
+        }
+
+        #[test]
+        fn a_bootstrap_whose_pid_is_not_recorded_yet_is_not_reported_gone() {
+            let recorded_late = "(sleep 1; echo $$ > DIR/pid) >/dev/null &";
+            assert_eq!(probe_after(recorded_late), "RUNNING");
+        }
+
+        #[test]
+        fn a_bootstrap_that_ended_without_a_status_is_reported_gone() {
+            assert_eq!(probe_after(ENDED_WORKER), "ABSENT");
+        }
+
+        #[test]
+        fn a_failed_bootstrap_reports_its_status() {
+            assert_eq!(probe_after("echo 3 > DIR/status"), "3");
+        }
     }
 }
