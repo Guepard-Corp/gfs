@@ -17,6 +17,7 @@ gfs-domain = { workspace = true }
 thiserror                 = { workspace = true }
 tokio                     = { workspace = true }
 tracing                   = { workspace = true }
+uuid                      = { workspace = true }
 
 [dev-dependencies]
 gfs-db-providers = { workspace = true }

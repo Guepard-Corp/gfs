@@ -71,38 +71,11 @@ jobs:
       - name: Build the gfs-duckdb-server image
         run: docker build -t gfs-duckdb-server:2.0 crates/extensions/duckdb-server
 
-      - name: Build tests
-        run: cargo test --locked --workspace --no-run
+      - name: Install cargo-nextest
+        run: .github/scripts/install-nextest.sh
 
-      - name: Run library unit tests
-        run: cargo test --locked --workspace --lib
-
-      - name: Run e2e_checkout_clickhouse tests
-        run: cargo test --locked --workspace --test e2e_checkout_clickhouse
-
-      - name: Run e2e_sqlite tests
-        run: cargo test --locked --workspace --test e2e_sqlite
-
-      - name: Run mcp_sqlite_no_runtime tests
-        run: cargo test --locked --workspace --test mcp_sqlite_no_runtime
-
-      - name: Run json_output tests
-        run: cargo test --locked --workspace --test json_output
-
-      - name: Run schema_extract_clickhouse tests
-        run: cargo test --locked --workspace --test schema_extract_clickhouse
-
-      - name: Run e2e_import_clickhouse_csv_gz tests
-        run: cargo test --locked --workspace --test e2e_import_clickhouse_csv_gz
-
-      - name: Run e2e_import_clickhouse_sql tests
-        run: cargo test --locked --workspace --test e2e_import_clickhouse_sql
-
-      - name: Run e2e_init_clickhouse tests
-        run: cargo test --locked --workspace --test e2e_init_clickhouse
-
-      - name: Run binary unit tests and the remaining integration tests
-        run: .github/scripts/cargo-test-rest.sh e2e_checkout_clickhouse e2e_sqlite mcp_sqlite_no_runtime json_output schema_extract_clickhouse e2e_import_clickhouse_csv_gz e2e_import_clickhouse_sql e2e_init_clickhouse
+      - name: Run tests
+        run: cargo nextest run --locked --workspace
 
       - name: Run doc tests
         run: cargo test --locked --workspace --doc
@@ -121,15 +94,4 @@ jobs:
           flatshift explain "cargo build" || true
           flatshift explain "cargo clippy" || true
           flatshift explain "cargo fmt" || true
-          flatshift explain "cargo test --locked --workspace --no-run" || true
-          flatshift explain "cargo test --locked --workspace --lib" || true
-          flatshift explain "cargo test --locked --workspace --test e2e_checkout_clickhouse" || true
-          flatshift explain "cargo test --locked --workspace --test e2e_sqlite" || true
-          flatshift explain "cargo test --locked --workspace --test mcp_sqlite_no_runtime" || true
-          flatshift explain "cargo test --locked --workspace --test json_output" || true
-          flatshift explain "cargo test --locked --workspace --test schema_extract_clickhouse" || true
-          flatshift explain "cargo test --locked --workspace --test e2e_import_clickhouse_csv_gz" || true
-          flatshift explain "cargo test --locked --workspace --test e2e_import_clickhouse_sql" || true
-          flatshift explain "cargo test --locked --workspace --test e2e_init_clickhouse" || true
-          flatshift explain "cargo test --locked --workspace --bins" || true
           flatshift explain "cargo test --locked --workspace --doc" || true
