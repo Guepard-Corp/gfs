@@ -8,6 +8,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.3] - 2026-12-25
+
+### Bug Fixes
+
+- fix(domain): a clone whose steps had all run is no longer reported as failed. The status is read again for five seconds before the clone is said to be gone
+
 ## [0.8.2] - 2026-12-21
 
 ### Bug Fixes
